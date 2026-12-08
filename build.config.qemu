@@ -6,9 +6,12 @@
 # shellcheck source=build.config.common
 . "$HAKIOS/build.config.common"
 
-# the emulator, and the processor it plays: an ARMv8.2 core of the phones' generation, as the kernel is built for
+# the emulator, and the processor it plays: cortex-a710 (ARMv9/v8.5), the smallest model QEMU offers that has the
+# FCMA/FCADD/FHM/SHA3/SHA512 the visionOS dyld cache uses (ARMv8.2 cores like cortex-a76 lack them, so those ~25k
+# sites fall into a64emu, which does not emulate them). Not -cpu max: it advertises 52-bit VA (FEAT_LVA) and XNU,
+# built for 48-bit cores, panics (vm_sanitize.c VARANGE assertion). a710 keeps 48-bit VA, so no panic.
 export QEMU=${QEMU:-qemu-system-aarch64}
-export QEMU_CPU=${QEMU_CPU:-cortex-a76}
+export QEMU_CPU=${QEMU_CPU:-cortex-a710}
 # the machine's memory: Darwin 27's window server and Metal's stand-in want more than 4 GB
 export QEMU_MEMORY=${QEMU_MEMORY:-6G}
 # how QEMU runs the code: TCG with a translation cache larger than its default, which a whole user space fills
