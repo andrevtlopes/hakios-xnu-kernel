@@ -103,6 +103,8 @@ static int hc_log_skips;                /* logs not written this run (said twice
 static void hc_print_state(const char *when);
 static void hc_take_back(const char *when);
 
+static void handoff_keep_log(const char *text, uint64_t len);
+
 static void
 write_logs(const char *klog, uint64_t klog_len)
 {
@@ -110,6 +112,7 @@ write_logs(const char *klog, uint64_t klog_len)
 
 
 	compose_logs(klog, klog_len);
+	handoff_keep_log(staged_data, staged_len);      /* (started by a handoff: where it survives a reset, src/handoff.c) */
 	if (bio == NULL) {
 		/* No log partition (QEMU): echo the returned kernel log on the console instead. */
 		if (klog != NULL) {

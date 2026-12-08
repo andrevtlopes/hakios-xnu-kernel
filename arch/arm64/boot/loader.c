@@ -59,6 +59,7 @@
 #include "src/download.c"         /* where a download over USB goes, and how much of it fits */
 #include "src/commands.c"         /* the commands taken over USB */
 #include "src/ramfb.c"            /* QEMU's display in the shape of the phone's screen */
+#include "src/handoff.c"          /* the loader started without a UEFI: by another kernel, through a handoff */
 
 efi_status EFIAPI
 efi_main(efi_handle image, efi_system_table *st)
@@ -77,6 +78,12 @@ efi_main(efi_handle image, efi_system_table *st)
 	    READ_SYSREG(ID_AA64MMFR0_EL1), READ_SYSREG(CNTFRQ_EL0), (uint64_t)(uintptr_t)&__ImageBase);
 
 	PLAT = &platform_qemu_virt;
+	/* started without a UEFI (src/handoff.c), the board is named rather than told by its framebuffer */
+	const struct platform *named = handoff_named_platform();
+
+	if (named != NULL) {
+		PLAT = named;
+	}
 	if (EFI_ERROR(BS->locate_protocol(&gop_guid, NULL, (void **)&GOP)) || GOP->mode == NULL ||
 	    GOP->mode->info == NULL || GOP->mode->fb_base == 0) {
 		GOP = NULL;                     /* no display (QEMU without -device ramfb) */
@@ -85,7 +92,7 @@ efi_main(efi_handle image, efi_system_table *st)
 		SCREEN.width = GOP->mode->info->width;
 		SCREEN.height = GOP->mode->info->height;
 		SCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
-		for (unsigned i = 0; i < sizeof(platforms) / sizeof(platforms[0]); i++)
+		for (unsigned i = 0; named == NULL && i < sizeof(platforms) / sizeof(platforms[0]); i++)
 			if (platforms[i]->fb_base == SCREEN.base)
 				PLAT = platforms[i];
 		/* Only QEMU maps fw_cfg at 0x09020000. A real phone with an
