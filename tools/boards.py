@@ -173,7 +173,8 @@ BOARD_SCHEMA = {
              'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False)},
     'storage': {'type_guid': (str, True), 'unique_guid': (str, True), 'first_lba': (U64, True), 'last_lba': (U64, True),
                 'write_first': (U64, True)},
-    'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False)},
+    'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False),
+               'handoff': (bool, False)},
     'uefi': {'fd_base': (U64, True), 'fd_size': (int, True), 'header_version': (int, False)},
     'boot': {'fastboot_product': (str, True), 'cpus': (int, True), 'bootargs': ([str], True)},
 }
@@ -415,6 +416,8 @@ def status_text(name, board, soc):
         out.append(f'  {what:18} {state}')
 
     line('loader', 'known by its framebuffer' if 'fb_base' in board.get('loader', {}) else
+         'named by the handoff that starts the loader (arch/arm64/boot/src/handoff.c)'
+         if board.get('loader', {}).get('handoff') else
          "the loader's fallback (the emulator)" if 'loader' in board else
          'no [loader] section: started by another loader, or not yet (Documentation/porting.md, step 3)')
     line('backlight', {'dcs': 'the panel takes MIPI DCS brightness (backlight=1 looks, backlight=2 writes)',
@@ -852,6 +855,8 @@ def load(problems=None):
         if 'loader' in data:
             if 'platform' not in soc:
                 problems.add(rel, '[loader] needs [platform] in soc.dtsi')
+            if data['loader'].get('handoff') and 'fb_base' in data['loader']:
+                problems.add(rel, '[loader]: handoff and fb_base: a board named by a handoff is not told by its framebuffer')
             elif 'io_base' not in soc['platform'] or 'io_size' not in soc['platform']:
                 # (no device tree has them, so they are asked for when the loader is to know the board)
                 problems.add(rel, '[loader] needs io_base and io_size in [platform] of soc.dtsi')
@@ -908,7 +913,9 @@ def load(problems=None):
         if 'rtc' in data and 'spmi' not in soc:
             # (no feature to list: the section is the board's word that the clock is there, and the arbiter the way to it)
             problems.add(rel, '[rtc] needs [spmi] in soc.dtsi')
-    fallbacks = [name for name, data in boards.items() if 'loader' in data and 'fb_base' not in data['loader']]
+    # (a board whose loader is started by a handoff is named by it, src/handoff.c: it needs no framebuffer to be told by)
+    fallbacks = [name for name, data in boards.items()
+                 if 'loader' in data and 'fb_base' not in data['loader'] and not data['loader'].get('handoff')]
     if len(fallbacks) > 1:
         problems.add('devices', 'more than one board with [loader] and no fb_base (' + ', '.join(fallbacks) +
                      '): the loader tells boards apart by it, and only the emulator goes without')
@@ -1230,11 +1237,12 @@ def platforms_text(socs, boards):
            ' * and says what each field is for.',
            ' */',
            '']
-    listed = []
+    listed, named = [], []
     for name in sorted(boards):
         board = boards[name]
         if 'loader' not in board:
             continue
+        named.append('platform_' + name.replace('-', '_'))
         loader, platform = board['loader'], socs[name]['platform']
         symbol = 'platform_' + name.replace('-', '_')
         fields = [f'.name = {c_string(name)}',
@@ -1264,6 +1272,12 @@ def platforms_text(socs, boards):
     out += ['/* the boards told apart by the framebuffer their firmware reports; one that matches none is the emulator */',
             'static const struct platform *const platforms[] = {']
     out += [f'\t&{symbol},' for symbol in listed]
+    out += ['};', '']
+    # (a loader started without a UEFI has no framebuffer of the firmware's to tell the board by: whoever starts it
+    # names the board, src/handoff.c)
+    out += ['/* every board the loader knows, for one that is named to it (src/handoff.c) */',
+            'static const struct platform *const platforms_named[] = {']
+    out += [f'\t&{symbol},' for symbol in named]
     out += ['};', '']
     return '\n'.join(out)
 

@@ -717,6 +717,20 @@ class Check(Sandbox):
             else:
                 self.assertNotIn('emu1', self.problems())
 
+    def test_a_board_named_by_a_handoff_needs_no_framebuffer(self):
+        # an emulator, and a headset whose loader a module of its Linux starts (src/handoff.c): both without fb-base
+        for name, loader in (('emu', ''), ('headset', 'handoff;')):
+            (self.dir / 'devices' / name).mkdir()
+            shutil.copy(self.dir / 'devices/phone/soc.dtsi', self.dir / 'devices' / name)
+            (self.dir / 'devices' / name / 'board.dts').write_text(
+                f'/ {{\n\tname = "{name}";\n\tdescription = "x";\n\tsoc = "sm0001";\n\tfeatures = <>;\n'
+                f'\tbacklight {{ type = "soft"; }};\n\tloader {{ {loader} }};\n}};\n')
+        self.assertEqual(self.problems(), '')
+        self.assertIn('&platform_headset,', boards.platforms_text(*boards.load()).split('platforms_named[] = {')[1])
+        # ... and one is told by its framebuffer or named, not both
+        self.board('fb-base = <0xe1000000>;', 'fb-base = <0xe1000000>;\n\t\thandoff;')
+        self.assertIn('handoff and fb-base', self.problems())
+
     def test_a_soft_board_needs_nothing_of_its_soc(self):
         (self.dir / 'devices/phone/soc.dtsi').write_text('/ {\n\tname = "sm0001";\n\tdescription = "bare";\n};\n')
         (self.dir / 'devices/phone/board.dts').write_text(
@@ -1391,9 +1405,13 @@ class Generate(Sandbox):
                          'static const struct platform platform_emu = {'):
             self.assertIn(expected, text)
         # only a board with a framebuffer to be known by is in the list the loader searches
-        listed = text[text.index('platforms[] = {'):]
+        listed = text[text.index('platforms[] = {'):text.index('platforms_named[] = {')]
         self.assertIn('&platform_phone,', listed)
         self.assertNotIn('&platform_emu,', listed)
+        # ... and every board with a loader { } in the one a handoff names a board from
+        named = text[text.index('platforms_named[] = {'):]
+        self.assertIn('&platform_phone,', named)
+        self.assertIn('&platform_emu,', named)
 
     def test_user_space_gets_what_it_is_told_of_each_board(self):
         text = boards.user_boards_text(*boards.load())

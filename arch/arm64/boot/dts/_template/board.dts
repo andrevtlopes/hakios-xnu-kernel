@@ -281,7 +281,10 @@
 	// reports. Needs platform { } in the SoC file. Leave the section out while the phone is started another way.
 	// loader {
 		// fb-base = <0xE1000000>;      // what the loader prints at start: "display W x H at ..." (Documentation/porting.md,
-		//                              // step 3). Only the emulator's board goes without.
+		//                              // step 3). Only the emulator's board goes without, and one with handoff.
+		// handoff;                     // the loader is started without a UEFI, by a module of the phone's own Linux
+		//                              // (a bootloader that cannot be unlocked), which names the board in its handoff
+		//                              // (arch/arm64/boot/src/handoff.c): no fb-base to be told by
 		// log-other-cpu;               // keep notes in the log partition while a kernel starts on another core
 		// uefi-charger;                // the firmware has Qualcomm's charger protocols: the loader reads the battery
 		//                              // through them and hands it to the kernel (feature "battery-uefi")
