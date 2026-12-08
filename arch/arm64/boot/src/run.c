@@ -51,9 +51,43 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		print("a core of the last kernel is still running: no kernel is started over it (restart the phone: ./bench fresh)\n");
 		return 0;
 	}
+	/*
+	 * The payload at PAYLOAD_BASE is plain RAM as far as UEFI's own memory map is concerned: nothing
+	 * marks it in use. Boot Services activity between here and the segment copy below (console setup,
+	 * AllocatePages elsewhere, ...) can and does hand those same physical pages to something else,
+	 * which has been seen overwriting payload data -- including the kernel's own segments -- before
+	 * this function is done reading it (0xAF, EDK2's debug free-poison, seen in place of the cmdline
+	 * text; the kernel's own __TEXT_EXEC read back as zero at its mapped destination). Claim the whole
+	 * reservation up front, before parsing or touching anything else, so it is never reused under us.
+	 */
+	{
+		uint64_t payload_claim = PAYLOAD_BASE;
+		efi_status ps = BS->allocate_pages(AllocateAddress, EfiLoaderData, PAYLOAD_MAX_SIZE >> 12, &payload_claim);
+
+		if (EFI_ERROR(ps)) {
+			print("payload region %x size %x: could not be reserved (status %x); it may be reused under us\n",
+			    (uint64_t)PAYLOAD_BASE, (uint64_t)PAYLOAD_MAX_SIZE, ps);
+		}
+	}
 	if (!parse_payload(&pi, 1) || pi.kernel == NULL) {
 		print("no kernel in payload\n");
 		return 0;
+	}
+	/*
+	 * Copied out at once: UEFI's own boot-services allocations can reuse and free the payload's own
+	 * physical pages (0xAF, EDK2's debug free-poison, has been seen overwriting the tail of a large
+	 * payload -- the cmdline entry, kept till the very end of run_kernel() -- well before it was read).
+	 * A small bounded copy here, before any other Boot Services call, keeps the text good regardless.
+	 */
+	{
+		static char cmdline_copy[BOOT_LINE_LENGTH];
+		uint32_t i = 0;
+
+		for (; pi.cmdline[i] && i < sizeof(cmdline_copy) - 1; i++) {
+			cmdline_copy[i] = pi.cmdline[i];
+		}
+		cmdline_copy[i] = 0;
+		pi.cmdline = cmdline_copy;
 	}
 	if (!have_checkpoint) {
 		checkpoint = pi.checkpoint;
@@ -710,7 +744,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		 * lines do not survive the MMU-off round trip. UEFI stays resident,
 		 * so everything it owns must be written back to RAM first: clean
 		 * every allocated region in the memory map, then this stack again.
+		 *
+		 * DIAGNOSTIC: skipped on QEMU (PLAT == &platform_qemu_virt) to isolate
+		 * whether this cache-maintenance block causes the crash seen right
+		 * after "jumping to": elr/lr/sp there all land in the same narrow
+		 * range, suggesting something here, not kernel code, faults.
 		 */
+		if (PLAT != &platform_qemu_virt) {
 		map_size = sizeof(map_buf);
 		if (!EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
 			for (uint64_t off = 0; off < map_size; off += desc_size) {
@@ -727,6 +767,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		uint64_t sp_now = (uint64_t)(uintptr_t)__builtin_frame_address(0);
 		clean_dcache(sp_now - 0x2000, sp_now + 0x2000);
 		flush_dcache(phys_base, top);
+		}
 		if (checkpoint == CHECKPOINT_SELFTEST) {
 			/* Do not enter the kernel at all: exercise only the return path. */
 			jump_to_kernel((uint64_t)(uintptr_t)&loader_return_stub, 0);
