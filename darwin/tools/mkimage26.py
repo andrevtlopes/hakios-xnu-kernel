@@ -50,6 +50,9 @@ APFS = REPO + '/tools/apfs/mkapfs.py'
 PACSTRIP = os.environ.get('PACSTRIP') or REPO + '/arch/arm64/tools/pacstrip'    # (darwin/userland/env.sh builds it)
 WORK = os.environ.get("WORK", I + "/image-tree")
 CACHE_DIR = 'System/Cryptexes/OS/System/Library/Caches/com.apple.dyld'
+ROOT_CACHE_DIR = 'System/Library/Caches/com.apple.dyld'
+if os.path.isfile(os.path.join(ROOT, ROOT_CACHE_DIR, 'dyld_shared_cache_arm64e')):
+    CACHE_DIR = ROOT_CACHE_DIR
 # ipsw's address-to-symbol caches (ipsw macho a2s, ipsw dyld a2s), which it leaves beside the binary it was asked
 # about: not Darwin's, and never for the phone
 A2S = '.a2s'
@@ -392,6 +395,8 @@ def default_wallpaper():
 
     identifier = wallpaper_identifier(os.environ.get('WALLPAPER', 'yellow'))
     path = os.path.join(WORK, 'Library/Wallpaper/DefaultWallpapers~iphone.plist')
+    if not os.path.exists(os.path.join(ROOT, 'Library/Wallpaper/DefaultWallpapers~iphone.plist')):
+        return
     with open(path, 'rb') as f:
         defaults = plistlib.load(f)
     defaults['default'] = {'wallpaperIdentifier': identifier, 'collectionIdentifier': STRIPE_COLLECTION}
