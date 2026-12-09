@@ -248,7 +248,7 @@ static bool gpu_ready;
 static struct gpu_device *gpu_driven;   /* the device set going: reset on the way back to the loader */
 static uint32_t gpu_hz = 30;
 static uint32_t gpu_test_3d;  /* virtio_gpu_test=1 runs one VirGL clear and readback at boot */
-static uint32_t gpu_native_test;  /* virtio_gpu_native_test=1 runs one native-context GET_PARAM at boot */
+static uint32_t gpu_native_test;  /* 1: native test, 2: test a 640x480 scanout */
 static bool gpu_native_scanout;   /* the native test put its own frame on scanout 0 */
 
 static inline uint32_t
@@ -283,6 +283,7 @@ cmd_name(uint32_t type)
 	case CMD_GET_CAPSET_INFO:         return "GET_CAPSET_INFO";
 	case CMD_GET_CAPSET:              return "GET_CAPSET";
 	case CMD_RESOURCE_CREATE_BLOB:    return "RESOURCE_CREATE_BLOB";
+	case CMD_SET_SCANOUT_BLOB:        return "SET_SCANOUT_BLOB";
 	default:                          return "a request";
 	}
 }
@@ -575,11 +576,9 @@ done:
 #define NATIVE_SRC_BLOB_ID              2
 #define NATIVE_FRAME_RESOURCE           6
 #define NATIVE_FRAME_BLOB_ID            3
-#define NATIVE_FRAME_W                  320
-#define NATIVE_FRAME_H                  240
-#define NATIVE_FRAME_SIZE               (NATIVE_FRAME_W * NATIVE_FRAME_H * 4)
-#define NATIVE_SRC_HOSTMEM_OFF          0x20000
-#define NATIVE_FRAME_HOSTMEM_OFF        0x140000
+/* Leave room for the entire 640x480 buffer in each hostmem slot. */
+#define NATIVE_SRC_HOSTMEM_OFF          0x200000
+#define NATIVE_FRAME_HOSTMEM_OFF        0x400000
 #define NATIVE_SRC_IOVA_OFF             0x200000
 #define NATIVE_FRAME_IOVA_OFF           0x400000
 
@@ -654,10 +653,15 @@ native_ccmd(struct gpu_device *d, vm_offset_t shmem, uint32_t cmd, uint32_t seq,
 	return true;
 }
 
-/* Create one HOST3D blob resource for a GEM object and map it into the
- * hostmem window; the mapped words, or NULL if either step was refused. */
+struct native_blob {
+	uint32_t resource;
+	bool created;
+	bool mapped;
+};
+
+/* Create one HOST3D blob for a GEM object and map it into the hostmem window. */
 static volatile uint32_t *
-native_bo_blob(struct gpu_device *d, uint32_t resource, uint32_t blob_id,
+native_bo_blob(struct gpu_device *d, struct native_blob *state, uint32_t blob_id,
     uint32_t size, uint64_t hostmem_off)
 {
 	struct gpu_create_blob *blob = request(d, CMD_RESOURCE_CREATE_BLOB,
@@ -665,23 +669,208 @@ native_bo_blob(struct gpu_device *d, uint32_t resource, uint32_t blob_id,
 	struct gpu_map_blob *map;
 
 	blob->hdr.ctx_id = NATIVE_CTX;
-	blob->resource_id = resource;
+	blob->resource_id = state->resource;
 	blob->blob_mem = BLOB_MEM_HOST3D;
 	blob->blob_flags = BLOB_FLAG_USE_MAPPABLE;
-	blob->nr_entries = 0;
 	blob->blob_id = blob_id;
 	blob->size = size;
 	if (gpu_command(d, (size_t)offsetof(struct gpu_create_blob, entries[0]),
 	    sizeof(struct gpu_hdr)) != RESP_OK_NODATA)
 		return NULL;
+	state->created = true;
 	map = request(d, CMD_RESOURCE_MAP_BLOB, sizeof(*map));
 	map->hdr.ctx_id = NATIVE_CTX;
-	map->resource_id = resource;
+	map->resource_id = state->resource;
 	map->offset = hostmem_off;
 	if (gpu_command(d, sizeof(*map),
 	    sizeof(struct gpu_hdr) + 2 * sizeof(uint32_t)) != RESP_OK_MAP_INFO)
 		return NULL;
+	state->mapped = true;
 	return (volatile uint32_t *)ml_io_map(HOSTMEM_BASE + hostmem_off, size);
+}
+
+static void
+native_release_blob(struct gpu_device *d, const struct native_blob *state, bool keep_resource)
+{
+	if (gpu_ready && state->mapped) {
+		struct gpu_unmap_blob *unmap = request(d, CMD_RESOURCE_UNMAP_BLOB, sizeof(*unmap));
+
+		unmap->hdr.ctx_id = NATIVE_CTX;
+		unmap->resource_id = state->resource;
+		(void)gpu_command(d, sizeof(*unmap), sizeof(struct gpu_hdr));
+		/* ml_io_map leaves a permanent kernel mapping; drop only the host mapping. */
+	}
+	if (gpu_ready && state->created && !keep_resource) {
+		const uint32_t unref[] = { state->resource, 0 };
+
+		(void)gpu_test_command(d, CMD_RESOURCE_UNREF, 0, unref, sizeof(unref));
+	}
+}
+
+static volatile uint32_t *
+native_alloc_bo(struct gpu_device *d, vm_offset_t shmem, uint32_t *seq,
+    struct native_blob *state, uint32_t blob_id, uint32_t size, uint64_t iova,
+    uint64_t hostmem_off)
+{
+	const uint32_t pl[] = { (uint32_t)iova, (uint32_t)(iova >> 32), size, 0, 0, blob_id };
+
+	if (!native_ccmd(d, shmem, MSM_CCMD_GEM_NEW, ++*seq, pl, 6, 0, NULL, 0))
+		return NULL;
+	return native_bo_blob(d, state, blob_id, size, hostmem_off);
+}
+
+static bool
+native_wait_fence(struct gpu_device *d, vm_offset_t shmem, uint32_t *seq,
+    uint32_t queue_id, uint32_t fence)
+{
+	const uint32_t pl[] = { queue_id, fence };
+	uint32_t rsp[2];
+	uint64_t deadline;
+
+	clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
+	do {
+		if (!native_ccmd(d, shmem, MSM_CCMD_WAIT_FENCE, ++*seq, pl, 2, 8, rsp, 2))
+			return false;
+		if ((int32_t)rsp[1] == 0)
+			return true;
+		if ((int32_t)rsp[1] != -110 /* Linux ETIMEDOUT */)
+			return false;
+	} while (mach_absolute_time() < deadline);
+	return false;
+}
+
+static uint32_t
+native_gradient_pixel(uint32_t x, uint32_t y, uint32_t width, uint32_t height)
+{
+	return 0xff000080u | ((x * 255 / (width - 1)) << 16) |
+	    ((y * 255 / (height - 1)) << 8);
+}
+
+static void
+native_dump_frame(volatile const uint32_t *frame, uint32_t pixels)
+{
+	static const char hex[] = "0123456789abcdef";
+
+	/* Sixteen pixels per line fit the kernel printf buffer. */
+	for (uint32_t i = 0; i < pixels;) {
+		char line[sizeof("FRAMEPIX") + 16 * 8];
+		char *p = line + sizeof("FRAMEPIX") - 1;
+
+		memcpy(line, "FRAMEPIX", sizeof("FRAMEPIX") - 1);
+		for (uint32_t n = 0; n < 16 && i < pixels; n++, i++) {
+			uint32_t word = frame[i];
+
+			for (int shift = 28; shift >= 0; shift -= 4)
+				*p++ = hex[(word >> shift) & 0xf];
+		}
+		*p = '\0';
+		printf("%s\n", line);
+	}
+}
+
+static bool
+native_present_frame(struct gpu_device *d, uint32_t width, uint32_t height)
+{
+	struct gpu_set_scanout_blob *scanout = request(d, CMD_SET_SCANOUT_BLOB, sizeof(*scanout));
+	struct gpu_resource_flush *flush;
+
+	scanout->r.width = width;
+	scanout->r.height = height;
+	scanout->resource_id = NATIVE_FRAME_RESOURCE;
+	scanout->width = width;
+	scanout->height = height;
+	scanout->format = FORMAT_B8G8R8X8_UNORM;
+	scanout->strides[0] = width * sizeof(uint32_t);
+	if (gpu_command(d, sizeof(*scanout), sizeof(struct gpu_hdr)) != RESP_OK_NODATA)
+		return false;
+
+	flush = request(d, CMD_RESOURCE_FLUSH, sizeof(*flush));
+	flush->r.width = width;
+	flush->r.height = height;
+	flush->resource_id = NATIVE_FRAME_RESOURCE;
+	return gpu_command(d, sizeof(*flush), sizeof(struct gpu_hdr)) == RESP_OK_NODATA;
+}
+
+static bool
+native_frame_test(struct gpu_device *d, vm_offset_t shmem, uint32_t *seq,
+    uint32_t queue_id, uint64_t va_start, volatile uint32_t *bo,
+    uint32_t width, uint32_t height)
+{
+	struct native_blob src_blob = { .resource = NATIVE_SRC_RESOURCE };
+	struct native_blob frame_blob = { .resource = NATIVE_FRAME_RESOURCE };
+	uint64_t src_iova = va_start + NATIVE_SRC_IOVA_OFF;
+	uint64_t frame_iova = va_start + NATIVE_FRAME_IOVA_OFF;
+	uint64_t bo_iova = va_start + NATIVE_BO_IOVA_OFF;
+	uint32_t pixels = width * height;
+	uint32_t size = pixels * sizeof(uint32_t);
+	volatile uint32_t *src, *frame;
+	volatile uint32_t *async_error = (volatile uint32_t *)shmem + 2;
+	uint32_t async_before = *async_error;
+	uint32_t pl[] = { 0x02000000 /* MSM_SUBMIT_FENCE_SN_IN */, queue_id, 3, 1, 2,
+	    1 /* READ */, NATIVE_SRC_RESOURCE, (uint32_t)src_iova, (uint32_t)(src_iova >> 32),
+	    2 /* WRITE */, NATIVE_FRAME_RESOURCE, (uint32_t)frame_iova, (uint32_t)(frame_iova >> 32),
+	    1 /* READ */, NATIVE_BO_RESOURCE, (uint32_t)bo_iova, (uint32_t)(bo_iova >> 32),
+	    1 /* MSM_SUBMIT_CMD_BUF */, 2, 0, 0, 0, 0, 0, 0 };
+	uint32_t words = 0;
+	bool passed = false;
+
+	src = native_alloc_bo(d, shmem, seq, &src_blob, NATIVE_SRC_BLOB_ID,
+	    size, src_iova, NATIVE_SRC_HOSTMEM_OFF);
+	if (!src)
+		goto done;
+	frame = native_alloc_bo(d, shmem, seq, &frame_blob, NATIVE_FRAME_BLOB_ID,
+	    size, frame_iova, NATIVE_FRAME_HOSTMEM_OFF);
+	if (!frame)
+		goto done;
+
+	for (uint32_t i = 0; i < pixels; i++) {
+		src[i] = native_gradient_pixel(i % width, i / width, width, height);
+		frame[i] = 0;
+	}
+	for (uint32_t i = 0; i < pixels;) {
+		uint32_t chunk = pixels - i;
+		uint64_t src_addr = src_iova + (uint64_t)i * sizeof(uint32_t);
+		uint64_t dst_addr = frame_iova + (uint64_t)i * sizeof(uint32_t);
+
+		if (chunk > 65536)
+			chunk = 65536;
+		bo[words++] = pkt7_hdr(CP_MEMCPY_OP, 5);
+		bo[words++] = chunk;
+		bo[words++] = (uint32_t)src_addr;
+		bo[words++] = (uint32_t)(src_addr >> 32);
+		bo[words++] = (uint32_t)dst_addr;
+		bo[words++] = (uint32_t)(dst_addr >> 32);
+		i += chunk;
+	}
+	bo[words++] = pkt7_hdr(CP_WAIT_MEM_WRITES_OP, 0);
+	bo[words++] = pkt7_hdr(CP_WAIT_FOR_IDLE_OP, 0);
+	pl[20] = words * sizeof(uint32_t); /* submit command size */
+	__builtin_arm_dmb(0xb);
+	if (!native_ccmd(d, shmem, MSM_CCMD_GEM_SUBMIT, ++*seq, pl, 25, 0, NULL, 0) ||
+	    !native_wait_fence(d, shmem, seq, queue_id, 2) ||
+	    *async_error != async_before) {
+		printf("virtio-gpu: native frame submit or fence failed (async_error %u)\n",
+		    *async_error);
+		goto done;
+	}
+	for (uint32_t i = 0; i < pixels; i++) {
+		uint32_t expected = native_gradient_pixel(i % width, i / width, width, height);
+		uint32_t source = src[i];
+		uint32_t actual = frame[i];
+
+		if (source != expected || actual != expected) {
+			printf("virtio-gpu: native frame word %u: src %08x, dst %08x, expected %08x\n",
+			    i, source, actual, expected);
+			goto done;
+		}
+	}
+	passed = native_present_frame(d, width, height);
+	if (passed)
+		native_dump_frame(frame, pixels);
+done:
+	native_release_blob(d, &src_blob, false);
+	native_release_blob(d, &frame_blob, passed);
+	return passed;
 }
 
 static void
@@ -790,52 +979,28 @@ gpu_native_context_test(struct gpu_device *d)
 		 * that stores a magic word from a scratch register into
 		 * the buffer, submitted and waited on; then read back. */
 		uint32_t rspw[6];
-		uint32_t queue_id = 0, seq = 5;
+		uint32_t queue_id = 0, seq = 1;
 		uint32_t async0 = seqno[2];   /* msm_shmem.async_error */
 		uint64_t bo_iova = va_start + NATIVE_BO_IOVA_OFF;
+		struct native_blob cmd_blob = { .resource = NATIVE_BO_RESOURCE };
 		volatile uint32_t *bo = NULL;
 		uint32_t magic = 0;
 		bool gem_ok = false;
+		uint32_t width = gpu_native_test == 2 ? 640 : 320;
+		uint32_t height = gpu_native_test == 2 ? 480 : 240;
+		const uint32_t qpl[] = { DRM_IOCTL_MSM_SUBMITQUEUE_NEW, 0, 0, 0 };
 
-		{
-			const uint32_t pl[] = { DRM_IOCTL_MSM_SUBMITQUEUE_NEW, 0, 0, 0 };
-
-			if (native_ccmd(d, shmem, MSM_CCMD_IOCTL_SIMPLE, 2, pl, 4, 20, rspw, 6) &&
-			    (int32_t)rspw[1] == 0)
-				queue_id = rspw[4];
-		}
-		if (queue_id && native_ccmd(d, shmem, MSM_CCMD_GEM_NEW, 3,
-		    (const uint32_t[]){ (uint32_t)bo_iova, (uint32_t)(bo_iova >> 32),
-			(uint32_t)NATIVE_BO_SIZE, (uint32_t)((uint64_t)NATIVE_BO_SIZE >> 32),
-			0, NATIVE_BO_BLOB_ID }, 6, 0, NULL, 0)) {
-			blob = request(d, CMD_RESOURCE_CREATE_BLOB,
-			    (size_t)offsetof(struct gpu_create_blob, entries[0]));
-			blob->hdr.ctx_id = NATIVE_CTX;
-			blob->resource_id = NATIVE_BO_RESOURCE;
-			blob->blob_mem = BLOB_MEM_HOST3D;
-			blob->blob_flags = BLOB_FLAG_USE_MAPPABLE;
-			blob->nr_entries = 0;
-			blob->blob_id = NATIVE_BO_BLOB_ID;
-			blob->size = NATIVE_BO_SIZE;
-			if (gpu_command(d, (size_t)offsetof(struct gpu_create_blob, entries[0]),
-			    sizeof(struct gpu_hdr)) == RESP_OK_NODATA) {
-				struct gpu_map_blob *map = request(d, CMD_RESOURCE_MAP_BLOB, sizeof(*map));
-
-				map->hdr.ctx_id = NATIVE_CTX;
-				map->resource_id = NATIVE_BO_RESOURCE;
-				map->offset = NATIVE_BO_HOSTMEM_OFF;
-				if (gpu_command(d, sizeof(*map),
-				    sizeof(struct gpu_hdr) + 2 * sizeof(uint32_t)) == RESP_OK_MAP_INFO)
-					bo = (volatile uint32_t *)ml_io_map(
-					    HOSTMEM_BASE + NATIVE_BO_HOSTMEM_OFF, NATIVE_BO_SIZE);
-			}
-		}
+		if (native_ccmd(d, shmem, MSM_CCMD_IOCTL_SIMPLE, ++seq, qpl, 4, 20, rspw, 5) &&
+		    (int32_t)rspw[1] == 0)
+			queue_id = rspw[4];
+		if (queue_id)
+			bo = native_alloc_bo(d, shmem, &seq, &cmd_blob, NATIVE_BO_BLOB_ID,
+			    NATIVE_BO_SIZE, bo_iova, NATIVE_BO_HOSTMEM_OFF);
 		if (bo) {
 			const uint32_t pl[] = { 0x02000000 /* MSM_SUBMIT_FENCE_SN_IN */, queue_id, 1, 1, 1,
 			    3 /* READ|WRITE */, NATIVE_BO_RESOURCE,
 			    (uint32_t)bo_iova, (uint32_t)(bo_iova >> 32),
 			    1 /* MSM_SUBMIT_CMD_BUF */, 0, 0, 40, 0, 0, 0, 0 };
-			uint64_t dl;
 
 			bo[0] = pkt7_hdr(CP_REG_WRITE_OP, 3);
 			bo[1] = 0;	/* tracker */
@@ -848,206 +1013,25 @@ gpu_native_context_test(struct gpu_device *d)
 			bo[8] = pkt7_hdr(CP_WAIT_MEM_WRITES_OP, 0);
 			bo[9] = pkt7_hdr(CP_WAIT_FOR_IDLE_OP, 0);
 			__builtin_arm_dmb(0xb);
-			(void)native_ccmd(d, shmem, MSM_CCMD_GEM_SUBMIT, 4, pl, 17, 0, NULL, 0);
-			clock_interval_to_deadline(5, NSEC_PER_SEC, &dl);
-			for (;;) {
-				const uint32_t wpl[] = { queue_id, 1 };
-
-				if (!native_ccmd(d, shmem, MSM_CCMD_WAIT_FENCE, seq, wpl, 2, 8, rspw, 2))
-					break;
-				if ((int32_t)rspw[1] == 0) {
-					gem_ok = true;
-					break;
-				}
-				if ((int32_t)rspw[1] != -110 /* -ETIMEDOUT */ ||
-				    mach_absolute_time() > dl)
-					break;
-				seq++;
-			}
-			if (gem_ok) {
-				__builtin_arm_dmb(0xb);
+			if (native_ccmd(d, shmem, MSM_CCMD_GEM_SUBMIT, ++seq, pl, 17, 0, NULL, 0) &&
+			    native_wait_fence(d, shmem, &seq, queue_id, 1)) {
 				magic = bo[0];
 				gem_ok = magic == NATIVE_MAGIC && seqno[2] == async0;
 			}
-			/* (the command buffer and the queue stay alive for the
-			 * scanout step below; both are let go there) */
 		}
 		printf("virtio-gpu: native context GEM submit %s (magic 0x%08x, expected 0x%08x, async_error %u)\n",
-			   gem_ok ? "passed" : "failed", magic, NATIVE_MAGIC, seqno[2]);
-		{
-			/* And one step further still: fill a frame buffer on
-			 * the GPU (CP_MEMCPY from a pattern buffer the guest
-			 * wrote) and put it on the display as a scanout blob. */
-			uint64_t src_iova = va_start + NATIVE_SRC_IOVA_OFF;
-			uint64_t frame_iova = va_start + NATIVE_FRAME_IOVA_OFF;
-			volatile uint32_t *src = NULL, *frame = NULL;
-			bool scan_ok = false;
-			uint32_t x, y;
+		    gem_ok ? "passed" : "failed", magic, NATIVE_MAGIC, seqno[2]);
+		if (gem_ok)
+			gpu_native_scanout = native_frame_test(d, shmem, &seq, queue_id, va_start, bo,
+			    width, height);
+		native_release_blob(d, &cmd_blob, false);
+		if (gpu_ready && queue_id) {
+			const uint32_t cpl[] = { DRM_IOCTL_MSM_SUBMITQUEUE_CLOSE, queue_id };
 
-			if (native_ccmd(d, shmem, MSM_CCMD_GEM_NEW, ++seq,
-			    (const uint32_t[]){ (uint32_t)src_iova, (uint32_t)(src_iova >> 32),
-				(uint32_t)NATIVE_FRAME_SIZE, (uint32_t)((uint64_t)NATIVE_FRAME_SIZE >> 32),
-				0, NATIVE_SRC_BLOB_ID }, 6, 0, NULL, 0) &&
-			    native_ccmd(d, shmem, MSM_CCMD_GEM_NEW, ++seq,
-			    (const uint32_t[]){ (uint32_t)frame_iova, (uint32_t)(frame_iova >> 32),
-				(uint32_t)NATIVE_FRAME_SIZE, (uint32_t)((uint64_t)NATIVE_FRAME_SIZE >> 32),
-				0, NATIVE_FRAME_BLOB_ID }, 6, 0, NULL, 0)) {
-				src = native_bo_blob(d, NATIVE_SRC_RESOURCE, NATIVE_SRC_BLOB_ID,
-				    NATIVE_FRAME_SIZE, NATIVE_SRC_HOSTMEM_OFF);
-				frame = native_bo_blob(d, NATIVE_FRAME_RESOURCE, NATIVE_FRAME_BLOB_ID,
-				    NATIVE_FRAME_SIZE, NATIVE_FRAME_HOSTMEM_OFF);
-			}
-			if (src && frame && bo) {
-				uint32_t pl[] = { 0x02000000 /* MSM_SUBMIT_FENCE_SN_IN */, queue_id, 3, 1, 2,
-				    1 /* READ */, NATIVE_SRC_RESOURCE,
-				    (uint32_t)src_iova, (uint32_t)(src_iova >> 32),
-				    2 /* WRITE */, NATIVE_FRAME_RESOURCE,
-				    (uint32_t)frame_iova, (uint32_t)(frame_iova >> 32),
-				    1 /* READ */, NATIVE_BO_RESOURCE,
-				    (uint32_t)bo_iova, (uint32_t)(bo_iova >> 32),
-				    1 /* MSM_SUBMIT_CMD_BUF */, 2, 0, 32, 0, 0, 0, 0 };
-				uint64_t dl;
-
-				for (y = 0; y < NATIVE_FRAME_H; y++) {
-					for (x = 0; x < NATIVE_FRAME_W; x++) {
-						src[y * NATIVE_FRAME_W + x] = 0xff000000u |
-						    ((x * 255 / (NATIVE_FRAME_W - 1)) << 16) |
-						    ((y * 255 / (NATIVE_FRAME_H - 1)) << 8) | 128;
-					}
-				}
-				__builtin_arm_dmb(0xb);
-				{
-					/* CP_MEMCPY in 256 KiB chunks: one packet for
-					 * the whole frame overruns the hardware. */
-					uint32_t off = 0, done = 0, total = NATIVE_FRAME_SIZE / 4;
-
-					while (done < total) {
-						uint32_t chunk = total - done;
-
-						if (chunk > 65536)
-							chunk = 65536;
-						bo[off++] = pkt7_hdr(CP_MEMCPY_OP, 5);
-						bo[off++] = chunk;
-						bo[off++] = (uint32_t)(src_iova + done * 4);
-						bo[off++] = (uint32_t)((src_iova + done * 4) >> 32);
-						bo[off++] = (uint32_t)(frame_iova + done * 4);
-						bo[off++] = (uint32_t)((frame_iova + done * 4) >> 32);
-						done += chunk;
-					}
-					bo[off++] = pkt7_hdr(CP_WAIT_MEM_WRITES_OP, 0);
-					bo[off++] = pkt7_hdr(CP_WAIT_FOR_IDLE_OP, 0);
-					pl[20] = off * 4;	/* cmd size */
-				}
-				__builtin_arm_dmb(0xb);
-				(void)native_ccmd(d, shmem, MSM_CCMD_GEM_SUBMIT, ++seq, pl, 25, 0, NULL, 0);
-				clock_interval_to_deadline(5, NSEC_PER_SEC, &dl);
-				for (;;) {
-					const uint32_t wpl[] = { queue_id, 2 };
-
-					if (!native_ccmd(d, shmem, MSM_CCMD_WAIT_FENCE, ++seq, wpl, 2, 8, rspw, 2))
-						break;
-					if ((int32_t)rspw[1] == 0) {
-						scan_ok = true;
-						break;
-					}
-					if ((int32_t)rspw[1] != -110 /* -ETIMEDOUT */ ||
-					    mach_absolute_time() > dl)
-						break;
-				}
-				if (scan_ok) {
-					__builtin_arm_dmb(0xb);
-					scan_ok = frame[0] == src[0] &&
-					    frame[NATIVE_FRAME_W * NATIVE_FRAME_H / 2] ==
-					    src[NATIVE_FRAME_W * NATIVE_FRAME_H / 2] &&
-					    frame[NATIVE_FRAME_W * NATIVE_FRAME_H - 1] ==
-					    src[NATIVE_FRAME_W * NATIVE_FRAME_H - 1] &&
-					    seqno[2] == async0;
-				}
-				{
-					/* Dump the GPU-filled frame to the serial
-					 * console in 16-pixel chunks (kernel printf
-					 * truncates long lines), so the host can
-					 * reconstruct the image: QEMU screendump has
-					 * no surface on the egl-headless console. */
-					static const char hexd[] = "0123456789abcdef";
-					static char line[8 + 16 * 8 + 1];
-					uint32_t yy;
-
-					for (yy = 0; yy < NATIVE_FRAME_H; yy++) {
-						uint32_t xx0;
-
-						for (xx0 = 0; xx0 < NATIVE_FRAME_W; xx0 += 16) {
-							char *p = line;
-							uint32_t xx;
-							int s;
-
-							*p++ = 'F'; *p++ = 'R'; *p++ = 'A'; *p++ = 'M';
-							*p++ = 'E'; *p++ = 'P'; *p++ = 'I'; *p++ = 'X';
-							for (xx = xx0; xx < xx0 + 16; xx++) {
-								uint32_t w = frame[yy * NATIVE_FRAME_W + xx];
-
-								for (s = 28; s >= 0; s -= 4)
-									*p++ = hexd[(w >> s) & 0xf];
-							}
-							*p = '\0';
-							printf("%s\n", line);
-						}
-					}
-				}
-				if (scan_ok) {
-					struct gpu_set_scanout_blob *ss = request(d, CMD_SET_SCANOUT_BLOB, sizeof(*ss));
-
-					ss->r.x = 0;
-					ss->r.y = 0;
-					ss->r.width = NATIVE_FRAME_W;
-					ss->r.height = NATIVE_FRAME_H;
-					ss->scanout_id = 0;
-					ss->resource_id = NATIVE_FRAME_RESOURCE;
-					ss->width = NATIVE_FRAME_W;
-					ss->height = NATIVE_FRAME_H;
-					ss->format = FORMAT_B8G8R8X8_UNORM;
-					ss->strides[0] = NATIVE_FRAME_W * 4;
-					{
-						uint32_t rtype = gpu_command(d, sizeof(*ss),
-						    sizeof(struct gpu_hdr));
-
-						scan_ok = rtype == RESP_OK_NODATA;
-					}
-					if (scan_ok)
-						gpu_native_scanout = true;
-				}
-				{
-					struct gpu_unmap_blob *unmap = request(d, CMD_RESOURCE_UNMAP_BLOB, sizeof(*unmap));
-					const uint32_t unref_src[] = { NATIVE_SRC_RESOURCE, 0 };
-
-					unmap->hdr.ctx_id = NATIVE_CTX;
-					unmap->resource_id = NATIVE_SRC_RESOURCE;
-					(void)gpu_command(d, sizeof(*unmap), sizeof(struct gpu_hdr));
-					(void)gpu_test_command(d, CMD_RESOURCE_UNREF, 0, unref_src, sizeof(unref_src));
-					unmap = request(d, CMD_RESOURCE_UNMAP_BLOB, sizeof(*unmap));
-					unmap->hdr.ctx_id = NATIVE_CTX;
-					unmap->resource_id = NATIVE_FRAME_RESOURCE;
-					(void)gpu_command(d, sizeof(*unmap), sizeof(struct gpu_hdr));
-					/* the frame resource itself stays: it is the scanout */
-				}
-			}
-			if (bo) {
-				struct gpu_unmap_blob *unmap = request(d, CMD_RESOURCE_UNMAP_BLOB, sizeof(*unmap));
-				const uint32_t unref_bo[] = { NATIVE_BO_RESOURCE, 0 };
-
-				unmap->hdr.ctx_id = NATIVE_CTX;
-				unmap->resource_id = NATIVE_BO_RESOURCE;
-				(void)gpu_command(d, sizeof(*unmap), sizeof(struct gpu_hdr));
-				(void)gpu_test_command(d, CMD_RESOURCE_UNREF, 0, unref_bo, sizeof(unref_bo));
-			}
-			if (queue_id) {
-				const uint32_t cpl[] = { DRM_IOCTL_MSM_SUBMITQUEUE_CLOSE, queue_id };
-
-				(void)native_ccmd(d, shmem, MSM_CCMD_IOCTL_SIMPLE, ++seq, cpl, 2, 8, rspw, 2);
-			}
-			printf("virtio-gpu: native context scanout %s (%ux%u gradient via CP_MEMCPY)\n",
-			    scan_ok ? "passed" : "failed", NATIVE_FRAME_W, NATIVE_FRAME_H);
+			(void)native_ccmd(d, shmem, MSM_CCMD_IOCTL_SIMPLE, ++seq, cpl, 2, 8, rspw, 2);
 		}
+		printf("virtio-gpu: native context scanout %s (%ux%u gradient via CP_MEMCPY)\n",
+		    gpu_native_scanout ? "passed" : "failed", width, height);
 	}
 	if (gpu_ready) {
 		if (shmem) {

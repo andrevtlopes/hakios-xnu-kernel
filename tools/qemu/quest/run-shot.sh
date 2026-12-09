@@ -1,11 +1,10 @@
 #!/system/bin/sh
-# run-native.sh, run until the guest's native test has put its GPU-filled frame on scanout 0
-# ("native context scanout passed"). The frame's pixels are in quest.serial as FRAMEPIX hex lines
-# (QEMU screendump has no surface on the egl-headless console here); reassembling them gives the
-# picture the GPU produced.
-# Out: quest.serial, quest.err, kgsl.samples.
+# Run the native test on the Quest. The guest emits FRAMEPIX lines in quest.serial
+# after verifying the GPU copy and submitting the scanout and flush requests.
+# RUN_DIR overrides the directory containing the loader, payload and QEMU modules.
+# Out: quest.serial, quest.err, quest.trace, kgsl.samples.
 set -eu
-cd /data/local/tmp/hakios-virgl-hw
+cd "${RUN_DIR:-/data/local/tmp/hakios-virgl-hw}"
 base=/data/local/tmp/hakios
 export QEMU_MODULE_DIR="$PWD/modules" LIBGL_DRIVERS_PATH="$PWD/dri" GBM_BACKENDS_PATH="$PWD/gbm" __EGL_VENDOR_LIBRARY_FILENAMES="$PWD/50_mesa.json"
 export XDG_RUNTIME_DIR="$PWD" MESA_SHADER_CACHE_DIR="$PWD/cache"
@@ -19,19 +18,27 @@ rm -f vars.fd quest.serial quest.err quest.trace; truncate -s 64M vars.fd
   -drive "if=pflash,format=raw,readonly=on,file=$base/edk2-aarch64-code.fd" -drive if=pflash,format=raw,file=vars.fd \
   -drive file=fat:rw:esp,format=raw,if=virtio -device virtio-rng-pci -device virtio-gpu-gl-device,drm_native_context=on,blob=on,hostmem=512M -device ramfb \
   -device loader,file=payload.bin,addr=0xF0000000,force-raw=on -display egl-headless,rendernode=/dev/null \
-  -serial file:quest.serial -no-reboot -nic none -global virtio-mmio.force-legacy=false \
+  -monitor none -serial file:quest.serial -no-reboot -nic none -global virtio-mmio.force-legacy=false \
   -trace 'enable=virtio_gpu_cmd_*,file=quest.trace' 2>quest.err &
 qpid=$!
+cleanup() {
+  kill "$qpid" 2>/dev/null || true
+  wait "$qpid" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 echo "qemu pid $qpid"
 end=$(( $(date +%s) + ${RUN:-120} ))
 : > kgsl.samples
 while kill -0 $qpid 2>/dev/null && [ "$(date +%s)" -lt "$end" ]; do
   { date +%s; for f in "/sys/class/kgsl/kgsl/proc/$qpid"/*; do [ -f "$f" ] && echo "$(basename "$f")=$(cat "$f" 2>/dev/null)"; done
     echo "gpu_busy=$(cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null)"; } >> kgsl.samples
-  if grep -q "native context scanout" quest.serial 2>/dev/null; then
-    sleep 2
+  if grep -q 'native context scanout ' quest.serial 2>/dev/null; then
     break
   fi
   sleep 2
 done
-kill $qpid 2>/dev/null || true; wait $qpid 2>/dev/null || true
+if ! grep -q 'native context scanout passed (' quest.serial 2>/dev/null; then
+  echo 'Native scanout did not pass. Check quest.serial and quest.err.' >&2
+  exit 1
+fi

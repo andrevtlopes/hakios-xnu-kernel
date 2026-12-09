@@ -63,16 +63,25 @@ the buffer) submitted with `GEM_SUBMIT` and waited on with `WAIT_FENCE`. Look fo
 virglrenderer's kgsl backend (`build/quest/virgl/`, not in this repository) instead of a DRM render node:
 the guest's own msm commands run on the Adreno 740 directly, with no VirGL translation.
 
-One step further still, the test fills a 320×240 gradient on the CPU, copies it into a frame buffer
-with a `CP_MEMCPY` command buffer on the Adreno, verifies the copy, and puts the frame on scanout 0
-with `SET_SCANOUT_BLOB`. Look for `native context scanout passed (320x240 gradient via CP_MEMCPY)`.
-The frame is 320×240 because this `CP_MEMCPY` path stops at 262144 dwords (1 MiB): at 640×480 the
-copy is correct up to that word and garbage beyond it. The pixels are also dumped to the serial
-console as `FRAMEPIX` hex (16 pixels a line; kernel `printf` truncates long lines), and
-`tools/qemu/quest/run-shot.sh` runs the test on a Quest 3 leaving that dump in `quest.serial` —
-reassembling it gives the picture the GPU produced. QEMU's own `screendump` cannot be used here:
-the egl-headless console has no surface with `rendernode=/dev/null`, so the monitor answers
-`no surface` even though the scanout blob was accepted.
+The test fills a gradient source on the CPU and copies it into a separate frame buffer on the
+Adreno. After the fence, it checks every word of both buffers against the expected gradient,
+sets the blob on scanout 0 with `SET_SCANOUT_BLOB`, and sends `RESOURCE_FLUSH`. Mode
+`virtio_gpu_native_test=1` uses 320×240. Set it to `2` in the payload cmdline for 640×480.
+The larger mode copies 1,228,800 bytes in one submission with five `CP_MEMCPY` packets. The
+earlier 640×480 attempt had overlapping guest hostmem mappings for the source and destination.
+With separate 2 MiB slots, the copy passes beyond the earlier 1 MiB failure point.
+
+`tools/qemu/quest/run-shot.sh` exits successfully when the guest reports `native context scanout passed`.
+Check `quest.trace` for both `set_scanout_blob` on scanout 0 and `res_flush` for resource `0x6`.
+After pulling `quest.serial` with adb, verify the `FRAMEPIX` lines and reconstruct the image with:
+
+```sh
+python3 tools/qemu/quest/framepix.py quest.serial frame.ppm
+```
+
+This image comes from the GPU destination buffer mapped into the guest. QEMU's `screendump`
+looks for a software console surface and returns `no surface` for this DMA-BUF scanout. The
+trace and guest response establish that QEMU accepted the blob and flush requests.
 
 Stock QEMU 11.1.4 cannot do this over mmio, for two reasons, both patched in
 `tools/qemu/quest/qemu-virtio-gpu-gl-hostmem.patch` (apply it to a v11.1.4 tree, build only the one module,
