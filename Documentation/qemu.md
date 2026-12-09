@@ -63,6 +63,17 @@ the buffer) submitted with `GEM_SUBMIT` and waited on with `WAIT_FENCE`. Look fo
 virglrenderer's kgsl backend (`build/quest/virgl/`, not in this repository) instead of a DRM render node:
 the guest's own msm commands run on the Adreno 740 directly, with no VirGL translation.
 
+One step further still, the test fills a 320×240 gradient on the CPU, copies it into a frame buffer
+with a `CP_MEMCPY` command buffer on the Adreno, verifies the copy, and puts the frame on scanout 0
+with `SET_SCANOUT_BLOB`. Look for `native context scanout passed (320x240 gradient via CP_MEMCPY)`.
+The frame is 320×240 because this `CP_MEMCPY` path stops at 262144 dwords (1 MiB): at 640×480 the
+copy is correct up to that word and garbage beyond it. The pixels are also dumped to the serial
+console as `FRAMEPIX` hex (16 pixels a line; kernel `printf` truncates long lines), and
+`tools/qemu/quest/run-shot.sh` runs the test on a Quest 3 leaving that dump in `quest.serial` —
+reassembling it gives the picture the GPU produced. QEMU's own `screendump` cannot be used here:
+the egl-headless console has no surface with `rendernode=/dev/null`, so the monitor answers
+`no surface` even though the scanout blob was accepted.
+
 Stock QEMU 11.1.4 cannot do this over mmio, for two reasons, both patched in
 `tools/qemu/quest/qemu-virtio-gpu-gl-hostmem.patch` (apply it to a v11.1.4 tree, build only the one module,
 and replace Debian's `hw-display-virtio-gpu-gl.so` with it, keeping the Debian file as `.so.debian`):
