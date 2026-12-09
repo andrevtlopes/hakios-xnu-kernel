@@ -154,7 +154,8 @@ vulkan_boot_test(unsigned mode)
 		 * which a process on this GPU has no use for) */
 		/* (the runtime disk lacks /usr/lib/libobjc-trampolines.dylib, which the plug-in's stand-ins need: dyld
 		 * finds it by its leaf name in /hakios/lib) */
-		char *api[] = { "/sbin/launchd", "vkchroot", "DYLD_LIBRARY_PATH=/hakios/lib", "/hakios/metal-api", NULL };
+		char *api[] = { "/sbin/launchd", "vkchroot", "DYLD_LIBRARY_PATH=/hakios/lib", "/hakios/metal-api",
+		    "/hakios/metal-api.metallib", NULL };
 		step = "mount extensions";
 		error = syscall6(SYS_mount, (long)"ramfs", (long)"/mnt/System/Library/Extensions", 0, (long)"ramfs", 0, 0);
 		if (error)
@@ -170,7 +171,7 @@ vulkan_boot_test(unsigned mode)
 		if (copy_file("libobjc-trampolines.dylib", "/mnt/hakios/lib/libobjc-trampolines.dylib"))
 			goto failed;
 		step = "metal-api";
-		if (copy_bundle_file("metal-api") || run_in_runtime(api))
+		if (copy_bundle_file("metal-api") || copy_bundle_file("metal-api.metallib") || run_in_runtime(api))
 			goto failed;
 		say("Metal guest: passed\n");
 		return;

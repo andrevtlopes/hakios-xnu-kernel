@@ -11,6 +11,8 @@
 #               $XNUDEPS/host/bin/xnu-clang
 #   IOS_ARCH    arm64e (the default: iOS 26 and 27 load nothing else into their processes) or arm64 (16.5)
 #   THEOS       theos, for iPhoneOS16.5.sdk
+#   MESA_TARGET xros: for the visionOS guest instead (tools/guest-metal.sh), with Xcode's clang and visionOS SDK
+#               (neither the kernel's compiler nor theos is needed then), into build-xros-$IOS_ARCH/
 #
 # Mesa's release archive is taken from $XNUDEPS/build/mesa when it is there, else fetched from
 # archive.mesa3d.org; either way it is checked against the hash below. The sources are unpacked and patched
@@ -22,11 +24,22 @@ VERSION=25.0.7
 SHA256=592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${XNUDEPS:?set XNUDEPS (source kernel/env.sh)}"
-: "${THEOS:?set THEOS (source kernel/env.sh)}"
+: "${THEOS:=}"
 IOS_ARCH=${IOS_ARCH:-arm64e}
-CC=$XNUDEPS/host/bin/xnu-clang
-SDK=${DARWIN_SDK:-$THEOS/sdks/iPhoneOS16.5.sdk}   # (DARWIN_SDK: as kernel/build.sh takes it)
-[ -x "$CC" ] || { echo "mk-mesa.sh: no $CC: build the kernel first (kernel/build.sh)" >&2; exit 1; }
+if [ "${MESA_TARGET:-}" = xros ]; then
+	SDK=$(xcrun --sdk xros --show-sdk-path)
+	CC=$(xcrun --sdk xros -f clang)
+	CROSS=(-target "$IOS_ARCH-apple-xros2.0")
+	FLAVOUR=xros-
+	unset LDFLAGS CPPFLAGS CFLAGS CXXFLAGS   # (a Mac's, for its own programs: Homebrew's "-L /opt/..." breaks meson's link tests)
+else
+	: "${THEOS:?set THEOS (source kernel/env.sh)}"
+	CC=$XNUDEPS/host/bin/xnu-clang
+	SDK=${DARWIN_SDK:-$THEOS/sdks/iPhoneOS16.5.sdk}   # (DARWIN_SDK: as kernel/build.sh takes it)
+	[ -x "$CC" ] || { echo "mk-mesa.sh: no $CC: build the kernel first (kernel/build.sh)" >&2; exit 1; }
+	CROSS=(-arch "$IOS_ARCH")
+	FLAVOUR=
+fi
 [ -d "$SDK" ] || { echo "mk-mesa.sh: no $SDK" >&2; exit 1; }
 B=$XNUDEPS/build/mesa
 mkdir -p "$B"
@@ -64,12 +77,14 @@ if [ ! -x venv/bin/python3 ]; then
 	python3 -m venv venv
 	venv/bin/pip -q install mako pyyaml packaging
 fi
+command -v meson > /dev/null || [ -x venv/bin/meson ] || venv/bin/pip -q install meson
 export PATH=$B/venv/bin:$PATH
-cat > cross-$IOS_ARCH.ini <<INI
+CROSS_INI=$(printf "'%s', " "${CROSS[@]}")
+cat > cross-$FLAVOUR$IOS_ARCH.ini <<INI
 [binaries]
-c = ['$CC', '-arch', '$IOS_ARCH', '-isysroot', '$SDK', '-D_DARWIN_C_SOURCE']
-cpp = ['$CC++', '-arch', '$IOS_ARCH', '-isysroot', '$SDK', '-D_DARWIN_C_SOURCE', '-fuse-cxa-atexit']
-objc = ['$CC', '-arch', '$IOS_ARCH', '-isysroot', '$SDK', '-D_DARWIN_C_SOURCE']
+c = ['$CC', $CROSS_INI'-isysroot', '$SDK', '-D_DARWIN_C_SOURCE']
+cpp = ['$CC++', $CROSS_INI'-isysroot', '$SDK', '-D_DARWIN_C_SOURCE', '-fuse-cxa-atexit']
+objc = ['$CC', $CROSS_INI'-isysroot', '$SDK', '-D_DARWIN_C_SOURCE']
 ar = 'llvm-ar'
 ranlib = 'llvm-ranlib'
 strip = 'llvm-strip'
@@ -87,20 +102,20 @@ needs_exe_wrapper = true
 INI
 # set up as the OpenGL build of the first generation was (softpipe and freedreno behind OSMesa), which is the
 # configuration known to set up on this target; only the compiler's archives are built from it
-BUILD=build-$IOS_ARCH
-[ -f $BUILD/build.ninja ] || meson setup $BUILD mesa-$VERSION --cross-file cross-$IOS_ARCH.ini --wrap-mode=nofallback \
+BUILD=build-$FLAVOUR$IOS_ARCH
+[ -f $BUILD/build.ninja ] || meson setup $BUILD mesa-$VERSION --cross-file cross-$FLAVOUR$IOS_ARCH.ini --wrap-mode=nofallback \
 	--prefix=/hakios --libdir=lib --buildtype=release -Db_ndebug=true \
 	-Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm -Dvulkan-drivers= -Dglx=disabled \
 	-Degl=disabled -Dgbm=disabled -Dosmesa=true -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled \
 	-Dgles2=enabled -Dopengl=true -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled \
 	-Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled \
-	-Dgallium-va=disabled -Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false > meson-setup-$IOS_ARCH.log
+	-Dgallium-va=disabled -Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false > meson-setup-$FLAVOUR$IOS_ARCH.log
 # the archives tools/compiler.mk links, in its order (MESA_ARCHIVE_PATHS of tools/kernels.mk)
 ARCHIVES="src/compiler/air/libair.a $(awk '/^MESA_ARCHIVE_PATHS *=/ { on = 1; next }
 	on { line = $0; more = line ~ /\\[ \t]*$/; sub(/\\[ \t]*$/, "", line); print line; if (!more) exit }' \
 	"$HERE/kernels.mk" | tr -s ' \t\n' ' ')"
-ninja -C $BUILD $ARCHIVES > ninja-$IOS_ARCH.log
+ninja -C $BUILD $ARCHIVES > ninja-$FLAVOUR$IOS_ARCH.log
 for a in $ARCHIVES; do
-	[ -s $BUILD/$a ] || { echo "mk-mesa.sh: $BUILD/$a was not made (ninja-$IOS_ARCH.log)" >&2; exit 1; }
+	[ -s $BUILD/$a ] || { echo "mk-mesa.sh: $BUILD/$a was not made (ninja-$FLAVOUR$IOS_ARCH.log)" >&2; exit 1; }
 done
-echo "mk-mesa.sh: Mesa $VERSION's compiler for $IOS_ARCH iOS: $(echo $ARCHIVES | wc -w) archives in $B/$BUILD"
+echo "mk-mesa.sh: Mesa $VERSION's compiler for $IOS_ARCH ${MESA_TARGET:-iOS}: $(echo $ARCHIVES | wc -w) archives in $B/$BUILD"

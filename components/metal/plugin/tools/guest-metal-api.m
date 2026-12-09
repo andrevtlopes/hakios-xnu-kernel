@@ -31,7 +31,101 @@ static void sayDiscovery(void) {
     printf("metal-api MTLCopyAllDevices: %lu\n", (unsigned long)all.count);
 }
 
-int main(void) {
+static int failed(const char* what, NSError* error) {
+    fprintf(stderr, "Metal guest: %s: %s\n", what, error ? error.description.UTF8String : "(no error)");
+    return 1;
+}
+
+static int waited(id<MTLCommandBuffer> cb, const char* what) {
+    [cb commit];
+    [cb waitUntilCompleted];
+    return cb.status == MTLCommandBufferStatusCompleted ? 0 : failed(what, cb.error);
+}
+
+// The library LIBRARY (tools/guest-metal-api.metal, built by Xcode's Metal compiler) through the plug-in's compiler:
+// a compute kernel, then a triangle with a colour at each corner into a 256 x 256 texture, which goes out on the
+// console as hex rows ("metal-api image" lines) for a picture to be made of it
+static int shaders(id<MTLDevice> device, id<MTLCommandQueue> queue, const char* path) {
+    NSError* error = nil;
+    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&error];
+    if (library == nil) return failed("newLibraryWithURL", error);
+    id<MTLComputePipelineState> fill = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"fill"] error:&error];
+    if (fill == nil) return failed("compute pipeline", error);
+    const NSUInteger count = 4096;
+    id<MTLBuffer> out = [device newBufferWithLength:count * 4 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> compute = [cb computeCommandEncoder];
+    [compute setComputePipelineState:fill];
+    [compute setBuffer:out offset:0 atIndex:0];
+    [compute dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [compute endEncoding];
+    if (waited(cb, "compute")) return 1;
+    const uint32_t* words = out.contents;
+    for (NSUInteger i = 0; i < count; i++) {
+        if (words[i] != i * 3 + 1) {
+            fprintf(stderr, "Metal guest: fill[%lu] = %u, expected %lu\n", (unsigned long)i, words[i], (unsigned long)(i * 3 + 1));
+            return 1;
+        }
+    }
+    printf("metal-api compute ok: %lu threads of kernel fill, every word checked\n", (unsigned long)count);
+
+    MTLRenderPipelineDescriptor* rd = [MTLRenderPipelineDescriptor new];
+    rd.vertexFunction = [library newFunctionWithName:@"triangle_vs"];
+    rd.fragmentFunction = [library newFunctionWithName:@"triangle_fs"];
+    rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:rd error:&error];
+    if (pipeline == nil) return failed("render pipeline", error);
+    const NSUInteger side = 256;
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:side height:side mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> target = [device newTextureWithDescriptor:td];
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0.1, 0.1, 0.1, 1);
+    const float positions[] = {0, 0.8f, -0.8f, -0.8f, 0.8f, -0.8f};
+    const float colours[] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};   // (float3: 16 bytes each in a constant buffer)
+    cb = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> render = [cb renderCommandEncoderWithDescriptor:pass];
+    [render setRenderPipelineState:pipeline];
+    [render setVertexBytes:positions length:sizeof(positions) atIndex:0];
+    [render setVertexBytes:colours length:sizeof(colours) atIndex:1];
+    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [render endEncoding];
+    if (waited(cb, "render")) return 1;
+    static uint8_t pixels[256 * 256 * 4];
+    [target getBytes:pixels bytesPerRow:side * 4 fromRegion:MTLRegionMake2D(0, 0, side, side) mipmapLevel:0];
+    // the clear outside, and each corner's colour strongest near it (NDC y up: the top vertex is row 25.6)
+    struct { unsigned x, y, channel; const char* name; } at[] = {{128, 40, 0, "red, near the top"},
+        {45, 220, 1, "green, near the bottom left"}, {211, 220, 2, "blue, near the bottom right"}};
+    const uint8_t* corner = pixels + (2 * side + 2) * 4;
+    if (corner[0] != 26 || corner[1] != 26 || corner[2] != 26 || corner[3] != 255) {
+        fprintf(stderr, "Metal guest: clear pixel %u,%u,%u,%u\n", corner[0], corner[1], corner[2], corner[3]);
+        return 1;
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        const uint8_t* p = pixels + (at[i].y * side + at[i].x) * 4;
+        unsigned mine = p[at[i].channel], other = p[(at[i].channel + 1) % 3] + p[(at[i].channel + 2) % 3];
+        if (mine < 160 || other > 120 || p[3] != 255) {
+            fprintf(stderr, "Metal guest: pixel (%u,%u) %u,%u,%u,%u is not %s\n", at[i].x, at[i].y, p[0], p[1], p[2], p[3], at[i].name);
+            return 1;
+        }
+    }
+    printf("metal-api render ok: a triangle of three colours through MTLRenderCommandEncoder, clear and corners checked\n");
+    printf("metal-api image %lu %lu\n", (unsigned long)side, (unsigned long)side);
+    char line[256 * 6 + 1];
+    for (NSUInteger y = 0; y < side; y++) {
+        for (NSUInteger x = 0; x < side; x++) snprintf(line + 6 * x, 7, "%02x%02x%02x", pixels[(y * side + x) * 4],
+                                                       pixels[(y * side + x) * 4 + 1], pixels[(y * side + x) * 4 + 2]);
+        printf("metal-api row %03lu %s\n", (unsigned long)y, line);
+    }
+    fflush(stdout);
+    return 0;
+}
+
+int main(int argc, char** argv) {
     @autoreleasepool {
         sayDiscovery();
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -78,6 +172,7 @@ int main(void) {
         }
         printf("metal-api blit ok: %lu bytes copied and %lu filled through MTLBlitCommandEncoder, every byte checked\n",
                (unsigned long)(size - filled), (unsigned long)filled);
+        if (argc < 2) return 0;
+        return shaders(device, queue, argv[1]);
     }
-    return 0;
 }

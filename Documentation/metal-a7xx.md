@@ -209,9 +209,20 @@ The guest's setup, boot mode `virtio_gpu_metal_api_test=1` (`tools/qemu-init/vul
   passes `NAME=VALUE` words before the program into its environment.
 
 The plug-in and the test are arm64e, as the dylib and visionOS's own processes are, and both are signed ad hoc:
-dyld refuses an unsigned bundle. `OUT=DIR components/metal/plugin/tools/guest-metal.sh` builds them, without Mesa so
-far: pipelines are refused. Pack DIR with `HAKIOS_QEMU_GPU_BUNDLE=DIR tools/qemu-root.sh`, and boot with
+dyld refuses an unsigned bundle. `OUT=DIR components/metal/plugin/tools/guest-metal.sh` builds them. Pack DIR with
+`HAKIOS_QEMU_GPU_BUNDLE=DIR tools/qemu-root.sh`, and boot with
 `metal=1 metal_all=1 virtio_gpu_user=1 virtio_gpu_metal_api_test=1` and `METAL_TEST=1` for `run-shot.sh`.
+
+**Shaders in the guest.** `MESA_TARGET=xros tools/mk-mesa.sh` builds Mesa's compiler for visionOS arm64e with Xcode's
+clang and SDK, into `$XNUDEPS/build/mesa/build-xros-arm64e`. `MESA_ROOT=$XNUDEPS/build/mesa` puts that compiler into
+the plug-in built by `guest-metal.sh`, which is then 9.3 MB. The test's shaders are `tools/guest-metal-api.metal`,
+compiled by Xcode's Metal compiler into a `.metallib`, as an app ships them. In the guest on 2026-12-09:
+- `newLibraryWithURL:` read the library;
+- a compute kernel ran 4096 threads, every word checked;
+- a vertex and fragment pipeline (197 ms to compile and link) drew a triangle with a colour at each corner into a
+  256×256 target, and its clear and its corners checked out.
+
+The test prints the image as `metal-api row` lines on the console, from which the picture can be rebuilt.
 
 ## Bring-up
 
