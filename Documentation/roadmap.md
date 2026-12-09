@@ -27,17 +27,18 @@ because it needs no Apple graphics stack.
 | 0 | Feasibility: kgsl reachable from an unrooted app; QEMU runs on the Quest | done |
 | 1 | The full visionOS boot (Apple launchd, root on a virtio disk) fits and runs on the Quest | done |
 | 2 | XNU virtio-gpu driver: native-context transport, buffers, submit, fence, scanout | done as a one-client probe; see [Driver gaps](#xnu-virtio-gpu-driver-gaps) |
-| 3 | Vulkan through Turnip in the guest, standard WSI | in progress, tracked in [quest-vulkan-plan.md](quest-vulkan-plan.md) |
+| 3 | Vulkan through Turnip in the guest, standard WSI | done (`vkcube` on the Adreno 740; seeing it inside the headset is still pending), see [quest-vulkan-plan.md](quest-vulkan-plan.md) |
 | 4 | Host side: QEMU with our virglrenderer and its kgsl backend | working; built by `mk-virgl.sh`, see [Host backend](#host-backend) |
 | 5 | Device identity: report a Vision Pro, not an iPhone | in progress, see [Identity](#device-identity) |
 | 6 | Make the boot a usable system (crashes, disk, ABI drift, RAM) | open, see [System health](#system-health) |
-| 7 | Spatial feasibility: what visionOS needs to render stereo and to know the head's pose | open, **do this before phase 8** |
+| 7 | Spatial feasibility: what visionOS needs to render stereo and to know the head's pose | read from the libraries, not yet run; see [spatial-feasibility.md](spatial-feasibility.md) |
 | 8 | Metal: the Adreno driver on the Quest's GPU generation | open, see [Metal](#metal) |
 | 9 | OpenXR presentation and input | open, see [OpenXR](#openxr-and-spatial-output) |
 | 10 | Performance | open, measured by Vulkan milestone 4 |
 
-Order: 3 and 5 now (independent of each other), then 7, then 6 and the many-client driver work, then 8, then 9, with 10
-decided by measurement.
+Order: 5, 7 and the 7xx port of the Metal driver (phase 8, item 1) now, independent of each other; then 6 and the
+many-client driver work; then the rest of 8; then 9, with 10 decided by measurement. The Metal driver is needed whatever
+phase 7 finds: a flat visionOS window draws through Metal too.
 
 ## XNU virtio-gpu driver gaps
 
@@ -128,7 +129,7 @@ The risk is on the visionOS side, not OpenXR's:
 - **Input.** visionOS is driven by eye gaze and pinch; the Quest 3 has no eye tracking. Head gaze or a controller ray stands
   in, delivered as HID events.
 
-Phase 7 exists to answer these by reading the visionOS system libraries, before any GPU work for them. If pose or display
+Phase 7 answers these by reading the visionOS system libraries, before any GPU work for them ([spatial-feasibility.md](spatial-feasibility.md): the pose comes from the R1 coprocessor through wakeboardd, the compositor, which is where to feed the Quest's pose). If pose or display
 cannot be provided, the target falls back to a flat visionOS window in the headset (see the last milestone of the Vulkan
 roadmap).
 

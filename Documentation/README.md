@@ -10,6 +10,7 @@
 | [images.md](images.md) | One image for a phone: the loader, the kernel and the boot arguments in one file, booted with one command, kept in the phone's own repository; which iPhone Darwin is told it is, without Apple's data in it. |
 | [qemu.md](qemu.md) | The kernel in QEMU: booted as a phone boots it, its own root and shell; the network, a second disk, sound, input, processes, threads; what `make qemu` holds. |
 | [roadmap.md](roadmap.md) | The master plan: spatial visionOS on the Quest 3, its phases and status, the virtio-gpu driver gaps, device identity, Metal and OpenXR. |
+| [spatial-feasibility.md](spatial-feasibility.md) | Phase 7: where visionOS gets its eye images and head pose (wakeboardd and the R1 coprocessor), and where to feed the Quest's pose instead. |
 | [whats-new.ru.md](whats-new.ru.md) | In Russian: what changed in the last days, in a page, each with its document. |
 | [phone-test.ru.md](phone-test.ru.md) | In Russian: a day with the phone -- the runs in order, what each must say, Bluetooth step by step, what to send back. |
 | [quickstart.ru.md](quickstart.ru.md) | In Russian: from a clean Ubuntu to one image for your own phone, booted with one command; a phone in its own repository; the commands of everyday work. |
