@@ -69,6 +69,8 @@ The driver runs on the Quest 3 as a plain Android program, through `src/kgsl_tra
 | write, memcpy | `CP_MEM_WRITE` and a 64 KiB `CP_MEMCPY` from the driver's packet builder | every word as written |
 | blit | the driver's `CommandQueue`: a fill and a copy of 100 KB | every byte; 0.67 ms on the GPU |
 | compute | the driver's dispatch of `fill_id` (16 groups of 64), with the A7xx stream | all 1024 words; 0.35 ms on the GPU |
+| clear | a pass with no draw (`CommandBuffer::clear`): the 2D engine fills a 64x64 RGBA8 target | every pixel the clear colour; 0.34 ms on the GPU |
+| draw | one sysmem draw of `tri_color` over a green clear, with the A7xx stream | 2016 pixels drawn (the triangle's half), gradient colours; 0.34 ms on the GPU |
 
 The A7xx compute stream is computerator's A7XX path (`include/hakios-metal/a7xx.hpp`, `compute::Options::gen`): the
 moved registers, `SP_CS_WGE_CNTL` and `SP_CS_WIE_CNTL_0/1` in place of the HLSQ pair, `SP_CS_NDRANGE_7`, the A7XX cache
@@ -87,8 +89,21 @@ docker run --rm -v "$PWD":/src -w /src mesa-sid-build sh -c 'for f in src/pm4.cp
 adb push out/kgsl/kgsl-probe /data/local/tmp/hakios-metal/ && adb shell /data/local/tmp/hakios-metal/kgsl-probe
 ```
 
-Next: the render pass (one sysmem draw), which needs the moved and redefined registers of the table above and the A7xx
-start of a command buffer (`tu_init_hw<A7XX>`).
+The A7xx render stream is `render::Options::gen` 7 (`render.cpp`'s `passStart`/`fillStream`/`passTail` and the draw's
+program, FS-input and rasterizer groups), following turnip's `tu_init_hw<A7XX>`, `tu6_init_static_regs<A7XX>`,
+`emit_rb_ccu_cntl<A7XX>`, `tu6_sysmem_render_begin<A7XX>` and the r2d clear path: `CP_THREAD_CONTROL` on both threads
+for the batch start (back to BR for the draws), the four invalidates as `CP_EVENT_WRITE7`, `SP_UPDATE_CNTL` with eight
+bindless bases, the static half of `RB_CCU_CNTL` plus `RB_CCU_CACHE_CNTL` for sysmem (depth cache 6 x 256 KiB at 0,
+colour 6 x 64 KiB after it), the chip's magic registers, `RB_BUFFER_CNTL`/`RB_CLEAR_TARGET` for sysmem, the moved
+`SP_*_CONST_CONFIG`/`SP_REG_PROG_ID_*`/`SP_PS_WAVE_CNTL`/`SP_PS_CNTL_1` and `PC_DGEN_RAST_CNTL`, no `RB_RENDER_CNTL`
+(turnip writes none on A7XX), and the seqno-less CCU cleans with `CACHE_FLUSH7` in the tail. `CommandBuffer` sets
+`gen` from the chip id, as for compute; GMEM stays A6XX-only (a gen-7 pass is drawn in sysmem). The fake GPU learned
+the A7XX spellings (`FakeGpu::setChipId`), and `make test` covers the clear's pixels and the draw's stream on it
+(325 tests). Not yet ported: GMEM tiling and binning, the 2D copy's source registers (`TPL1_A2D_SRC_TEXTURE_*` in
+`encodeBlit`), a compressed target's flag handling (there is no `FLAG_MRTS` bit to set on A7XX), and the shading-rate
+lookup table in the static writes (no stage here reads a shading rate).
+
+Next: the CoreAnimation passes (several draws in one pass, textures sampled in the FS), then GMEM.
 
 ## Bring-up
 

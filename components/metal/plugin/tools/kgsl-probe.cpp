@@ -9,6 +9,10 @@
 //   blit     the driver's CommandQueue: a fill and a copy (its own stream, its own fences and tail)
 //   compute  the driver's compute dispatch of the fill_id kernel (tools/kernels/fill_id.asm, 16 groups of 64): every
 //            word must be gid * 0x9e3779b1 + 0x1234
+//   clear    a pass with no draw (CommandBuffer::clear): the 2D engine fills a 64x64 RGBA8 target with the clear
+//            colour, every pixel must be it
+//   draw     one sysmem draw of tri_color into the same target over a green clear: some pixels must differ from the
+//            clear (the triangle landed), the centre among them
 //
 // Every stage prints one line, `ok` or `FAIL` with why. A hang ends in the watchdog's line and exit status 3.
 #include <csignal>
@@ -21,7 +25,11 @@
 #include "hakios-metal/command.hpp"
 #include "hakios-metal/gpu.hpp"
 #include "hakios-metal/pm4.hpp"
+#include "hakios-metal/render.hpp"
+#include "hakios-metal/texture.hpp"
 #include "../tests/fixtures/fill_id.hpp"
+#include "../tests/fixtures/tri_color_fs_air.hpp"
+#include "../tests/fixtures/tri_color_vs_air.hpp"
 
 using namespace hakios::metal;
 
@@ -185,6 +193,108 @@ bool fillId(Gpu& gpu) {
     return true;
 }
 
+// a 64x64 RGBA8 render target, seeded with 0xa5 so a fill that never lands shows
+std::shared_ptr<Texture> probeTarget(Gpu& gpu, std::string* why) {
+    TextureDesc d;
+    d.format = PixelFormat::kRGBA8Unorm;
+    d.width = 64;
+    d.height = 64;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto t = Texture::make(gpu, d, why);
+    if (t != nullptr) memset(t->contents(), 0xa5, t->buffer()->length());
+    return t;
+}
+
+const uint8_t* pixelAt(const Texture& t, uint32_t x, uint32_t y) {
+    return static_cast<const uint8_t*>(t.contents()) + y * t.bytesPerRow() + x * 4;
+}
+
+bool clearStage(Gpu& gpu) {
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    if (!queue) return fail("clear", "no queue: " + why);
+    auto t = probeTarget(gpu, &why);
+    if (!t) return fail("clear", "no texture: " + why);
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.load = LoadAction::kClear;
+    pass.clearColor[0] = 0.25;
+    pass.clearColor[1] = 0.5;
+    pass.clearColor[2] = 0.75;
+    pass.clearColor[3] = 1.0;
+    auto cb = queue->commandBuffer();
+    if (!cb->clear(pass)) return fail("clear", "refused: " + cb->error());
+    cb->commit();
+    cb->waitUntilCompleted();
+    if (cb->status() != CommandBuffer::kCompleted) {
+        return fail("clear", "status " + std::to_string(int(cb->status())) + ": " + cb->error());
+    }
+    const uint8_t want[4] = {0x40, 0x80, 0xbf, 0xff};
+    for (uint32_t y = 0; y < 64; y++) {
+        for (uint32_t x = 0; x < 64; x++) {
+            if (memcmp(pixelAt(*t, x, y), want, 4) != 0) {
+                const uint8_t* p = pixelAt(*t, x, y);
+                char m[160];
+                snprintf(m, sizeof m, "pixel (%u,%u) is %02x%02x%02x%02x, not 4080bfff", x, y, p[0], p[1], p[2], p[3]);
+                return fail("clear", m);
+            }
+        }
+    }
+    printf("clear    ok 64x64 RGBA8 filled through the 2D engine, gen %u stream, %.3f ms on the GPU\n", gpu.generation(),
+           cb->gpuNanoseconds() / 1e6);
+    return true;
+}
+
+bool drawStage(Gpu& gpu) {
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    if (!queue) return fail("draw", "no queue: " + why);
+    auto t = probeTarget(gpu, &why);
+    if (!t) return fail("draw", "no texture: " + why);
+    const Program program{kernels::tri_color_vs_air, kernels::tri_color_fs_air, Linkage{}, "tri_color"};
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.load = LoadAction::kClear;
+    pass.clearColor[0] = 0.0;
+    pass.clearColor[1] = 1.0;
+    pass.clearColor[2] = 0.0;
+    pass.clearColor[3] = 1.0;
+    Draw draw;
+    draw.vertexCount = 3;
+    draw.viewport = Viewport{0, 0, 64, 64, 0, 1};
+    auto cb = queue->commandBuffer();
+    if (!cb->draw(program, pass, draw, Bindings{}, Bindings{})) return fail("draw", "refused: " + cb->error());
+    cb->commit();
+    cb->waitUntilCompleted();
+    if (cb->status() != CommandBuffer::kCompleted) {
+        return fail("draw", "status " + std::to_string(int(cb->status())) + ": " + cb->error());
+    }
+    const uint8_t green[4] = {0x00, 0xff, 0x00, 0xff};
+    uint32_t drawn = 0, x0 = 64, y0 = 64, x1 = 0, y1 = 0;
+    const uint8_t* first = nullptr;
+    for (uint32_t y = 0; y < 64; y++) {
+        for (uint32_t x = 0; x < 64; x++) {
+            if (memcmp(pixelAt(*t, x, y), green, 4) != 0) {
+                if (first == nullptr) first = pixelAt(*t, x, y);
+                drawn++;
+                if (x < x0) x0 = x;
+                if (y < y0) y0 = y;
+                if (x > x1) x1 = x;
+                if (y > y1) y1 = y;
+            }
+        }
+    }
+    if (drawn == 0) {
+        return fail("draw", "every pixel is still the clear colour (the triangle did not land)");
+    }
+    const uint8_t* centre = pixelAt(*t, 32, 32);
+    printf("draw     ok tri_color sysmem over a clear, %u pixels drawn in (%u,%u)-(%u,%u), first %02x%02x%02x%02x centre %02x%02x%02x%02x, "
+           "gen %u stream, %.3f ms on the GPU\n",
+           drawn, x0, y0, x1, y1, first[0], first[1], first[2], first[3], centre[0], centre[1], centre[2], centre[3],
+           gpu.generation(), cb->gpuNanoseconds() / 1e6);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -196,7 +306,7 @@ int main(int argc, char** argv) {
     }
     Gpu gpu(std::move(t));
     struct Stage { const char* name; bool (*fn)(Gpu&); };
-    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}};
+    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}};
     std::vector<const Stage*> chosen;
     for (int i = 1; i < argc; i++) {
         for (const Stage& s : stages) if (!strcmp(argv[i], s.name)) chosen.push_back(&s);

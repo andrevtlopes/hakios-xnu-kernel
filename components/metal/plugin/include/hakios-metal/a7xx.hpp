@@ -1,5 +1,6 @@
 // What the A7xx generation (the Quest 3's Adreno 740, chip id 0x43050b00, Mesa's "FD740v3") takes differently from the
-// A6xx registers and packets of a6xx.hpp, for the paths ported so far (the compute dispatch).
+// A6xx registers and packets of a6xx.hpp, for the paths ported so far (the compute dispatch and the sysmem render
+// pass: batch start, clear fill, one draw, tail).
 //
 // Every number is Mesa 26.2.8's (MIT): src/freedreno/registers/adreno/a6xx.xml and adreno_pm4.xml, where each register,
 // field and value is marked with the generations it applies to (`variants="A7XX-"`), and the order of writes is
@@ -116,5 +117,85 @@ inline constexpr MagicReg kA740MagicRegs[] = {
     {0x9600, 0x02000000},  // VPC_DBG_ECO_CNTL
     {0x0e12, 0x00000000},  // UCHE_UNKNOWN_0E12
 };
+
+// --- the render path (turnip's tu_init_hw<A7XX>, tu6_init_static_regs<A7XX>, emit_rb_ccu_cntl<A7XX>,
+// tu6_sysmem_render_begin<A7XX> and r2d_setup_common/r2d_dst/r2d_run in tu_clear_blit.cc) ---------------------------
+
+inline constexpr uint32_t REG_RB_CCU_CACHE_CNTL = 0x88e5;             // a6xx.xml:2660, the cache half of RB_CCU_CNTL
+inline constexpr uint32_t REG_RB_BUFFER_CNTL = 0x8812;                // a6xx.xml, Z/S/RTn_SYSMEM bits 0..9
+inline constexpr uint32_t REG_RB_CLEAR_TARGET = 0x88e4;               // a6xx.xml:2649, CLEAR_MODE (0 SYSMEM, 1 GMEM)
+inline constexpr uint32_t REG_RB_A2D_DEST_BUFFER_ARRAY_PITCH = 0x8c34;  // a6xx.xml:2830, written 0 by tu_init_hw_rp
+inline constexpr uint32_t REG_VPC_UNKNOWN_CNTL = 0x930a;              // a6xx.xml:3243, written 0 by tu_init_hw_rp
+inline constexpr uint32_t REG_SP_A2D_OUTPUT_INFO = 0xa9bf;            // a6xx.xml:4359, was SP_2D_DST_FORMAT 0xacc0 (same layout)
+inline constexpr uint32_t REG_TPL1_A2D_WINDOW_OFFSET = 0xb2d1;        // a6xx.xml, tu6_emit_window_offset's A7XX fifth
+inline constexpr uint32_t REG_TPL1_A2D_BLT_CNTL = 0xb2d2;             // a6xx.xml, RAW_COPY bit 0, TYPE bits 29..31 (TEX_2D = 1)
+inline constexpr uint32_t REG_SP_WINDOW_OFFSET = 0xab21;              // a6xx.xml, was 0xb4d1
+inline constexpr uint32_t REG_SP_VS_CONST_CONFIG = 0xa827;            // a6xx.xml, was HLSQ_VS_CNTL 0xb800 (same layout)
+inline constexpr uint32_t REG_SP_HS_CONST_CONFIG = 0xa83f;            // a6xx.xml, was HLSQ_HS_CNTL 0xb801
+inline constexpr uint32_t REG_SP_DS_CONST_CONFIG = 0xa867;            // a6xx.xml, was HLSQ_DS_CNTL 0xb802
+inline constexpr uint32_t REG_SP_GS_CONST_CONFIG = 0xa898;            // a6xx.xml, was HLSQ_GS_CNTL 0xb803
+inline constexpr uint32_t REG_SP_PS_CONST_CONFIG = 0xab03;            // a6xx.xml, was HLSQ_FS_CNTL 0xbb10
+inline constexpr uint32_t REG_SP_LB_PARAM_LIMIT = 0xa9c7;             // a6xx.xml, was HLSQ_CONTROL_1_REG 0xb982 (PRIMALLOCTHRESHOLD bits 0..2)
+inline constexpr uint32_t REG_SP_REG_PROG_ID_1 = 0xa9c9;              // a6xx.xml, was HLSQ_CONTROL_3_REG 0xb984 (same layout)
+inline constexpr uint32_t REG_SP_REG_PROG_ID_2 = 0xa9ca;              // a6xx.xml, was HLSQ_CONTROL_4_REG 0xb985 (same layout)
+inline constexpr uint32_t REG_SP_REG_PROG_ID_3 = 0xa9cb;              // a6xx.xml, was HLSQ_CONTROL_5_REG 0xb986 (same layout)
+inline constexpr uint32_t REG_SP_PS_CNTL_1 = 0xa9ae;                  // a6xx.xml, A7XX only (tu6_emit_fs_inputs)
+inline constexpr uint32_t REG_PC_DGEN_RAST_CNTL = 0x9809;             // a6xx.xml:3381, was PC_POLYGON_MODE 0x9981 (same layout)
+
+// RB_CCU_CNTL's static half on A7XX (tu6_init_static_regs): GMEM_FAST_CLEAR_DISABLE clear (the 740 has gmem fast
+// clear), CONCURRENT_RESOLVE_MODE_2 at bits 2..3, CONCURRENT_UNRESOLVE_MODE_FULL (3) at bits 5..6
+constexpr uint32_t rbCcuCntlStatic() { return (2u << 2) | (3u << 5); }
+
+// RB_CCU_CACHE_CNTL for sysmem on the FD740v3 (emit_rb_ccu_cntl<A7XX> with fd6_calc_gmem_cache_offsets: 6 CCUs,
+// depth cache 6 * 256 KiB at GMEM 0, colour cache 6 * 64 KiB after it, both CCU_CACHE_SIZE_FULL = 0)
+inline constexpr uint32_t k740NumCcu = 6;
+inline constexpr uint32_t k740SysmemPerCcuDepthBytes = 256 * 1024;
+inline constexpr uint32_t k740SysmemPerCcuColorBytes = 64 * 1024;
+constexpr uint32_t rbCcuCacheCntlSysmem() {
+    const uint32_t colorOffset = k740NumCcu * k740SysmemPerCcuDepthBytes;   // depth_offset_hi / color_offset_hi are 0 here
+    return ((colorOffset >> 12) & 0x1ffu) << 23;   // COLOR_OFFSET bits 23..31 (shr 12); depth offset 0, sizes FULL
+}
+
+// SP_UPDATE_CNTL as tu_init_hw writes it on A7XX: every stage state and both UAV kinds, eight bindless bases each
+// (CS_BINDLESS bits 9..16, GFX_BINDLESS bits 17..24; A6XX's shared-const bits do not exist here)
+constexpr uint32_t spUpdateCntlAll() { return 0xffu | (0xffu << 9) | (0xffu << 17); }
+// ...and as tu6_emit_program_config writes it per draw: the five graphics stages and GFX_UAV
+constexpr uint32_t spUpdateCntlProgram() { return 0x1fu | (1u << 7); }
+
+// SP_PS_CNTL_1 (tu6_emit_fs_inputs, A7XX): the count of valid sysval registers, DEFER_WAVE_ALLOC_DIS, EVICT_BUF_MODE 1
+constexpr uint32_t spPsCntl1(uint32_t sysvalRegs) { return (sysvalRegs & 0xffu) | (1u << 8) | (1u << 9); }
+
+// TPL1_A2D_BLT_CNTL for a 2D blit (r2d_setup_common): RAW_COPY clear, TYPE = TEX_2D (1) at bits 29..31
+constexpr uint32_t tpl1A2dBltCntl() { return 1u << 29; }
+
+// RB_BUFFER_CNTL for a sysmem pass (tu7_emit_sysmem_render_begin_regs): Z, S and RT0..RT7 in sysmem
+constexpr uint32_t rbBufferCntlSysmem() { return 0x3ffu; }
+
+// SP_PS_INITIAL_TEX_LOAD_CNTL's A7XX additions (tu6_emit_fs_inputs): CONSTSLOTID and CONSTSLOTID4COORD both 0x1ff
+inline constexpr uint32_t SP_PS_INITIAL_TEX_LOAD_CNTL_A7XX = (0x1ffu << 6) | (0x1ffu << 16);
+// SP_PS_INITIAL_TEX_LOAD's CMD word on A7XX (a6xx.xml:4080-4092): SRC 0..6, SAMP_ID 7..9, TEX_ID 10..12, DST 13..18,
+// WRMASK 19..22, HALF 23, BINDLESS 25, CMD 26..29 (the A6XX word packs them wider)
+constexpr uint32_t psInitialTexLoadCmd(uint32_t src, uint32_t sampId, uint32_t texId, uint32_t dst, uint32_t wrmask, bool half, uint32_t cmd) {
+    return (src & 0x7fu) | ((sampId & 0x7u) << 7) | ((texId & 0x7u) << 10) | ((dst & 0x3fu) << 13) | ((wrmask & 0xfu) << 19) |
+           (half ? (1u << 23) : 0u) | ((cmd & 0xfu) << 26);
+}
+
+// --- render events (adreno_pm4.xml vgt_event_type, A7XX names; freedreno_gpu_event.h's A7XX map) ---------------------
+// The CCU cleans carry no seqno on A7XX (needs_seqno false): a 1-word CP_EVENT_WRITE7, waited for by nothing -- the
+// submission fence is what orders the CPU's reads after them, as turnip relies on. RB_DONE_TS keeps its seqno write.
+inline constexpr uint32_t CCU_INVALIDATE_DEPTH = 0x18;
+inline constexpr uint32_t CCU_INVALIDATE_COLOR = 0x19;
+inline constexpr uint32_t CCU_RESOLVE_CLEAN = 0x1a;
+inline constexpr uint32_t CCU_CLEAN_DEPTH = 0x20;
+inline constexpr uint32_t CCU_CLEAN_COLOR = 0x21;
+inline constexpr uint32_t LRZ_CACHE_FLUSH = 0x26;
+inline constexpr uint32_t LRZ_CACHE_INVALIDATE = 0x28;
+
+// CP_THREAD_CONTROL (adreno_pm4.xml:639, opcode 0x17): word 0's THREAD field picks the CP thread the following
+// packets run on (1 BR render, 2 BV visibility, 3 both); tu_init_hw opens with BOTH so the static writes land on both
+inline constexpr uint32_t CP_THREAD_CONTROL = 0x17;
+inline constexpr uint32_t CP_SET_THREAD_BR = 1;
+inline constexpr uint32_t CP_SET_THREAD_BV = 2;
+inline constexpr uint32_t CP_SET_THREAD_BOTH = 3;
 
 }  // namespace hakios::metal::a7xx

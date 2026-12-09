@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "hakios-metal/a6xx.hpp"
+#include "hakios-metal/a7xx.hpp"
 #include "hakios-metal/command.hpp"
 #include "hakios-metal/fake_gpu.hpp"
 #include "hakios-metal/render.hpp"
@@ -51,8 +52,9 @@ extern std::atomic<uint64_t> builtBy[8], staticOverlap;   // (render.cpp: the st
 
 namespace {
 struct Rig {
-    Rig() {
+    Rig(uint32_t chipId = 0x06030500) {
         auto f = std::make_unique<FakeGpu>();
+        f->setChipId(chipId);
         fake = f.get();
         gpu = std::make_unique<Gpu>(std::move(f));
         std::string why;
@@ -7193,3 +7195,118 @@ TEST(a_load_of_what_a_pass_in_tiles_left_undefined_loads_nothing) {
         CHECK_EQ(r.fake->stats().faults, 0u);
     }
 }
+
+// --- the A7XX generation (the Quest 3's Adreno 740): the sysmem clear and draw in their A7XX spellings ------------
+// The fake is set to the 740's chip id, so CommandBuffer writes the gen-7 stream (Options.gen from the chip id) and
+// the fake checks it against the A7XX registers and events. The clear's pixels are the fake 2D engine's work, as on
+// A6XX; the draw's are not rasterized here (the probe on the Quest is what measures them).
+
+TEST(an_a7xx_clear_fills_the_target_through_the_2d_engine) {
+    Rig r(0x43050b00);
+    auto t = target(r);
+    seed(*t);
+    auto cb = clearOnce(r, clearPass(t.get(), 0.25, 0.5, 0.75, 1.0));
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    const uint8_t want[4] = {0x40, 0x80, 0xbf, 0xff};   // RGBA8: R, G, B, A in memory order
+    CHECK(allPixels(*t, want, 4));
+}
+
+TEST(an_a7xx_sysmem_draw_of_tri_color_holds_together) {
+    Rig r(0x43050b00);
+    auto t = target(r);
+    seed(*t);
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.load = LoadAction::kClear;
+    pass.clearColor[0] = 0.0;
+    pass.clearColor[1] = 1.0;
+    pass.clearColor[2] = 0.0;
+    pass.clearColor[3] = 1.0;
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->draw(colorProgram(), pass, wholeDraw(), Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    CHECK_EQ(r.fake->stats().draws, 1u);
+    CHECK_EQ(r.fake->stats().lastDraw.vsInstrlen, colorProgram().vs.k.instrlen);
+    CHECK_EQ(r.fake->stats().lastDraw.fsInstrlen, colorProgram().fs.k.instrlen);
+    // the clear under the draw landed (the fake's 2D fill; the draw itself is not rasterized here)
+    const uint8_t want[4] = {0x00, 0xff, 0x00, 0xff};
+    CHECK(allPixels(*t, want, 4));
+}
+
+TEST(an_a7xx_draw_writes_the_a7xx_registers_and_events) {
+    using namespace a6xx;
+    Rig r(0x43050b00);
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.load = LoadAction::kClear;
+    pass.clearColor[3] = 1.0;
+    render::Options o;
+    o.gen = 7;
+    Encoded e(r, colorProgram(), pass, wholeDraw(), o);
+    CHECK(e.ok);
+    // the batch start: SP_UPDATE_CNTL with turnip's value, the magic registers, no HLSQ_INVALIDATE_CMD
+    CHECK_EQ(e.reg(a7xx::REG_SP_UPDATE_CNTL), a7xx::spUpdateCntlProgram());   // the last write (the batch start's spUpdateCntlAll is overwritten per draw)
+    CHECK_EQ(e.stream.words()[e.findReg(a7xx::REG_SP_UPDATE_CNTL)], a7xx::spUpdateCntlAll());
+    CHECK_EQ(e.reg(REG_A6XX_HLSQ_INVALIDATE_CMD), Encoded::kNone);
+    CHECK_EQ(e.reg(0x0e17), 0x00040004u);   // UCHE_CACHE_WAYS, a740 magic
+    CHECK_EQ(e.reg(REG_A6XX_RB_CCU_CNTL), a7xx::rbCcuCntlStatic());
+    CHECK_EQ(e.reg(a7xx::REG_RB_CCU_CACHE_CNTL), a7xx::rbCcuCacheCntlSysmem());
+    CHECK_EQ(e.reg(a7xx::REG_RB_CCU_CACHE_CNTL), 0xc0000000u);
+    // the program config at its A7XX homes, the A6XX ones untouched
+    CHECK(e.reg(a7xx::REG_SP_VS_CONST_CONFIG) != Encoded::kNone);
+    CHECK(e.reg(a7xx::REG_SP_PS_CONST_CONFIG) != Encoded::kNone);
+    CHECK_EQ(e.reg(REG_A6XX_HLSQ_VS_CNTL), Encoded::kNone);
+    CHECK_EQ(e.reg(REG_A6XX_HLSQ_FS_CNTL), Encoded::kNone);
+    CHECK(e.reg(a7xx::REG_SP_PS_WAVE_CNTL) != Encoded::kNone);
+    CHECK_EQ(e.reg(REG_A6XX_HLSQ_FS_CNTL_0), Encoded::kNone);
+    CHECK(e.reg(a7xx::REG_SP_PS_CNTL_1) != Encoded::kNone);
+    CHECK_EQ(e.reg(REG_A6XX_RB_RENDER_CNTL), Encoded::kNone);   // tu6_emit_render_cntl<A7XX> is empty
+    CHECK(e.reg(a7xx::REG_PC_DGEN_RAST_CNTL) != Encoded::kNone);
+    CHECK_EQ(e.reg(REG_A6XX_PC_POLYGON_MODE), Encoded::kNone);
+    CHECK_EQ(e.reg(REG_A6XX_PC_RASTER_CNTL), Encoded::kNone);
+    // the pass begin: sysmem buffer control, no BUFFERS_LOCATION in the bin controls
+    CHECK_EQ(e.reg(a7xx::REG_RB_BUFFER_CNTL), a7xx::rbBufferCntlSysmem());
+    CHECK_EQ(e.reg(a7xx::REG_RB_CLEAR_TARGET), 0u);
+    CHECK_EQ(e.reg(REG_A6XX_GRAS_BIN_CONTROL) & (3u << 22), 0u);
+    // the clear's fill: SP_A2D_OUTPUT_INFO and TPL1_A2D_BLT_CNTL, not SP_2D_DST_FORMAT
+    CHECK(e.reg(a7xx::REG_SP_A2D_OUTPUT_INFO) != Encoded::kNone);
+    CHECK_EQ(e.reg(REG_A6XX_SP_2D_DST_FORMAT), Encoded::kNone);
+    CHECK_EQ(e.reg(a7xx::REG_TPL1_A2D_BLT_CNTL), a7xx::tpl1A2dBltCntl());
+    // the tail's events are the A7XX cleans and CACHE_FLUSH7, 1-word CP_EVENT_WRITE7s (opcode 0x46, WRITE_ENABLED clear)
+    bool sawClean = false, sawFlush7 = false;
+    const auto& w = e.stream.words();
+    for (size_t i = 0; i < w.size();) {
+        pm4::Header h = pm4::decode(w[i]);
+        if (h.kind == pm4::Header::kCommand && h.opcode == CP_EVENT_WRITE && h.count == 1) {
+            uint32_t ev = w[i + 1] & 0xff;
+            if (ev == a7xx::CCU_CLEAN_COLOR) sawClean = true;
+            if (ev == a7xx::CACHE_FLUSH7) sawFlush7 = true;
+            CHECK((w[i + 1] & (1u << 30)) == 0);   // no TIMESTAMP bit anywhere on A7XX
+        }
+        i += 1 + h.count;
+    }
+    CHECK(sawClean);
+    CHECK(sawFlush7);
+}
+
+TEST(an_a6xx_draw_still_writes_the_a6xx_registers) {
+    using namespace a6xx;
+    Rig r;
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    Encoded e(r, colorProgram(), pass, wholeDraw());
+    CHECK(e.ok);
+    CHECK_EQ(e.reg(REG_A6XX_HLSQ_INVALIDATE_CMD),
+             A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
+                 A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);   // the last write (the batch start's hlsqInvalidateCmdAll is overwritten per draw)
+    CHECK_EQ(e.reg(a7xx::REG_SP_UPDATE_CNTL), Encoded::kNone);
+    CHECK(e.reg(REG_A6XX_HLSQ_VS_CNTL) != Encoded::kNone);
+    CHECK(e.reg(REG_A6XX_RB_RENDER_CNTL) != Encoded::kNone);
+}
+

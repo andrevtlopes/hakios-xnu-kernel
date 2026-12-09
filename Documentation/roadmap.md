@@ -32,7 +32,7 @@ because it needs no Apple graphics stack.
 | 5 | Device identity: report a Vision Pro, not an iPhone | in progress, see [Identity](#device-identity) |
 | 6 | Make the boot a usable system (crashes, disk, ABI drift, RAM) | open, see [System health](#system-health) |
 | 7 | Spatial feasibility: what visionOS needs to render stereo and to know the head's pose | read from the libraries, not yet run; see [spatial-feasibility.md](spatial-feasibility.md) |
-| 8 | Metal: the Adreno driver on the Quest's GPU generation | in progress: blits and compute run on the Quest's Adreno 740 ([metal-a7xx.md](metal-a7xx.md)); see [Metal](#metal) |
+| 8 | Metal: the Adreno driver on the Quest's GPU generation | in progress: blits, compute, a clear and one sysmem draw run on the Quest's Adreno 740 ([metal-a7xx.md](metal-a7xx.md)); see [Metal](#metal) |
 | 9 | OpenXR presentation and input | open, see [OpenXR](#openxr-and-spatial-output) |
 | 10 | Performance | open, measured by Vulkan milestone 4 |
 

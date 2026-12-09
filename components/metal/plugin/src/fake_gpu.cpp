@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "hakios-metal/a6xx.hpp"
+#include "hakios-metal/a7xx.hpp"
 #include "hakios-metal/pm4.hpp"
 
 namespace hakios::metal {
@@ -39,6 +40,10 @@ pm4::Header readHeader(uint32_t w) {
     }
     return h;
 }
+
+// whether this fake is an A7XX part (setChipId): the checks below then read the A7XX spellings of the registers
+// and events (a7xx.hpp), as the hardware does
+bool isA7xx(uint32_t chipId) { return a7xx::generationOf(chipId) >= 7; }
 
 std::string text(const char* format, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0) {
     char buffer[160];
@@ -954,12 +959,13 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
         return false;
     }
     const bool copy = (rb & A6XX_RB_2D_BLIT_CNTL_SOLID_COLOR) == 0;
+    const uint32_t spDstReg = isA7xx(chipId_) ? a7xx::REG_SP_A2D_OUTPUT_INFO : REG_A6XX_SP_2D_DST_FORMAT;
     if (fieldOf(rb, A6XX_RB_2D_BLIT_CNTL_MASK__MASK, A6XX_RB_2D_BLIT_CNTL_MASK__SHIFT) != 0xf ||
-        fieldOf(reg(REG_A6XX_SP_2D_DST_FORMAT), A6XX_SP_2D_DST_FORMAT_MASK__MASK, A6XX_SP_2D_DST_FORMAT_MASK__SHIFT) != 0xf) {
+        fieldOf(reg(spDstReg), A6XX_SP_2D_DST_FORMAT_MASK__MASK, A6XX_SP_2D_DST_FORMAT_MASK__SHIFT) != 0xf) {
         fault("a fill whose component mask is not 0xf in RB_2D_BLIT_CNTL and SP_2D_DST_FORMAT: some channels would keep what they held");
         return false;
     }
-    const uint32_t info = reg(REG_A6XX_RB_2D_DST_INFO), sp = reg(REG_A6XX_SP_2D_DST_FORMAT);
+    const uint32_t info = reg(REG_A6XX_RB_2D_DST_INFO), sp = reg(spDstReg);
     const uint32_t fmt = fieldOf(rb, A6XX_RB_2D_BLIT_CNTL_COLOR_FORMAT__MASK, A6XX_RB_2D_BLIT_CNTL_COLOR_FORMAT__SHIFT);
     if (fieldOf(info, A6XX_RB_2D_DST_INFO_COLOR_FORMAT__MASK, A6XX_RB_2D_DST_INFO_COLOR_FORMAT__SHIFT) != fmt ||
         fieldOf(sp, A6XX_SP_2D_DST_FORMAT_COLOR_FORMAT__MASK, A6XX_SP_2D_DST_FORMAT_COLOR_FORMAT__SHIFT) != fmt) {
@@ -1249,6 +1255,9 @@ bool FakeGpu::tileState(uint32_t* binW, uint32_t* binH, uint32_t win[4]) {
     for (uint32_t o : {REG_A6XX_RB_WINDOW_OFFSET, REG_A6XX_RB_WINDOW_OFFSET2, REG_A6XX_SP_WINDOW_OFFSET, REG_A6XX_SP_TP_WINDOW_OFFSET}) {
         offsets = offsets && reg(o) == tl;
     }
+    if (isA7xx(chipId_)) {
+        offsets = offsets && reg(a7xx::REG_SP_WINDOW_OFFSET) == tl && reg(a7xx::REG_TPL1_A2D_WINDOW_OFFSET) == tl;
+    }
     if (win[2] < win[0] || win[3] < win[1] || win[2] - win[0] + 1 > *binW || win[3] - win[1] + 1 > *binH || !offsets ||
         reg(REG_A6XX_GRAS_2D_RESOLVE_CNTL_1) != tl || reg(REG_A6XX_GRAS_2D_RESOLVE_CNTL_2) != br) {
         fault(text("a tile's window (%#llx)-(%#llx) larger than its bin, or not where the window offsets and the resolve window are", tl, br));
@@ -1473,7 +1482,9 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     for (uint32_t r : {REG_A6XX_GRAS_BIN_CONTROL, REG_A6XX_RB_BIN_CONTROL}) {
         if (inTile_) break;
         uint32_t v = reg(r);
-        if (fieldOf(v, A6XX_GRAS_BIN_CONTROL_BUFFERS_LOCATION__MASK, A6XX_GRAS_BIN_CONTROL_BUFFERS_LOCATION__SHIFT) != BUFFERS_IN_SYSMEM ||
+        // BUFFERS_LOCATION does not exist on A7XX: there sysmem is no bins in RENDERING_PASS with RB_BUFFER_CNTL's
+        // sysmem bits set (tu7_emit_sysmem_render_begin_regs), which the check below the loop verifies
+        if ((!isA7xx(chipId_) && fieldOf(v, A6XX_GRAS_BIN_CONTROL_BUFFERS_LOCATION__MASK, A6XX_GRAS_BIN_CONTROL_BUFFERS_LOCATION__SHIFT) != BUFFERS_IN_SYSMEM) ||
             fieldOf(v, A6XX_GRAS_BIN_CONTROL_RENDER_MODE__MASK, A6XX_GRAS_BIN_CONTROL_RENDER_MODE__SHIFT) != RENDERING_PASS ||
             fieldOf(v, A6XX_GRAS_BIN_CONTROL_BINW__MASK, A6XX_GRAS_BIN_CONTROL_BINW__SHIFT) != 0 ||
             fieldOf(v, A6XX_GRAS_BIN_CONTROL_BINH__MASK, A6XX_GRAS_BIN_CONTROL_BINH__SHIFT) != 0) {
@@ -1482,21 +1493,34 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             return false;
         }
     }
+    if (isA7xx(chipId_) && !inTile_ && reg(a7xx::REG_RB_BUFFER_CNTL) != a7xx::rbBufferCntlSysmem()) {
+        fault(text("RB_BUFFER_CNTL %#llx: a sysmem pass on A7XX sets Z/S/RT0..7_SYSMEM (tu7_emit_sysmem_render_begin_regs)", reg(a7xx::REG_RB_BUFFER_CNTL)));
+        return false;
+    }
     // the stages: VS and FS on, HS/DS/GS off; each program preloaded from where its OBJ_START points, its constants within its constlen
+    const bool a7 = isA7xx(chipId_);
     for (uint32_t r : {REG_A6XX_HLSQ_HS_CNTL, REG_A6XX_HLSQ_DS_CNTL, REG_A6XX_HLSQ_GS_CNTL, REG_A6XX_SP_HS_CONFIG, REG_A6XX_SP_DS_CONFIG, REG_A6XX_SP_GS_CONFIG}) {
         if (reg(r) != 0) {
             fault("a geometry or tessellation stage enabled (HLSQ_HS/DS/GS_CNTL or SP_HS/DS/GS_CONFIG not 0): not served");
             return false;
         }
     }
-    if (!checkStageProgram("vertex", vs_, REG_A6XX_SP_VS_INSTRLEN, REG_A6XX_SP_VS_OBJ_START, REG_A6XX_HLSQ_VS_CNTL, REG_A6XX_SP_VS_CONFIG, &d.vsInstrlen,
+    if (a7) {
+        for (uint32_t r : {a7xx::REG_SP_HS_CONST_CONFIG, a7xx::REG_SP_DS_CONST_CONFIG, a7xx::REG_SP_GS_CONST_CONFIG}) {
+            if (reg(r) != 0) {
+                fault("a geometry or tessellation stage enabled (SP_HS/DS/GS_CONST_CONFIG not 0): not served");
+                return false;
+            }
+        }
+    }
+    if (!checkStageProgram("vertex", vs_, REG_A6XX_SP_VS_INSTRLEN, REG_A6XX_SP_VS_OBJ_START, a7 ? a7xx::REG_SP_VS_CONST_CONFIG : REG_A6XX_HLSQ_VS_CNTL, REG_A6XX_SP_VS_CONFIG, &d.vsInstrlen,
                            &d.vsProgram, &d.vsConstlen) ||
-        !checkStageProgram("fragment", fs_, REG_A6XX_SP_FS_INSTRLEN, REG_A6XX_SP_FS_OBJ_START, REG_A6XX_HLSQ_FS_CNTL, REG_A6XX_SP_FS_CONFIG, &d.fsInstrlen,
+        !checkStageProgram("fragment", fs_, REG_A6XX_SP_FS_INSTRLEN, REG_A6XX_SP_FS_OBJ_START, a7 ? a7xx::REG_SP_PS_CONST_CONFIG : REG_A6XX_HLSQ_FS_CNTL, REG_A6XX_SP_FS_CONFIG, &d.fsInstrlen,
                            &d.fsProgram, &d.fsConstlen)) {
         return false;
     }
     if (fieldOf(reg(REG_A6XX_SP_FS_CTRL_REG0), A6XX_SP_FS_CTRL_REG0_THREADSIZE__MASK, A6XX_SP_FS_CTRL_REG0_THREADSIZE__SHIFT) !=
-        fieldOf(reg(REG_A6XX_HLSQ_FS_CNTL_0), A6XX_HLSQ_FS_CNTL_0_THREADSIZE__MASK, A6XX_HLSQ_FS_CNTL_0_THREADSIZE__SHIFT)) {
+        fieldOf(reg(a7 ? a7xx::REG_SP_PS_WAVE_CNTL : REG_A6XX_HLSQ_FS_CNTL_0), A6XX_HLSQ_FS_CNTL_0_THREADSIZE__MASK, A6XX_HLSQ_FS_CNTL_0_THREADSIZE__SHIFT)) {
         fault("SP_FS_CTRL_REG0 and HLSQ_FS_CNTL_0 disagree about the fragment thread size");
         return false;
     }
@@ -2043,7 +2067,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     d.numNonPosVar = fieldOf(vpc0, A6XX_VPC_CNTL_0_NUMNONPOSVAR__MASK, A6XX_VPC_CNTL_0_NUMNONPOSVAR__SHIFT);
     {
         bool a = d.numNonPosVar != 0, b = (vpc0 & A6XX_VPC_CNTL_0_VARYING) != 0, c = (reg(REG_A6XX_SP_FS_CTRL_REG0) & A6XX_SP_FS_CTRL_REG0_VARYING) != 0,
-             e = (reg(REG_A6XX_HLSQ_FS_CNTL_0) & A6XX_HLSQ_FS_CNTL_0_VARYINGS) != 0, f = (reg(REG_A6XX_RB_RENDER_CONTROL0) & A6XX_RB_RENDER_CONTROL0_UNK10) != 0;
+             e = (reg(a7 ? a7xx::REG_SP_PS_WAVE_CNTL : REG_A6XX_HLSQ_FS_CNTL_0) & A6XX_HLSQ_FS_CNTL_0_VARYINGS) != 0, f = (reg(REG_A6XX_RB_RENDER_CONTROL0) & A6XX_RB_RENDER_CONTROL0_UNK10) != 0;
         if (a != b || b != c || c != e || e != f) {
             fault("the VARYING flags disagree across VPC_CNTL_0 (NUMNONPOSVAR, VARYING), SP_FS_CTRL_REG0, HLSQ_FS_CNTL_0 and RB_RENDER_CONTROL0");
             return false;
@@ -2051,7 +2075,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     }
     // the barycentric and coordinate registers: HLSQ_CONTROL_3/4's regids against GRAS_CNTL's and RB_RENDER_CONTROL0's bits
     {
-        uint32_t c3 = reg(REG_A6XX_HLSQ_CONTROL_3_REG), c4 = reg(REG_A6XX_HLSQ_CONTROL_4_REG), gras = reg(REG_A6XX_GRAS_CNTL), rb = reg(REG_A6XX_RB_RENDER_CONTROL0);
+        uint32_t c3 = reg(a7 ? a7xx::REG_SP_REG_PROG_ID_1 : REG_A6XX_HLSQ_CONTROL_3_REG), c4 = reg(a7 ? a7xx::REG_SP_REG_PROG_ID_2 : REG_A6XX_HLSQ_CONTROL_4_REG), gras = reg(REG_A6XX_GRAS_CNTL), rb = reg(REG_A6XX_RB_RENDER_CONTROL0);
         bool ijPersp = fieldOf(c3, A6XX_HLSQ_CONTROL_3_REG_IJ_PERSP_PIXEL__MASK, A6XX_HLSQ_CONTROL_3_REG_IJ_PERSP_PIXEL__SHIFT) != kRegidNone;
         bool ijLinear = fieldOf(c3, A6XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_PIXEL__MASK, A6XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_PIXEL__SHIFT) != kRegidNone;
         bool coord = fieldOf(c4, A6XX_HLSQ_CONTROL_4_REG_XYCOORDREGID__MASK, A6XX_HLSQ_CONTROL_4_REG_XYCOORDREGID__SHIFT) != kRegidNone;
@@ -2068,9 +2092,10 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     }
     // RB_CCU_CNTL: written in this submission, right after a WFI, with the sysmem shape (colour cache after the depth cache at 0)
     {
-        uint32_t ccu = reg(REG_A6XX_RB_CCU_CNTL);
-        bool sysmem = fieldOf(ccu, A6XX_RB_CCU_CNTL_COLOR_OFFSET__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET__SHIFT) != 0 &&
-                      fieldOf(ccu, A6XX_RB_CCU_CNTL_DEPTH_OFFSET__MASK, A6XX_RB_CCU_CNTL_DEPTH_OFFSET__SHIFT) == 0;
+        uint32_t ccu = reg(a7 ? a7xx::REG_RB_CCU_CACHE_CNTL : REG_A6XX_RB_CCU_CNTL);
+        bool sysmem = a7 ? ((ccu >> 23) & 0x1ff) != 0 && ((ccu >> 12) & 0x1ff) == 0
+                         : fieldOf(ccu, A6XX_RB_CCU_CNTL_COLOR_OFFSET__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET__SHIFT) != 0 &&
+                               fieldOf(ccu, A6XX_RB_CCU_CNTL_DEPTH_OFFSET__MASK, A6XX_RB_CCU_CNTL_DEPTH_OFFSET__SHIFT) == 0;
         if (inTile_) {
             // the colour cache above every target's bin, and the bins of the targets the stage writes apart
             const uint32_t at = fieldOf(ccu, A6XX_RB_CCU_CNTL_COLOR_OFFSET__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET__SHIFT) << A6XX_RB_CCU_CNTL_COLOR_OFFSET__SCALE |
@@ -2243,7 +2268,13 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                     if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_FS_STATE) fs_ = StageLoads{};
                     if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO) gfxIbosLoaded_ = false;
                 }
-                if (h.reg + j == REG_A6XX_RB_CCU_CNTL) {
+                if (isA7xx(chipId_) && h.reg + j == a7xx::REG_SP_UPDATE_CNTL) {
+                    // the same command at its A7XX home (VS_STATE bit 0, FS_STATE bit 4, GFX_UAV bit 7)
+                    if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_VS_STATE) vs_ = StageLoads{};
+                    if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_FS_STATE) fs_ = StageLoads{};
+                    if (p[j] & A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO) gfxIbosLoaded_ = false;
+                }
+                if (h.reg + j == REG_A6XX_RB_CCU_CNTL || (isA7xx(chipId_) && h.reg + j == a7xx::REG_RB_CCU_CACHE_CNTL)) {
                     // "isn't pipelined" (tu_cmd_buffer.cc:373-377): both witnesses write it right after a CP_WAIT_FOR_IDLE
                     ccuCntlWritten_ = true;
                     ccuCntlAfterWfi_ = lastWasWfi_;
@@ -2251,6 +2282,8 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
             }
         } else {
             switch (h.opcode) {
+            case a7xx::CP_THREAD_CONTROL:
+                break;
             case pm4::kNop:
             case pm4::kWaitForIdle:
             case pm4::kWaitMemWrites:
@@ -2555,6 +2588,12 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                     }
                     memcpy(d, &samples_, 8);
                 }
+                if (h.count == 1 && isA7xx(chipId_)) {
+                    uint32_t ev = fieldOf(p[0], CP_EVENT_WRITE_0_EVENT__MASK, CP_EVENT_WRITE_0_EVENT__SHIFT);
+                    if (ev == a7xx::CCU_CLEAN_COLOR) drawsWithoutCcuFlush_ = 0;
+                    if (ev == a7xx::CCU_CLEAN_DEPTH) drawsWithoutDepthFlush_ = 0;
+                    if (ev == a7xx::CACHE_FLUSH7) drawsWithoutCacheFlush_ = 0;
+                }
                 if (h.count == 4) {
                     uint64_t to = p[1] | uint64_t(p[2]) << 32;
                     // With the TIMESTAMP bit the GPU writes a timestamp of its own, not the packet's value (the XML says so,
@@ -2836,7 +2875,7 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
         switch (p->param) {
         case kParamGpuId: p->value = 0; return 0;                   // "none, the chip ID says it"
         case kParamGmemSize: p->value = kGmemBytes; return 0;
-        case kParamChipId: p->value = kChipId | kSpeedBin << 32; return 0;
+        case kParamChipId: p->value = chipId_ | kSpeedBin << 32; return 0;
         case kParamMaxFreq: p->value = kMaxFrequencyHz; return 0;
         case kParamTimestamp: p->value = uint64_t(nowNs()); return 0;
         case kParamGmemBase: p->value = 0; return 0;

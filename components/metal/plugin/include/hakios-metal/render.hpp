@@ -513,6 +513,12 @@ struct Options {
                                      // and more a frame in the Control Center. Off: every tile loads and stores, as before
     uint8_t rotate2d = 0;        // encodeBlit's RB_2D_BLIT_CNTL.ROTATE (a6xx_rotation: 0, 90, 180, 270, hflip, vflip as 0..5);
                                  // a quarter turn takes a destination rectangle of the source's sides swapped
+    uint8_t gen = 6;             // the GPU generation the stream is for: 6, the A6xx registers of a6xx.hpp (the phone's
+                                 // A635), or 7, the A7xx ones of a7xx.hpp (the Quest 3's A740), as turnip's A7XX paths
+                                 // write them. CommandBuffer sets it from the chip id, as compute::Options::gen. A byte,
+                                 // like every member here, so the join's memcmp stays sound (below).
+    bool magic = true;           // gen 7: the chip's magic registers (a7xx::kA740MagicRegs) in the batch start, as
+                                 // tu6_init_static_regs writes them
 };
 // A draw joins the open pass only with options equal to the pass's, compared as bytes (CommandBuffer::draw): with a
 // member wider than a byte the struct had padding, which a stack-made Options leaves as garbage, and draws that should

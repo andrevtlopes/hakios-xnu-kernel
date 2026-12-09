@@ -15,6 +15,7 @@
 #include <tuple>
 
 #include "hakios-metal/a6xx.hpp"
+#include "hakios-metal/a7xx.hpp"
 #include "hakios-metal/command.hpp"
 #include "hakios-metal/texture.hpp"
 
@@ -93,6 +94,54 @@ void waitForWordNot(pm4::Stream& st, uint64_t address, uint32_t value) {
 void waitForWordAtLeast(pm4::Stream& st, uint64_t address, uint32_t value) {
     uint32_t w[4] = {0, uint32_t(address), uint32_t(address >> 32), value};
     st.packet(CP_WAIT_MEM_GTE, w, 4);
+}
+
+// --- the same events on GEN (a7xx.hpp; freedreno_gpu_event.h's A7XX map) ---------------------------------------------
+// A7XX numbers its cache events anew and drops the CCU cleans' seqnos: CACHE_INVALIDATE is CACHE_INVALIDATE7, the
+// *_FLUSH_*_TS events are the 1-word cleans (CCU_CLEAN_COLOR/DEPTH, CCU_RESOLVE_CLEAN), CACHE_FLUSH_TS is
+// CACHE_FLUSH7. The CCU invalidates, LRZ_FLUSH and RB_DONE_TS keep their numbers. Every event on A7XX is the
+// CP_EVENT_WRITE7 form (the same opcode, 0x46, with WRITE_ENABLED where A6XX has TIMESTAMP).
+uint32_t eventNumberFor(uint32_t gen, vgt_event_type e) {
+    if (gen < 7) return e;
+    switch (e) {
+        case CACHE_INVALIDATE: return a7xx::CACHE_INVALIDATE7;
+        case CACHE_FLUSH_TS: return a7xx::CACHE_FLUSH7;
+        case PC_CCU_FLUSH_COLOR_TS: return a7xx::CCU_CLEAN_COLOR;
+        case PC_CCU_FLUSH_DEPTH_TS: return a7xx::CCU_CLEAN_DEPTH;
+        case PC_CCU_RESOLVE_TS: return a7xx::CCU_RESOLVE_CLEAN;
+        default: return e;
+    }
+}
+
+void eventFor(pm4::Stream& st, uint32_t gen, vgt_event_type e) {
+    if (gen >= 7) {
+        uint32_t w = a7xx::eventWrite7_0(eventNumberFor(gen, e), false);
+        st.packet(CP_EVENT_WRITE, &w, 1);
+    } else {
+        event(st, e);
+    }
+}
+
+// a CCU clean: on A6XX the 4-word *_TS event writing VALUE to ADDRESS, waited for; on A7XX the 1-word clean, which
+// has no seqno to wait on (the submission fence orders what follows, as turnip relies on)
+void ccuFlushFor(pm4::Stream& st, uint32_t gen, vgt_event_type e, uint64_t address, uint32_t value) {
+    if (gen >= 7) {
+        eventFor(st, gen, e);
+        return;
+    }
+    eventTimestamp(st, e, address, value, false);
+    waitForWord(st, address, value);
+}
+
+// RB_DONE_TS on GEN: the seqno write both generations keep (compute's proven A7XX tail), waited for
+void rbDoneFor(pm4::Stream& st, uint32_t gen, uint64_t address, uint32_t value, bool timestampBit) {
+    if (gen >= 7) {
+        uint32_t w[4] = {a7xx::eventWrite7_0(a7xx::RB_DONE_TS, true), uint32_t(address), uint32_t(address >> 32), value};
+        st.packet(CP_EVENT_WRITE, w, 4);
+    } else {
+        eventTimestamp(st, RB_DONE_TS, address, value, timestampBit);
+    }
+    waitForWord(st, address, value);
 }
 
 // CP_LOAD_STATE6_GEOM for the vertex stage's loads, _FRAG for the fragment stage's (tu6_stage2opcode, tu_shader.cc:1349;
@@ -934,7 +983,8 @@ bool blendWords(const ColorBlend& b, const FormatInfo& f, BlendWords* out, std::
 // tu_clear_sysmem_attachment does after it (:4480-4489): the colour CCU cleaned (PC_CCU_FLUSH_COLOR_TS in the
 // 4-word form, waited for, as the tail does it) and invalidated, a WFI -- so that the draw's colour writes, which go
 // through the same CCU, start after the fill landed.
-void fillStream(pm4::Stream& stream, const Texture& target, const ClearWords& c, a6xx_tile_mode tile, uint32_t level = 0, uint32_t slice = 0) {
+void fillStream(pm4::Stream& stream, const Texture& target, const ClearWords& c, a6xx_tile_mode tile, uint32_t level = 0, uint32_t slice = 0,
+                uint32_t gen = 6) {
     const FormatInfo& f = target.info();
     const TextureLevel L = target.level(level);
     // (a multisample target is filled as the wider texture its memory is: every sample of every pixel the colour. A tiled
@@ -945,10 +995,17 @@ void fillStream(pm4::Stream& stream, const Texture& target, const ClearWords& c,
     const uint32_t H = wholeLayout ? (L.height + 15) / 16 * 16 : L.height;
     const uint64_t at = target.levelAddress(level) + (slice != 0 ? uint64_t(slice) * target.sliceBytes() : 0);
     const uint32_t blit = rb2dBlitCntlClear(colorFmt(f), c.ifmt);
-    reg(stream, REG_A6XX_RB_2D_UNKNOWN_8C01, 0);
+    reg(stream, REG_A6XX_RB_2D_UNKNOWN_8C01, 0);   // RB_A2D_PIXEL_CNTL on both generations (r2d_setup_common)
     reg(stream, REG_A6XX_RB_2D_BLIT_CNTL, blit);
     reg(stream, REG_A6XX_GRAS_2D_BLIT_CNTL, blit);
-    reg(stream, REG_A6XX_SP_2D_DST_FORMAT, sp2dDstFormat(colorFmt(f), f.element == kElemInt, f.element == kElemUint, f.srgb));
+    if (gen >= 7) {
+        // r2d_setup_common's A7XX additions: the TPL1 blit control, and SP_A2D_OUTPUT_INFO where SP_2D_DST_FORMAT was
+        // (the same layout: sp2dDstFormat's fields are a6xx_sp_a2d_output_info's)
+        reg(stream, a7xx::REG_TPL1_A2D_BLT_CNTL, a7xx::tpl1A2dBltCntl());
+        reg(stream, a7xx::REG_SP_A2D_OUTPUT_INFO, sp2dDstFormat(colorFmt(f), f.element == kElemInt, f.element == kElemUint, f.srgb));
+    } else {
+        reg(stream, REG_A6XX_SP_2D_DST_FORMAT, sp2dDstFormat(colorFmt(f), f.element == kElemInt, f.element == kElemUint, f.srgb));
+    }
     regs(stream, REG_A6XX_GRAS_2D_DST_TL, {regXY(0, 0), regXY(W - 1, H - 1)});
     regs(stream, REG_A6XX_RB_2D_SRC_SOLID_C0, {c.value[0], c.value[1], c.value[2], c.value[3]});
     if (target.compressed()) {
@@ -965,11 +1022,11 @@ void fillStream(pm4::Stream& stream, const Texture& target, const ClearWords& c,
     command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
 }
 
-void clearStream(pm4::Stream& stream, const Texture& target, const ClearWords& c, uint64_t ts, uint32_t level = 0, uint32_t slice = 0) {
-    fillStream(stream, target, c, TILE6_LINEAR, level, slice);
-    eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, ts, kClearFlushValue, false);
-    waitForWord(stream, ts, kClearFlushValue);
-    event(stream, PC_CCU_INVALIDATE_COLOR);
+void clearStream(pm4::Stream& stream, const Texture& target, const ClearWords& c, uint64_t ts, uint32_t level = 0, uint32_t slice = 0,
+                 uint32_t gen = 6) {
+    fillStream(stream, target, c, TILE6_LINEAR, level, slice, gen);
+    ccuFlushFor(stream, gen, PC_CCU_FLUSH_COLOR_TS, ts, kClearFlushValue);
+    eventFor(stream, gen, PC_CCU_INVALIDATE_COLOR);
     stream.waitForIdle();
 }
 
@@ -977,23 +1034,22 @@ void clearStream(pm4::Stream& stream, const Texture& target, const ClearWords& c
 // the depth's float bits in SOLID_C0; the 2D engine sees FMT6_32_FLOAT, TILE6_3 as the image is laid out), then what
 // tu_clear_sysmem_attachment does after a depth clear (tu_clear_blit.cc:4480-4483): the colour CCU cleaned -- the 2D
 // engine writes through it -- and the depth CCU cleaned and invalidated, so the draw's depth test reads the fill
-void depthClearStream(pm4::Stream& stream, const Texture& depth, double clearDepth, uint64_t table, uint32_t level = 0, uint32_t slice = 0) {
+void depthClearStream(pm4::Stream& stream, const Texture& depth, double clearDepth, uint64_t table, uint32_t level = 0, uint32_t slice = 0,
+                      uint32_t gen = 6) {
     ClearWords c{};
     c.ifmt = R2D_FLOAT32;
     c.value[0] = fui(float(clearDepth));
-    fillStream(stream, depth, c, TILE6_3, level, slice);
-    eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableDepthClearFlushAt, kDepthClearFlushValue, false);
-    waitForWord(stream, table + kTableDepthClearFlushAt, kDepthClearFlushValue);
-    eventTimestamp(stream, PC_CCU_FLUSH_DEPTH_TS, table + kTableDepthClearDepthFlushAt, kDepthClearDepthFlushValue, false);
-    waitForWord(stream, table + kTableDepthClearDepthFlushAt, kDepthClearDepthFlushValue);
-    event(stream, PC_CCU_INVALIDATE_DEPTH);
+    fillStream(stream, depth, c, TILE6_3, level, slice, gen);
+    ccuFlushFor(stream, gen, PC_CCU_FLUSH_COLOR_TS, table + kTableDepthClearFlushAt, kDepthClearFlushValue);
+    ccuFlushFor(stream, gen, PC_CCU_FLUSH_DEPTH_TS, table + kTableDepthClearDepthFlushAt, kDepthClearDepthFlushValue);
+    eventFor(stream, gen, PC_CCU_INVALIDATE_DEPTH);
     stream.waitForIdle();
 }
 
 // A stencil Clear: the S8 plane filled as an 8-bit integer image (r2d_clear_value's S8_UINT branch: the value in
 // SOLID_C0, FMT6_8_UINT through R2D_INT8, TILE6_3 as the plane is laid out), then the colour CCU and the depth CCU
 // cleaned -- the depth CCU holds stencil -- and the depth one invalidated, as depthClearStream does
-void stencilClearStream(pm4::Stream& stream, const Texture& t, uint32_t value, uint64_t table) {
+void stencilClearStream(pm4::Stream& stream, const Texture& t, uint32_t value, uint64_t table, uint32_t gen = 6) {
     // (a multisample plane is filled whole, as fillStream fills a multisample depth: every byte of its pitch, its rows to 16
     // -- one value, so however its tiles order the samples)
     const bool whole = t.samples() > 1;
@@ -1003,28 +1059,31 @@ void stencilClearStream(pm4::Stream& stream, const Texture& t, uint32_t value, u
     reg(stream, REG_A6XX_RB_2D_UNKNOWN_8C01, 0);
     reg(stream, REG_A6XX_RB_2D_BLIT_CNTL, blit);
     reg(stream, REG_A6XX_GRAS_2D_BLIT_CNTL, blit);
-    reg(stream, REG_A6XX_SP_2D_DST_FORMAT, sp2dDstFormat(FMT6_8_UINT, false, true, false));
+    if (gen >= 7) {
+        reg(stream, a7xx::REG_TPL1_A2D_BLT_CNTL, a7xx::tpl1A2dBltCntl());
+        reg(stream, a7xx::REG_SP_A2D_OUTPUT_INFO, sp2dDstFormat(FMT6_8_UINT, false, true, false));
+    } else {
+        reg(stream, REG_A6XX_SP_2D_DST_FORMAT, sp2dDstFormat(FMT6_8_UINT, false, true, false));
+    }
     regs(stream, REG_A6XX_GRAS_2D_DST_TL, {regXY(0, 0), regXY(W - 1, H - 1)});
     regs(stream, REG_A6XX_RB_2D_SRC_SOLID_C0, {value & 0xffu, 0, 0, 0});
     regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(FMT6_8_UINT, TILE6_3, WZYX, false), uint32_t(at), uint32_t(at >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(t.stencilPitch()))});
     regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
     command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
-    eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableStencilClearFlushAt, kStencilClearFlushValue, false);
-    waitForWord(stream, table + kTableStencilClearFlushAt, kStencilClearFlushValue);
-    eventTimestamp(stream, PC_CCU_FLUSH_DEPTH_TS, table + kTableStencilClearDepthFlushAt, kStencilClearDepthFlushValue, false);
-    waitForWord(stream, table + kTableStencilClearDepthFlushAt, kStencilClearDepthFlushValue);
-    event(stream, PC_CCU_INVALIDATE_DEPTH);
+    ccuFlushFor(stream, gen, PC_CCU_FLUSH_COLOR_TS, table + kTableStencilClearFlushAt, kStencilClearFlushValue);
+    ccuFlushFor(stream, gen, PC_CCU_FLUSH_DEPTH_TS, table + kTableStencilClearDepthFlushAt, kStencilClearDepthFlushValue);
+    eventFor(stream, gen, PC_CCU_INVALIDATE_DEPTH);
     stream.waitForIdle();
 }
 
 // the depth attachment's Clear and the stencil attachment's, each when asked for (tu_clear_sysmem_attachment, each aspect in turn)
 // (SKIP's bits kGmemClearDepthBit and kGmemClearStencilBit: cleared in the tiles instead, encodeGmem)
-void zsClears(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint32_t skip = 0) {
+void zsClears(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint32_t skip = 0, uint32_t gen = 6) {
     if (pass.depth != nullptr && pass.depthLoad == LoadAction::kClear && !((skip >> kGmemClearDepthBit) & 1)) {
-        depthClearStream(stream, *pass.depth, pass.clearDepth, table, pass.depthLevel, pass.depthSlice);
+        depthClearStream(stream, *pass.depth, pass.clearDepth, table, pass.depthLevel, pass.depthSlice, gen);
     }
     if (pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear && !((skip >> kGmemClearStencilBit) & 1)) {
-        stencilClearStream(stream, *pass.stencil, pass.clearStencil, table);
+        stencilClearStream(stream, *pass.stencil, pass.clearStencil, table, gen);
     }
 }
 
@@ -1176,10 +1235,12 @@ bool anyColorClear(const RenderPass& pass) {
 
 // the fills, attachment by attachment as turnip clears them (tu_clear_sysmem_attachment per attachment), each waited for
 // on its own word
-void clearAll(pm4::Stream& stream, const RenderPass& pass, const ClearWords c[kMaxColorOutputs], uint64_t table, uint32_t skip = 0) {
+void clearAll(pm4::Stream& stream, const RenderPass& pass, const ClearWords c[kMaxColorOutputs], uint64_t table, uint32_t skip = 0,
+              uint32_t gen = 6) {
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         const Attachment a = attachmentOf(pass, i);
-        if (a.texture != nullptr && a.load == LoadAction::kClear && !((skip >> i) & 1)) clearStream(stream, *a.texture, c[i], clearFlushAt(table, i), a.level, a.slice);
+        if (a.texture != nullptr && a.load == LoadAction::kClear && !((skip >> i) & 1))
+            clearStream(stream, *a.texture, c[i], clearFlushAt(table, i), a.level, a.slice, gen);
     }
 }
 
@@ -1201,14 +1262,90 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
     // 32 VFD_FETCH sizes zeroed so a stale BASE is never fetched; the two border colour bases at the table's zero entry.
     // Where the two witnesses' tables differ the table keeps fd6's (SP_FLOAT_CNTL F16_NO_INF, GRAS_UNKNOWN_8110 2);
     // both are --bisect items the lead must run.
+    const bool a7 = o.gen >= 7;
     if (o.batchStart) {
         command1(stream, CP_SET_MODE, 0);
-        event(stream, PC_CCU_INVALIDATE_COLOR);
-        event(stream, PC_CCU_INVALIDATE_DEPTH);
-        event(stream, CACHE_INVALIDATE);
-        reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, hlsqInvalidateCmdAll());
+        if (a7) {
+            // tu_init_hw<A7XX>: both CP threads first (the static writes below land on BR and BV alike), then the
+            // colour, depth and LRZ invalidates and the cache invalidate, each its A7XX event
+            command1(stream, a7xx::CP_THREAD_CONTROL, a7xx::CP_SET_THREAD_BOTH);
+            eventFor(stream, o.gen, PC_CCU_INVALIDATE_COLOR);
+            eventFor(stream, o.gen, PC_CCU_INVALIDATE_DEPTH);
+            {
+                uint32_t w = a7xx::eventWrite7_0(a7xx::LRZ_CACHE_INVALIDATE, false);
+                stream.packet(CP_EVENT_WRITE, &w, 1);
+            }
+            eventFor(stream, o.gen, CACHE_INVALIDATE);
+        } else {
+            event(stream, PC_CCU_INVALIDATE_COLOR);
+            event(stream, PC_CCU_INVALIDATE_DEPTH);
+            event(stream, CACHE_INVALIDATE);
+        }
+        reg(stream, a7 ? a7xx::REG_SP_UPDATE_CNTL : REG_A6XX_HLSQ_INVALIDATE_CMD,
+            a7 ? a7xx::spUpdateCntlAll() : hlsqInvalidateCmdAll());
         stream.waitForIdle();
-        for (const RegWrite& w : kStaticState) reg(stream, w.reg, w.value);
+        if (a7) {
+            // tu6_init_static_regs<A7XX>'s head: RB_CCU_CNTL's static half, then the chip's magic registers
+            reg(stream, REG_A6XX_RB_CCU_CNTL, a7xx::rbCcuCntlStatic());
+            if (o.magic) {
+                for (const a7xx::MagicReg& m : a7xx::kA740MagicRegs) reg(stream, m.reg, m.value);
+            }
+        }
+        for (const RegWrite& w : kStaticState) {
+            if (a7) {
+                // the A6XX-only writes tu6_init_static_regs skips on A7XX (diff-a7xx.py's "gone" list, as far as
+                // this table has them), and HLSQ_CONTROL_5_REG at its A7XX home with turnip's static value
+                if (w.reg == REG_A6XX_TPL1_UNKNOWN_B605 || w.reg == REG_A6XX_HLSQ_UNKNOWN_BE00 ||
+                    w.reg == REG_A6XX_HLSQ_UNKNOWN_BE01 || w.reg == REG_A6XX_HLSQ_SHARED_CONSTS ||
+                    w.reg == REG_A6XX_RB_UNKNOWN_88F0 || w.reg == REG_A6XX_PC_RASTER_CNTL ||
+                    w.reg == REG_A6XX_VPC_UNKNOWN_9210 || w.reg == REG_A6XX_VPC_UNKNOWN_9211 ||
+                    w.reg == REG_A6XX_HLSQ_DBG_ECO_CNTL) {
+                    continue;
+                }
+                if (w.reg == REG_A6XX_HLSQ_CONTROL_5_REG) {
+                    reg(stream, a7xx::REG_SP_REG_PROG_ID_3, 0xfc);
+                    continue;
+                }
+            }
+            reg(stream, w.reg, w.value);
+        }
+        if (a7) {
+            // tu6_init_static_regs<A7XX>'s remaining writes, as far as this chip takes them (the FD740v3 props:
+            // has_gmem_fast_clear, has_lrz_feedback, has_early_preamble; no gmem vpc attr buf on gen2, and the
+            // shading-rate LUT is left out -- no stage here reads a shading rate)
+            reg(stream, 0xae04, 0);        // SP_NC_MODE_CNTL_2
+            reg(stream, 0xae0f, 0x3f);     // SP_PERFCTR_SHADER_MASK: every stage
+            reg(stream, 0xab20, 0);        // SP_GFX_USIZE
+            reg(stream, 0xb182, 0);        // TPL1_PS_ROTATION_CNTL
+            reg(stream, 0x9236, 0);        // VPC_REPLACE_MODE_CNTL (no invert)
+            reg(stream, 0x9300, 0);        // VPC_ROTATION_CNTL
+            reg(stream, 0x9306, 1);        // VPC_SO_OVERRIDE.DISABLE
+            reg(stream, 0xb183, 0);        // TPL1_PS_SWIZZLE_CNTL
+            reg(stream, 0x80af, 0);        // GRAS_SC_SCREEN_SCISSOR_CNTL
+            reg(stream, 0x9602, 0);        // VPC_LB_MODE_CNTL
+            reg(stream, 0x9e72, 0);        // PC_CONTEXT_SWITCH_GFX_PREEMPTION_MODE
+            reg(stream, 0xb309, 0x82);     // TPL1_MODE_CNTL: ISAMMODE_GL (2) | DESTDATATYPEOVERRIDE
+            reg(stream, 0xa007, 0);        // VFD_RENDER_MODE
+            reg(stream, 0x8864, 0);        // RB_ALPHA_TEST_CNTL: alpha test off
+            reg64(stream, 0xb302, table + kTableBorderColorAt);   // TPL1_GFX_BORDER_COLOR_BASE
+            reg64(stream, 0xb180, table + kTableBorderColorAt);   // TPL1_CS_BORDER_COLOR_BASE
+            // the BR-only registers (turnip guards them with a BR conditional; the thread switch is its other way):
+            // the FD740v3's RB_DBG_ECO_CNTL magic value, RB_RBP_CNTL 0, RB_UNKNOWN_8E09 7
+            command1(stream, a7xx::CP_THREAD_CONTROL, a7xx::CP_SET_THREAD_BR);
+            reg(stream, REG_A6XX_RB_DBG_ECO_CNTL, 0x00000001);
+            reg(stream, 0x8e01, 0);        // RB_RBP_CNTL
+            reg(stream, 0x8e09, 0x7);      // RB_UNKNOWN_8E09
+            command1(stream, a7xx::CP_THREAD_CONTROL, a7xx::CP_SET_THREAD_BOTH);
+            // TPL1_BICUBIC_WEIGHTS_TABLE[0..4] (tu6_init_static_regs<A7XX>)
+            regs(stream, 0xb608, {0, 0x3fe05ff4, 0x3fa0ebee, 0x3f5193ed, 0x3f0243f0});
+            reg(stream, 0x9885, 128 * 1024);   // PC_HS_BUFFER_SIZE (TU_TESS<A7XX>::PARAM_SIZE)
+            reg(stream, 0x9886, 8 * 1024);     // PC_TF_BUFFER_SIZE (TU_TESS<A7XX>::FACTOR_SIZE)
+            reg(stream, REG_A6XX_SP_FS_CTRL_REG0, 0);   // no leftover FS early preamble runs (has_early_preamble)
+            reg(stream, a7xx::REG_SP_VS_CONST_CONFIG, hlsqVsCntl(8));   // the zero-instance constlen workaround
+            // tu_init_hw_rp<A7XX>
+            reg(stream, a7xx::REG_VPC_UNKNOWN_CNTL, 0);
+            reg(stream, a7xx::REG_RB_A2D_DEST_BUFFER_ARRAY_PITCH, 0);
+        }
         {
             uint32_t w[3] = {setDrawState0(0, CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0), 0, 0};
             stream.packet(CP_SET_DRAW_STATE, w, 3);
@@ -1218,18 +1355,29 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
         reg64(stream, REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
         reg64(stream, REG_A6XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
         for (const RegWrite& w : kStaticStateTail) reg(stream, w.reg, w.value);
+        if (a7) {
+            // tu_init_hw ends by putting the thread back on BR (tu7_set_thread_br_patchpoint): what follows --
+            // the pass begin and the draws -- runs there, not on both threads
+            command1(stream, a7xx::CP_THREAD_CONTROL, a7xx::CP_SET_THREAD_BR);
+        }
     }
     // 2. RB_CCU_CNTL for sysmem after a WFI ("isn't pipelined", tu_cmd_buffer.cc:373-377; fd6_emit.cc:828 "early a6xx
     // needed this"): 0x10000000 in both witnesses (rbCcuCntlSysmem); bit 2, CONCURRENT_RESOLVE, is what hakios's kernel
     // wrote at boot (hakios.adreno.c:2904) and Mesa never sets for this chip -- the switch is the bisect's
     if (o.ccuCntl) {
         stream.waitForIdle();
-        reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
+        if (a7) {
+            // emit_rb_ccu_cntl<A7XX> for sysmem: the cache half in RB_CCU_CACHE_CNTL (the static half was written
+            // with the batch start; no WFI is needed for this register, the one above is kept)
+            reg(stream, a7xx::REG_RB_CCU_CACHE_CNTL, a7xx::rbCcuCacheCntlSysmem());
+        } else {
+            reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
+        }
     }
     // fd6's LRZ_FLUSH at the start of a sysmem pass (fd6_gmem.cc:2001); turnip has none here. Under lrzOff with the LRZ
     // registers below, since it is the LRZ it flushes
     if (o.lrzOff) {
-        event(stream, LRZ_FLUSH);
+        eventFor(stream, o.gen, LRZ_FLUSH);
     }
     // 3. pass begin (tu6_sysmem_render_begin, tu_cmd_buffer.cc:2093-2142; fd6_emit_sysmem_prep, fd6_gmem.cc:2020-2056):
     // the window scissor is the whole target (BR inclusive: tu6_emit_window_scissor :736-747), GRAS_2D_RESOLVE_CNTL_1/2
@@ -1241,14 +1389,24 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
     // here, fd6_gmem.cc:2053): not switchable in render::Options, named for the lead.
     if (o.passBegin) {
         regs(stream, REG_A6XX_GRAS_SC_WINDOW_SCISSOR_TL, {regXY(0, 0), regXY(W - 1, H - 1)});
-        regs(stream, REG_A6XX_GRAS_2D_RESOLVE_CNTL_1, {regXY(0, 0), regXY(W - 1, H - 1)});
+        regs(stream, REG_A6XX_GRAS_2D_RESOLVE_CNTL_1, {regXY(0, 0), regXY(W - 1, H - 1)});   // GRAS_A2D_SCISSOR on both
         reg(stream, REG_A6XX_RB_WINDOW_OFFSET, regXY(0, 0));
-        reg(stream, REG_A6XX_RB_WINDOW_OFFSET2, regXY(0, 0));
-        reg(stream, REG_A6XX_SP_WINDOW_OFFSET, regXY(0, 0));
-        reg(stream, REG_A6XX_SP_TP_WINDOW_OFFSET, regXY(0, 0));
-        reg(stream, REG_A6XX_GRAS_BIN_CONTROL, binControlSysmem(o.binControlLrzFeedback));
-        reg(stream, REG_A6XX_RB_BIN_CONTROL, binControlSysmem(o.binControlLrzFeedback));
-        reg(stream, REG_A6XX_RB_BIN_CONTROL2, 0);
+        reg(stream, REG_A6XX_RB_WINDOW_OFFSET2, regXY(0, 0));   // RB_RESOLVE_WINDOW_OFFSET, the same register
+        reg(stream, a7 ? a7xx::REG_SP_WINDOW_OFFSET : REG_A6XX_SP_WINDOW_OFFSET, regXY(0, 0));
+        reg(stream, REG_A6XX_SP_TP_WINDOW_OFFSET, regXY(0, 0));   // TPL1_WINDOW_OFFSET, the same register
+        if (a7) {
+            reg(stream, a7xx::REG_TPL1_A2D_WINDOW_OFFSET, regXY(0, 0));
+        }
+        // BUFFERS_LOCATION does not exist on A7XX (a6xx_bin_cntl marks it A6XX): bits 22..23 stay clear there
+        const uint32_t binCtl = binControlSysmem(o.binControlLrzFeedback) & ~(a7 ? (3u << 22) : 0u);
+        reg(stream, REG_A6XX_GRAS_BIN_CONTROL, binCtl);
+        reg(stream, REG_A6XX_RB_BIN_CONTROL, binCtl);
+        reg(stream, REG_A6XX_RB_BIN_CONTROL2, 0);   // RB_RESOLVE_CNTL_3, the same register
+        if (a7) {
+            // tu7_emit_sysmem_render_begin_regs: every buffer in sysmem, clears aimed at sysmem
+            reg(stream, a7xx::REG_RB_BUFFER_CNTL, a7xx::rbBufferCntlSysmem());
+            reg(stream, a7xx::REG_RB_CLEAR_TARGET, 0);   // CLEAR_MODE_SYSMEM
+        }
     }
     if (o.marker) {
         command1(stream, CP_SET_MARKER, setMarker0(RM6_DIRECT_RENDER));
@@ -1270,6 +1428,27 @@ void passTail(pm4::Stream& stream, uint64_t table, const Options& o, bool depth 
     stream.waitForIdle();
     {
         const uint64_t ts = table + kTableTimestampsAt;
+        if (o.gen >= 7) {
+            // the A7XX tail: the cleans are 1-word events with no seqno to wait on (turnip's tu6_emit_flushes
+            // order: colour clean, depth clean, LRZ flush), then CACHE_FLUSH7 as compute's tail ends -- the
+            // submission fence, not a waited word, is what puts the colour in memory for the CPU
+            if (o.tailCcuFlush) {
+                eventFor(stream, o.gen, PC_CCU_FLUSH_COLOR_TS);
+            }
+            if (depth && o.tailDepthFlush) {
+                eventFor(stream, o.gen, PC_CCU_FLUSH_DEPTH_TS);
+            }
+            if (o.tailLrzFlush) {
+                eventFor(stream, o.gen, LRZ_FLUSH);
+            }
+            if (o.tailRbDone) {
+                rbDoneFor(stream, o.gen, ts + 8, 3, o.tailTimestampBit);
+            }
+            if (o.tailCacheFlush) {
+                eventFor(stream, o.gen, CACHE_FLUSH_TS);
+            }
+            return;
+        }
         if (o.tailCcuFlush) {
             eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, ts, 1, o.tailTimestampBit);
             waitForWord(stream, ts, 1);
@@ -1307,6 +1486,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // (the state the program and pass alone decide: into STATICS when given, not at all when it is a group already --
     // encodeInPass)
     Options o = oIn;
+    const bool a7 = o.gen >= 7;   // the A7XX register and event spellings (a7xx.hpp); GMEM stays A6XX-only
     // (the static groups' bisect, 01.12: blocks taken out of them, written with the draw's own words instead)
     const uint32_t ex = statics != nullptr || staticsCached ? uint32_t(oIn.staticsExcludeLo) | uint32_t(oIn.staticsExcludeHi) << 8 : 0u;
     if (staticsCached) {
@@ -1680,8 +1860,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         passStart(stream, W, H, table, o);
         // a Clear: the 2D engine fills the target before any draw state is written, as turnip's subpass begin does it;
         // the depth attachment's Clear after it (tu_clear_sysmem_attachment, each attachment in turn)
-        clearAll(stream, pass, clears, table);
-        zsClears(stream, pass, table);
+        clearAll(stream, pass, clears, table, 0, o.gen);
+        zsClears(stream, pass, table, 0, o.gen);
     }
     // A framebuffer fetch reads the target through the texture unit while the RB writes it through the colour CCU: what
     // the draws before this one (or the pass's Clear) wrote is put in memory and the texture caches dropped before it
@@ -1717,9 +1897,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     }
     if (barrier && gmem == nullptr) {
         stream.waitForIdle();
-        eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableFbReadFlushAt, kFbReadFlushValue, false);
-        waitForWord(stream, table + kTableFbReadFlushAt, kFbReadFlushValue);
-        event(stream, CACHE_INVALIDATE);
+        ccuFlushFor(stream, o.gen, PC_CCU_FLUSH_COLOR_TS, table + kTableFbReadFlushAt, kFbReadFlushValue);
+        eventFor(stream, o.gen, CACHE_INVALIDATE);
         stream.waitForIdle();
     }
     // 4. no depth attachment (tu6_emit_zs :415-433; fd6 emit_zs(NULL), fd6_gmem.cc:231-247): RB_DEPTH_BUFFER_INFO
@@ -1792,7 +1971,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     }
     // 7. RB_RENDER_CNTL: CCUSINGLECACHELINESIZE 2 in both pipelines (tu_cmd_buffer.cc:633-693; fd6_gmem.cc:531-552), 0 in
     // r3d_dst (tu_clear_blit.cc:1408) -- renderCntlZero for the bisect. A plain type-4: has_cp_reg_write is false here.
-    if (o.renderCntl) {
+    // On A7XX turnip's tu6_emit_render_cntl<A7XX> is empty (the register's cache-line and flag fields are gone
+    // there), so nothing is written: a compressed target's flag handling on A7XX is not this register's to switch.
+    if (o.renderCntl && !a7) {
         uint32_t flagMrts = 0;
         for (uint32_t i = 0; i < numRt; i++) flagMrts |= mrts[i].flagPitch != 0 ? 1u << i : 0u;
         reg(sRenderCntl, REG_A6XX_RB_RENDER_CNTL, o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts));
@@ -1809,19 +1990,25 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // stage with HS, DS and GS off (NTEX = NSAMP = num_samp = 0; CONSTLEN in the field's units of 4 vec4, the FS's 0 is
     // ENABLED alone), SP_IBO_COUNT 0 (fd6's nibo(fs))
     if (o.programConfig) {
-        reg(sProgramConfig, REG_A6XX_HLSQ_INVALIDATE_CMD,
-            A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
-                A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
+        if (a7) {
+            // tu6_emit_program_config<A7XX>: SP_UPDATE_CNTL for the five graphics stages and the GFX UAVs, then
+            // SP_xS_CONST_CONFIG per stage (the HLSQ_*_CNTL layout: constlen in units of 4 vec4, enabled)
+            reg(sProgramConfig, a7xx::REG_SP_UPDATE_CNTL, a7xx::spUpdateCntlProgram());
+        } else {
+            reg(sProgramConfig, REG_A6XX_HLSQ_INVALIDATE_CMD,
+                A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
+                    A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
+        }
         reg(sProgramConfig, REG_A6XX_SP_VS_CONFIG, spXsConfig(vs.k.numSamp, vs.k.numSamp, vs.k.numSsbos));
-        reg(sProgramConfig, REG_A6XX_HLSQ_VS_CNTL, hlsqVsCntl(vs.k.constlen));
+        reg(sProgramConfig, a7 ? a7xx::REG_SP_VS_CONST_CONFIG : REG_A6XX_HLSQ_VS_CNTL, hlsqVsCntl(vs.k.constlen));
         reg(sProgramConfig, REG_A6XX_SP_HS_CONFIG, 0);
-        reg(sProgramConfig, REG_A6XX_HLSQ_HS_CNTL, 0);
+        reg(sProgramConfig, a7 ? a7xx::REG_SP_HS_CONST_CONFIG : REG_A6XX_HLSQ_HS_CNTL, 0);
         reg(sProgramConfig, REG_A6XX_SP_DS_CONFIG, 0);
-        reg(sProgramConfig, REG_A6XX_HLSQ_DS_CNTL, 0);
+        reg(sProgramConfig, a7 ? a7xx::REG_SP_DS_CONST_CONFIG : REG_A6XX_HLSQ_DS_CNTL, 0);
         reg(sProgramConfig, REG_A6XX_SP_GS_CONFIG, 0);
-        reg(sProgramConfig, REG_A6XX_HLSQ_GS_CNTL, 0);
+        reg(sProgramConfig, a7 ? a7xx::REG_SP_GS_CONST_CONFIG : REG_A6XX_HLSQ_GS_CNTL, 0);
         reg(sProgramConfig, REG_A6XX_SP_FS_CONFIG, spXsConfig(fs.k.numSamp, fs.k.numSamp, fs.k.numSsbos));
-        reg(sProgramConfig, REG_A6XX_HLSQ_FS_CNTL, hlsqFsCntl(fs.k.constlen));
+        reg(sProgramConfig, a7 ? a7xx::REG_SP_PS_CONST_CONFIG : REG_A6XX_HLSQ_FS_CNTL, hlsqFsCntl(fs.k.constlen));
         // the 3D IBO table's count (fd6's nibo(fs); here the larger of the two stages', the table being one), and the table
         // itself: CP_LOAD_STATE6 (the plain opcode) of ST6_SHADER into SB6_IBO, as both witnesses load it (tu_pipeline.cc:
         // 183, fd6_image.cc:308-335 -- bindless there, from the table here, the SP_CS_IBO way), then SP_IBO at it
@@ -2025,18 +2212,37 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             // slots in the command, no SP_FS_BINDLESS_PREFETCH_CMD)
             uint32_t w[1 + kMaxSamplerPrefetch];
             w[0] = spFsPrefetchCntl(fs.numSamplerPrefetch, !validReg(ij[IJ_PERSP_PIXEL]), fs.prefetchEndOfQuad != 0);
+            if (a7) w[0] |= a7xx::SP_PS_INITIAL_TEX_LOAD_CNTL_A7XX;   // CONSTSLOTID/CONSTSLOTID4COORD 0x1ff (tu6_emit_fs_inputs)
             for (uint32_t i = 0; i < fs.numSamplerPrefetch; i++) {
                 const SamplerPrefetch& pf = fs.prefetch[i];
-                w[1 + i] = spFsPrefetchCmd(pf.src, pf.sampId, pf.texId, pf.dst, pf.wrmask, pf.half != 0, pf.cmd);
+                // (a bindless prefetch is refused in checkStage, so the A7XX word needs no BINDLESS bit)
+                w[1 + i] = a7 ? a7xx::psInitialTexLoadCmd(pf.src, pf.sampId, pf.texId, pf.dst, pf.wrmask, pf.half != 0, pf.cmd)
+                              : spFsPrefetchCmd(pf.src, pf.sampId, pf.texId, pf.dst, pf.wrmask, pf.half != 0, pf.cmd);
             }
             sFsInputs.registers(REG_A6XX_SP_FS_PREFETCH_CNTL, w, 1 + fs.numSamplerPrefetch);
         }
-        regs(sFsInputs, REG_A6XX_HLSQ_CONTROL_1_REG,
+        // HLSQ_CONTROL_1..5_REG at their A7XX homes (SP_LB_PARAM_LIMIT, SP_REG_PROG_ID_0..3): the layouts are the
+        // same bitsets, so the same helper values go to the moved registers
+        regs(sFsInputs, a7 ? a7xx::REG_SP_LB_PARAM_LIMIT : REG_A6XX_HLSQ_CONTROL_1_REG,
              {hlsqControl1Reg(), hlsqControl2Reg(fs.faceRegid, fs.sampleIdRegid, fs.sampleMaskInRegid, ij[IJ_PERSP_CENTER_RHW]),
               hlsqControl3Reg(ij[IJ_PERSP_PIXEL], ij[IJ_LINEAR_PIXEL], ij[IJ_PERSP_CENTROID], ij[IJ_LINEAR_CENTROID]),
               hlsqControl4Reg(ij[IJ_PERSP_SAMPLE], ij[IJ_LINEAR_SAMPLE], fs.fragCoordRegid, validReg(fs.fragCoordRegid) ? fs.fragCoordRegid + 2 : kRegidNone),
               hlsqControl5Reg()});
-        reg(sFsInputs, REG_A6XX_HLSQ_FS_CNTL_0, hlsqFsCntl0(fsThreads, fs.totalIn != 0));
+        reg(sFsInputs, a7 ? a7xx::REG_SP_PS_WAVE_CNTL : REG_A6XX_HLSQ_FS_CNTL_0, hlsqFsCntl0(fsThreads, fs.totalIn != 0));
+        if (a7) {
+            // SP_PS_CNTL_1 (tu6_emit_fs_inputs<A7XX>): the valid sysval registers counted as turnip counts them
+            // (the centre-rhw barycentric once, the other barycentrics twice, face/sample id/mask once each, the
+            // fragment coordinate and its zw pair twice each; a shading-rate register is never read here)
+            uint32_t sysvalRegs = 0;
+            for (uint32_t i = 0; i < kIjCount; i++) {
+                if (validReg(ij[i])) sysvalRegs += i == IJ_PERSP_CENTER_RHW ? 1 : 2;
+            }
+            if (validReg(fs.faceRegid)) sysvalRegs += 1;
+            if (validReg(fs.sampleIdRegid)) sysvalRegs += 1;
+            if (validReg(fs.sampleMaskInRegid)) sysvalRegs += 1;
+            if (validReg(fs.fragCoordRegid)) sysvalRegs += 4;   // xy and zw, two each
+            reg(sFsInputs, a7xx::REG_SP_PS_CNTL_1, a7xx::spPsCntl1(sysvalRegs));
+        }
         reg(sFsInputs, REG_A6XX_GRAS_CNTL, grasCntl(ijbits, fs.fragcoordCompmask));
         regs(sFsInputs, REG_A6XX_RB_RENDER_CONTROL0,
              {rbRenderControl0(ijbits, fs.fragcoordCompmask, fs.totalIn != 0),
@@ -2086,15 +2292,21 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(stream, REG_A6XX_GRAS_CL_CNTL, grasClCntl());
         reg(stream, REG_A6XX_GRAS_SU_CNTL, grasSuCntl(draw.cullMode == 1, draw.cullMode == 2, draw.winding == 0));
         reg(stream, REG_A6XX_VPC_POLYGON_MODE, A6XX_VPC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
-        reg(stream, REG_A6XX_PC_POLYGON_MODE, A6XX_PC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
-        reg(stream, REG_A6XX_PC_RASTER_CNTL, 0);
+        // PC_POLYGON_MODE is PC_DGEN_RAST_CNTL on A7XX (the same MODE bits); PC_RASTER_CNTL and the RB_UNKNOWN_8A*
+        // writes do not exist there and are skipped, as turnip's A7XX rasterizer state has none of them
+        reg(stream, a7 ? a7xx::REG_PC_DGEN_RAST_CNTL : REG_A6XX_PC_POLYGON_MODE, A6XX_PC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
+        if (!a7) {
+            reg(stream, REG_A6XX_PC_RASTER_CNTL, 0);
+        }
         reg(stream, REG_A6XX_VPC_UNKNOWN_9107, 0);
         regs(stream, REG_A6XX_GRAS_SU_POINT_MINMAX, {grasSuPointMinmax(1, 0xffc0), grasSuPointSize(16)});
         regs(stream, REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, {0, 0, 0});
-        reg(stream, REG_A6XX_RB_UNKNOWN_8A00, 0);
-        reg(stream, REG_A6XX_RB_UNKNOWN_8A10, 0);
-        reg(stream, REG_A6XX_RB_UNKNOWN_8A20, 0);
-        reg(stream, REG_A6XX_RB_UNKNOWN_8A30, 0);
+        if (!a7) {
+            reg(stream, REG_A6XX_RB_UNKNOWN_8A00, 0);
+            reg(stream, REG_A6XX_RB_UNKNOWN_8A10, 0);
+            reg(stream, REG_A6XX_RB_UNKNOWN_8A20, 0);
+            reg(stream, REG_A6XX_RB_UNKNOWN_8A30, 0);
+        }
         // a framebuffer fetch in raster order, as Metal's programmable blending reads: the rasterizer holds back a
         // fragment over one not yet written and flushes between them (turnip's rasterization_order_attachment_access,
         // tu_pipeline.cc:3351-3380 and 3955-3983: FLUSH_PER_OVERLAP_AND_OVERWRITE in sysmem, FLUSH_PER_OVERLAP in GMEM)
@@ -2194,7 +2406,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         }
         reg(stream, REG_A6XX_RB_SAMPLE_COUNT_CONTROL, A6XX_RB_SAMPLE_COUNT_CONTROL_COPY);
         reg64(stream, REG_A6XX_RB_SAMPLE_COUNT_ADDR, snapshots);
-        event(stream, ZPASS_DONE);
+        eventFor(stream, o.gen, ZPASS_DONE);
     }
     if (indirect) {
         // tu_CmdDrawIndirect / tu_CmdDrawIndexedIndirect (tu_cmd_buffer.cc:6385-6423): one draw, the CP reading its
@@ -2233,7 +2445,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         stream.packet(pm4::kWaitMemWrites, nullptr, 0);
         reg(stream, REG_A6XX_RB_SAMPLE_COUNT_CONTROL, A6XX_RB_SAMPLE_COUNT_CONTROL_COPY);
         reg64(stream, REG_A6XX_RB_SAMPLE_COUNT_ADDR, end);
-        event(stream, ZPASS_DONE);
+        eventFor(stream, o.gen, ZPASS_DONE);
         waitForWordNot(stream, end, ~0u);
         uint32_t w[9] = {CP_MEM_TO_MEM_0_DOUBLE | CP_MEM_TO_MEM_0_NEG_C, uint32_t(result), uint32_t(result >> 32), uint32_t(result), uint32_t(result >> 32),
                          uint32_t(end), uint32_t(end >> 32), uint32_t(snapshots), uint32_t(snapshots >> 32)};
@@ -2270,8 +2482,8 @@ bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
     }
     tableStart(tableCpu);
     passStart(stream, windowOf(pass).first, windowOf(pass).second, table, o);
-    clearAll(stream, pass, clears, table, skipClears);
-    zsClears(stream, pass, table, skipClears);
+    clearAll(stream, pass, clears, table, skipClears, o.gen);
+    zsClears(stream, pass, table, skipClears, o.gen);
     return true;
 }
 
@@ -2897,8 +3109,8 @@ bool encodeClear(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
     }
     tableStart(tableCpu);
     passStart(stream, windowOf(pass).first, windowOf(pass).second, table, o);
-    clearAll(stream, pass, clears, table);
-    zsClears(stream, pass, table);
+    clearAll(stream, pass, clears, table, 0, o.gen);
+    zsClears(stream, pass, table, 0, o.gen);
     passTail(stream, table, o, pass.depth != nullptr);
     return true;
 }
@@ -3567,10 +3779,13 @@ bool CommandBuffer::appendGrouped(pm4::Stream& to, const pm4::Stream& from, cons
 }
 
 bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const Draw& d, const Bindings& vsBindings, const Bindings& fsBindings,
-                         const render::Options& options) {
+                         const render::Options& optionsIn) {
     if (status_ > kEnqueued) {
         return fail("draw after commit");
     }
+    // the generation is the chip's, as a dispatch's (compute.cpp: dispatchAny): the caller's gen is overwritten
+    render::Options options = optionsIn;
+    options.gen = uint8_t(queue_.gpu().generation());
     // A compressed texture whose rows this processor changed since the GPU last copied them in (Texture::staging): the
     // copy first, by the 2D engine into the UBWC layout, in a pass of its own before this draw's
     if (!freshen(vsBindings, options) || !freshen(fsBindings, options)) return false;
@@ -3655,7 +3870,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     // GMEM is decided as a pass opens, before its first draw is encoded (a draw in a tile is encoded for the tile:
     // encodeInPass). A draw a tile cannot replay ends a GMEM pass and opens a sysmem one of its own.
     std::string gmemWhy;
-    const bool tileable = options.gmem && gmem_ && render::gmemDrawOk(program, pass, d, *vsb, *fsb, &gmemWhy);
+    const bool tileable = options.gen < 7 && options.gmem && gmem_ && render::gmemDrawOk(program, pass, d, *vsb, *fsb, &gmemWhy);   // (gen 7: sysmem only until the GMEM path is ported)
     // (a draw into an attachment the pass's like did not touch, which has no bin: the tiles end before it, as before a
     // draw they cannot replay, and the pass goes on in a pass of its own planned anew; its like's next time has a bin
     // for it -- closePass notes it as touched)
@@ -4465,10 +4680,12 @@ void CommandBuffer::retirePass() {
     sparePass_ = std::move(open_);
 }
 
-bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options) {
+bool CommandBuffer::clear(const RenderPass& pass, const render::Options& optionsIn) {
     if (status_ > kEnqueued) {
         return fail("clear after commit");
     }
+    render::Options options = optionsIn;
+    options.gen = uint8_t(queue_.gpu().generation());
     closePass();
     std::string why;
     Piece table;
