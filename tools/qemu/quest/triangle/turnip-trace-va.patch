@@ -1,0 +1,20 @@
+diff --git a/src/freedreno/vulkan/tu_knl_drm_virtio.cc b/src/freedreno/vulkan/tu_knl_drm_virtio.cc
+index b8d72db..109c8f1 100644
+--- a/src/freedreno/vulkan/tu_knl_drm_virtio.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_virtio.cc
+@@ -1339,6 +1339,15 @@ tu_knl_drm_virtio_load(struct tu_instance *instance,
+    device->gmem_base      = caps.u.msm.gmem_base;
+    device->va_start       = caps.u.msm.va_start;
+    device->va_size        = caps.u.msm.va_size;
++   if (fd < 0) {
++      /* Keep trace addresses inside the overlap of the vtest and QEMU windows. */
++      const uint64_t trace_va = debug_get_num_option("TU_VTEST_TRACE_VA", 0);
++      if (trace_va > device->va_start && !(trace_va & 4095) &&
++          trace_va - device->va_start < device->va_size) {
++         device->va_size -= trace_va - device->va_start;
++         device->va_start = trace_va;
++      }
++   }
+    device->ubwc_config.highest_bank_bit = caps.u.msm.highest_bank_bit;
+    device->has_set_iova   = true;
+    device->has_lazy_bos   = true;

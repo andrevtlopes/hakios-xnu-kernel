@@ -66,7 +66,9 @@ the guest's own msm commands run on the Adreno 740 directly, with no VirGL trans
 The test fills a gradient source on the CPU and copies it into a separate frame buffer on the
 Adreno. After the fence, it checks every word of both buffers against the expected gradient,
 sets the blob on scanout 0 with `SET_SCANOUT_BLOB`, and sends `RESOURCE_FLUSH`. Mode
-`virtio_gpu_native_test=1` uses 320×240. Set it to `2` in the payload cmdline for 640×480.
+`virtio_gpu_native_test=1` uses 320×240. Set it to `2` in the payload cmdline for 640×480, or
+`3` to submit two 640×480 frames to the same scanout buffer. Mode 3 makes a second copy with
+inverted RGB values, waits for its own fence, and flushes the original scanout resource again.
 The larger mode copies 1,228,800 bytes in one submission with five `CP_MEMCPY` packets. The
 earlier 640×480 attempt had overlapping guest hostmem mappings for the source and destination.
 With separate 2 MiB slots, the copy passes beyond the earlier 1 MiB failure point.
@@ -85,7 +87,8 @@ trace and guest response establish that QEMU accepted the blob and flush request
 
 To capture from QEMU itself, apply `tools/qemu/quest/qemu-egl-dmabuf-capture.patch` to the same
 QEMU 11.1.4 tree. The patched `ui-egl-headless.so` reads the EGL framebuffer on the first full
-DMA-BUF flush on console 0. Build it against the deployed QEMU configuration. For the Debian
+DMA-BUF flush on console 0, and can capture the next flush into a second file. Build it against
+the deployed QEMU configuration. For the Debian
 binary used here, keep the module stamp below and enable both GTK and SDL when configuring the
 build. Those options determine the numeric display type registered by the module, even though
 the Quest uses the headless display. In the builder, install `libgtk-3-dev` and `libsdl2-dev`,
@@ -94,6 +97,46 @@ configure with `-Dgtk=enabled -Dsdl=enabled`, and run `ninja ui-egl-headless.so`
 Put the rebuilt module in `modules/` in a separate Quest run directory. Run `run-shot.sh` with
 `CAPTURE=1` and `RUN_DIR` set to that directory, then pull `display.ppm` and `quest.serial`.
 `cmp display.ppm frame.ppm` compares the QEMU readback with the independently decoded guest frame.
+For mode 3, use `CAPTURE=2` and pull `display-2.ppm` as well. Extract the second guest frame with
+`python3 tools/qemu/quest/framepix.py --frame 2 quest.serial frame-2.ppm` and compare it to
+`display-2.ppm`. The trace should show one `set_scanout_blob` and two `res_flush` entries for
+resource `0x6`.
+
+#### Turnip triangle probe
+
+`tools/qemu/quest/triangle/` is an offscreen Vulkan graphics probe for the Quest's Turnip vtest
+ICD. Compile the two GLSL files with `glslc`, and build `triangle.c` for AArch64 Linux with the
+Vulkan headers and loader (`-lvulkan`). Run `vk-triangle triangle.vert.spv triangle.frag.spv
+triangle.ppm` with the existing vtest `client.sh` and `server.sh`. The probe clears to black, draws
+a magenta triangle, waits for the fence, and validates the image readback. The Quest run through
+the msm native vtest context produced 21,600 magenta pixels.
+
+For a guest submission of the same draw, boot with `virtio_gpu_native_test=4` and run with
+`CAPTURE=1`. XNU allocates the eight buffers from the checked-in Turnip trace, binds them at
+their recorded GPU addresses, restores the command and shader data, and submits the original
+Turnip command stream. The stream draws into a tiled image and copies it into a linear RGBA
+buffer. After the fence, XNU verifies the triangle and places that linear buffer on scanout 0
+as `R8G8B8X8_UNORM`. Pull `display.ppm` and compare it with `frame.ppm` decoded from serial and
+with `triangle.ppm` from the vtest run. All three matched byte for byte on the Quest 3.
+
+To regenerate the guest fixture from the saved full RD trace:
+
+```sh
+python3 tools/qemu/quest/triangle/mk-replay.py \
+  tools/qemu/quest/triangle/triangle-740.rd.gz drivers/board/virtio_gpu_triangle.h \
+  --output-iova 0x4010072000
+```
+
+To capture a fresh trace, apply `triangle/turnip-trace-va.patch` to the vtest Turnip build and
+set `FD_RD_DUMP=full`, `FD_RD_DUMP_PATH` to a writable directory, `MESA_SHADER_CACHE_DISABLE=1`,
+and `TU_VTEST_TRACE_VA=0x4010000000`. This places Turnip's buffers within both the vtest and
+QEMU native context address windows. Confirm the new trace's readback buffer address before
+regenerating the fixture. The guest accepts this fixture only for the matching Adreno chip and
+when its recorded addresses fit in the capset window.
+
+Mode 4 is a boot diagnostic that replays one Turnip submission. Running arbitrary guest
+Vulkan programs still requires an XNU user space transport for Mesa's buffer allocation and
+mapping, command submission, and synchronization calls.
 
 Stock QEMU 11.1.4 cannot do this over mmio, for two reasons, both patched in
 `tools/qemu/quest/qemu-virtio-gpu-gl-hostmem.patch` (apply it to a v11.1.4 tree, build only the one module,

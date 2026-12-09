@@ -1,5 +1,5 @@
 diff --git a/ui/egl-headless.c b/ui/egl-headless.c
-index ba27efc..2519e6e 100644
+index ba27efc..16d6bf8 100644
 --- a/ui/egl-headless.c
 +++ b/ui/egl-headless.c
 @@ -16,11 +16,13 @@ typedef struct egl_dpy {
@@ -12,7 +12,7 @@ index ba27efc..2519e6e 100644
  } egl_dpy;
  
  static GPtrArray *egl_dpys;
-+static bool capture_done;
++static unsigned int captures;
  
  /* ------------------------------------------------------------------ */
  
@@ -56,13 +56,13 @@ index ba27efc..2519e6e 100644
  }
  
  static void egl_cursor_dmabuf(DisplayChangeListener *dcl,
-@@ -140,16 +152,71 @@ static void egl_cursor_position(DisplayChangeListener *dcl,
+@@ -140,16 +152,72 @@ static void egl_cursor_position(DisplayChangeListener *dcl,
      edpy->pos_y = pos_y;
  }
  
 +/* Read the same GL target as the software display update, without requiring a
-+ * console surface. This opt-in diagnostic writes the first full DMA-BUF flush. */
-+static void egl_capture_ppm(egl_dpy *edpy, const char *path)
++ * console surface. This opt-in diagnostic captures up to two full flushes. */
++static bool egl_capture_ppm(egl_dpy *edpy, const char *path)
 +{
 +    int width = edpy->blit_fb.width, height = edpy->blit_fb.height;
 +    g_autoptr(GError) error = NULL;
@@ -75,7 +75,7 @@ index ba27efc..2519e6e 100644
 +
 +    if (width <= 0 || height <= 0 || width > 4096 || height > 4096) {
 +        error_report("DMA-BUF capture: unsupported dimensions %dx%d", width, height);
-+        return;
++        return false;
 +    }
 +    count = (size_t)width * height;
 +    header = g_strdup_printf("P6\n%d %d\n255\n", width, height);
@@ -88,7 +88,7 @@ index ba27efc..2519e6e 100644
 +    glReadBuffer(GL_COLOR_ATTACHMENT0);
 +    if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
 +        error_report("DMA-BUF capture: incomplete GL framebuffer");
-+        return;
++        return false;
 +    }
 +    glGetIntegerv(GL_PACK_ROW_LENGTH, &row_length);
 +    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
@@ -97,16 +97,16 @@ index ba27efc..2519e6e 100644
 +    glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
 +    if (status != GL_NO_ERROR) {
 +        error_report("DMA-BUF capture: GL readback failed (0x%x)", status);
-+        return;
++        return false;
 +    }
 +    for (size_t i = 0; i < count; i++) {
 +        memcpy(ppm + header_len + i * 3, pixels + i * 4, 3);
 +    }
 +    if (!g_file_set_contents(path, (const char *)ppm, header_len + count * 3, &error)) {
 +        error_report("DMA-BUF capture: %s", error->message);
-+        return;
++        return false;
 +    }
-+    capture_done = true;
++    return true;
 +}
 +
  static void egl_scanout_flush(DisplayChangeListener *dcl,
@@ -118,9 +118,10 @@ index ba27efc..2519e6e 100644
 -    if (!edpy->guest_fb.texture || !edpy->ds) {
 +    const char *capture_path = NULL;
 +
-+    if (edpy->capture_dmabuf && !capture_done && !x && !y &&
++    if (edpy->capture_dmabuf && captures < 2 && !x && !y &&
 +        w == edpy->blit_fb.width && h == edpy->blit_fb.height) {
-+        capture_path = g_getenv("HAKIOS_EGL_CAPTURE");
++        capture_path = g_getenv(captures == 0 ? "HAKIOS_EGL_CAPTURE" :
++                                "HAKIOS_EGL_CAPTURE_NEXT");
 +    }
 +
 +    if (!edpy->guest_fb.texture || (!edpy->ds && !capture_path)) {
@@ -130,14 +131,14 @@ index ba27efc..2519e6e 100644
  
      if (edpy->cursor_fb.texture) {
          /* have cursor -> render using textures */
-@@ -163,8 +230,14 @@ static void egl_scanout_flush(DisplayChangeListener *dcl,
+@@ -163,8 +231,14 @@ static void egl_scanout_flush(DisplayChangeListener *dcl,
          egl_fb_blit(&edpy->blit_fb, &edpy->guest_fb, edpy->y_0_top);
      }
  
 -    egl_fb_read(edpy->ds, &edpy->blit_fb);
 -    qemu_console_update(edpy->dcl.con, x, y, w, h);
-+    if (capture_path && *capture_path) {
-+        egl_capture_ppm(edpy, capture_path);
++    if (capture_path && *capture_path && egl_capture_ppm(edpy, capture_path)) {
++        captures++;
 +    }
 +    if (edpy->ds) {
 +        assert(surface_format(edpy->ds) == PIXMAN_x8r8g8b8);

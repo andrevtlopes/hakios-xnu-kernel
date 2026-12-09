@@ -88,6 +88,7 @@ extern struct vc_info vinfo;            /* the loader's framebuffer, as the text
 #define HOSTMEM_BASE                    0x200000000ULL
 
 #define FORMAT_B8G8R8X8_UNORM           2       /* the framebuffer's 32-bit pixels: bytes blue, green, red, unused */
+#define FORMAT_R8G8B8X8_UNORM           134     /* linear Vulkan RGBA readback bytes */
 
 #define MAX_SCANOUTS                    16
 #define FB_RESOURCE                     1       /* the resource over the loader's framebuffer */
@@ -248,7 +249,7 @@ static bool gpu_ready;
 static struct gpu_device *gpu_driven;   /* the device set going: reset on the way back to the loader */
 static uint32_t gpu_hz = 30;
 static uint32_t gpu_test_3d;  /* virtio_gpu_test=1 runs one VirGL clear and readback at boot */
-static uint32_t gpu_native_test;  /* 1: native test, 2: test a 640x480 scanout */
+static uint32_t gpu_native_test;  /* 1 through 3: copy tests, 4: Turnip draw replay */
 static bool gpu_native_scanout;   /* the native test put its own frame on scanout 0 */
 
 static inline uint32_t
@@ -614,14 +615,14 @@ native_ccmd(struct gpu_device *d, vm_offset_t shmem, uint32_t cmd, uint32_t seq,
 {
 	struct {
 		uint32_t size, padding;
-		uint32_t words[32];
+		uint32_t words[84];
 	} body;
 	volatile uint32_t *seqno = (volatile uint32_t *)shmem;
 	volatile uint32_t *rsp = (volatile uint32_t *)(shmem + seqno[1]);
 	uint64_t deadline;
 	unsigned i;
 
-	if (npayload + 4 > 32)
+	if (npayload > sizeof(body.words) / sizeof(body.words[0]) - 4)
 		return false;
 	body.size = (npayload + 4) * sizeof(uint32_t);
 	body.padding = 0;
@@ -740,10 +741,12 @@ native_wait_fence(struct gpu_device *d, vm_offset_t shmem, uint32_t *seq,
 }
 
 static uint32_t
-native_gradient_pixel(uint32_t x, uint32_t y, uint32_t width, uint32_t height)
+native_gradient_pixel(uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t index)
 {
-	return 0xff000080u | ((x * 255 / (width - 1)) << 16) |
+	uint32_t pixel = 0xff000080u | ((x * 255 / (width - 1)) << 16) |
 	    ((y * 255 / (height - 1)) << 8);
+
+	return index == 0 ? pixel : pixel ^ 0x00ffffffu;
 }
 
 static void
@@ -769,22 +772,25 @@ native_dump_frame(volatile const uint32_t *frame, uint32_t pixels)
 }
 
 static bool
-native_present_frame(struct gpu_device *d, uint32_t width, uint32_t height)
+native_set_scanout(struct gpu_device *d, uint32_t width, uint32_t height, uint32_t format)
 {
 	struct gpu_set_scanout_blob *scanout = request(d, CMD_SET_SCANOUT_BLOB, sizeof(*scanout));
-	struct gpu_resource_flush *flush;
 
 	scanout->r.width = width;
 	scanout->r.height = height;
 	scanout->resource_id = NATIVE_FRAME_RESOURCE;
 	scanout->width = width;
 	scanout->height = height;
-	scanout->format = FORMAT_B8G8R8X8_UNORM;
+	scanout->format = format;
 	scanout->strides[0] = width * sizeof(uint32_t);
-	if (gpu_command(d, sizeof(*scanout), sizeof(struct gpu_hdr)) != RESP_OK_NODATA)
-		return false;
+	return gpu_command(d, sizeof(*scanout), sizeof(struct gpu_hdr)) == RESP_OK_NODATA;
+}
 
-	flush = request(d, CMD_RESOURCE_FLUSH, sizeof(*flush));
+static bool
+native_flush_scanout(struct gpu_device *d, uint32_t width, uint32_t height)
+{
+	struct gpu_resource_flush *flush = request(d, CMD_RESOURCE_FLUSH, sizeof(*flush));
+
 	flush->r.width = width;
 	flush->r.height = height;
 	flush->resource_id = NATIVE_FRAME_RESOURCE;
@@ -794,7 +800,7 @@ native_present_frame(struct gpu_device *d, uint32_t width, uint32_t height)
 static bool
 native_frame_test(struct gpu_device *d, vm_offset_t shmem, uint32_t *seq,
     uint32_t queue_id, uint64_t va_start, volatile uint32_t *bo,
-    uint32_t width, uint32_t height)
+    uint32_t width, uint32_t height, uint32_t frames)
 {
 	struct native_blob src_blob = { .resource = NATIVE_SRC_RESOURCE };
 	struct native_blob frame_blob = { .resource = NATIVE_FRAME_RESOURCE };
@@ -823,10 +829,8 @@ native_frame_test(struct gpu_device *d, vm_offset_t shmem, uint32_t *seq,
 	if (!frame)
 		goto done;
 
-	for (uint32_t i = 0; i < pixels; i++) {
-		src[i] = native_gradient_pixel(i % width, i / width, width, height);
+	for (uint32_t i = 0; i < pixels; i++)
 		frame[i] = 0;
-	}
 	for (uint32_t i = 0; i < pixels;) {
 		uint32_t chunk = pixels - i;
 		uint64_t src_addr = src_iova + (uint64_t)i * sizeof(uint32_t);
@@ -845,31 +849,143 @@ native_frame_test(struct gpu_device *d, vm_offset_t shmem, uint32_t *seq,
 	bo[words++] = pkt7_hdr(CP_WAIT_MEM_WRITES_OP, 0);
 	bo[words++] = pkt7_hdr(CP_WAIT_FOR_IDLE_OP, 0);
 	pl[20] = words * sizeof(uint32_t); /* submit command size */
-	__builtin_arm_dmb(0xb);
-	if (!native_ccmd(d, shmem, MSM_CCMD_GEM_SUBMIT, ++*seq, pl, 25, 0, NULL, 0) ||
-	    !native_wait_fence(d, shmem, seq, queue_id, 2) ||
-	    *async_error != async_before) {
-		printf("virtio-gpu: native frame submit or fence failed (async_error %u)\n",
-		    *async_error);
-		goto done;
-	}
-	for (uint32_t i = 0; i < pixels; i++) {
-		uint32_t expected = native_gradient_pixel(i % width, i / width, width, height);
-		uint32_t source = src[i];
-		uint32_t actual = frame[i];
+	for (uint32_t index = 0; index < frames; index++) {
+		uint32_t fence = index + 2;
 
-		if (source != expected || actual != expected) {
-			printf("virtio-gpu: native frame word %u: src %08x, dst %08x, expected %08x\n",
-			    i, source, actual, expected);
+		for (uint32_t i = 0; i < pixels; i++)
+			src[i] = native_gradient_pixel(i % width, i / width, width, height, index);
+		pl[4] = fence;
+		__builtin_arm_dmb(0xb);
+		if (!native_ccmd(d, shmem, MSM_CCMD_GEM_SUBMIT, ++*seq, pl, 25, 0, NULL, 0) ||
+		    !native_wait_fence(d, shmem, seq, queue_id, fence) ||
+		    *async_error != async_before) {
+			printf("virtio-gpu: native frame %u submit or fence failed (async_error %u)\n",
+			    index + 1, *async_error);
 			goto done;
 		}
-	}
-	passed = native_present_frame(d, width, height);
-	if (passed)
+		for (uint32_t i = 0; i < pixels; i++) {
+			uint32_t expected = native_gradient_pixel(i % width, i / width, width, height, index);
+			uint32_t source = src[i];
+			uint32_t actual = frame[i];
+
+			if (source != expected || actual != expected) {
+				printf("virtio-gpu: native frame %u word %u: src %08x, dst %08x, expected %08x\n",
+				    index + 1, i, source, actual, expected);
+				goto done;
+			}
+		}
+		if ((index == 0 && !native_set_scanout(d, width, height, FORMAT_B8G8R8X8_UNORM)) ||
+		    !native_flush_scanout(d, width, height))
+			goto done;
+		if (frames > 1)
+			printf("FRAMEBEGIN %u\n", index + 1);
 		native_dump_frame(frame, pixels);
+	}
+	passed = true;
 done:
 	native_release_blob(d, &src_blob, false);
 	native_release_blob(d, &frame_blob, passed);
+	return passed;
+}
+
+/* Exact GPU VAs and sparse BO contents from one full Turnip RD capture. */
+struct triangle_word {
+	uint32_t index, value;
+};
+struct triangle_buffer {
+	uint64_t iova;
+	uint32_t size;
+	const struct triangle_word *words;
+	uint32_t word_count;
+};
+#include "virtio_gpu_triangle.h"
+
+#define TRIANGLE_WIDTH     320
+#define TRIANGLE_HEIGHT    240
+#define TRIANGLE_BUFFERS   (sizeof(triangle_buffers) / sizeof(triangle_buffers[0]))
+
+static bool
+native_triangle_test(struct gpu_device *d, vm_offset_t shmem, uint32_t *seq,
+    uint32_t queue_id, uint64_t chip_id, uint64_t va_start, uint64_t va_size)
+{
+	struct native_blob blobs[TRIANGLE_BUFFERS] = { 0 };
+	volatile uint32_t *frame = NULL;
+	volatile uint32_t *async_error = (volatile uint32_t *)shmem + 2;
+	uint32_t async_before = *async_error;
+	const uint32_t pixels = TRIANGLE_WIDTH * TRIANGLE_HEIGHT;
+	uint32_t submit[5 + TRIANGLE_BUFFERS * 4 + 8] = {
+		0x02000000 /* MSM_SUBMIT_FENCE_SN_IN */, queue_id, TRIANGLE_BUFFERS, 1, 2
+	};
+	const uint32_t cmd[] = { 1 /* MSM_SUBMIT_CMD_BUF */, TRIANGLE_CMD_BO,
+	    TRIANGLE_CMD_OFFSET, TRIANGLE_CMD_SIZE, 0, 0, 0, 0 };
+	uint32_t colored = 0;
+	bool passed = false;
+
+	if (chip_id != TRIANGLE_CHIP_ID) {
+		printf("virtio-gpu: Turnip replay requires Adreno 740v3\n");
+		return false;
+	}
+	for (uint32_t i = 0; i < TRIANGLE_BUFFERS; i++) {
+		const struct triangle_buffer *buf = &triangle_buffers[i];
+
+		if (buf->iova < va_start || buf->iova - va_start > va_size ||
+		    buf->size > va_size - (buf->iova - va_start)) {
+			printf("virtio-gpu: Turnip replay address 0x%llx outside capset window\n", buf->iova);
+			return false;
+		}
+	}
+	for (uint32_t i = 0; i < TRIANGLE_BUFFERS; i++) {
+		const struct triangle_buffer *buf = &triangle_buffers[i];
+		uint32_t *entry = &submit[5 + 4 * i];
+		volatile uint32_t *map;
+
+		blobs[i].resource = i == TRIANGLE_OUTPUT ? NATIVE_FRAME_RESOURCE : 7 + i;
+		map = native_alloc_bo(d, shmem, seq, &blobs[i], 4 + i, buf->size, buf->iova,
+		    0x200000ULL * (i + 1));
+		if (!map)
+			goto done;
+		for (uint32_t j = 0; j < buf->size / sizeof(uint32_t); j++)
+			map[j] = 0;
+		for (uint32_t j = 0; j < buf->word_count; j++)
+			map[buf->words[j].index] = buf->words[j].value;
+		if (i == TRIANGLE_OUTPUT)
+			frame = map;
+		entry[0] = 3; /* READ|WRITE */
+		entry[1] = blobs[i].resource;
+		entry[2] = (uint32_t)buf->iova;
+		entry[3] = (uint32_t)(buf->iova >> 32);
+	}
+	memcpy(&submit[5 + 4 * TRIANGLE_BUFFERS], cmd, sizeof(cmd));
+	__builtin_arm_dmb(0xb);
+	if (!native_ccmd(d, shmem, MSM_CCMD_GEM_SUBMIT, ++*seq,
+	    submit, sizeof(submit) / sizeof(submit[0]), 0, NULL, 0) ||
+	    !native_wait_fence(d, shmem, seq, queue_id, 2) ||
+	    *async_error != async_before) {
+		printf("virtio-gpu: Turnip replay submit or fence failed (async_error %u)\n", *async_error);
+		goto done;
+	}
+	for (uint32_t i = 0; i < pixels; i++) {
+		uint32_t pixel = frame[i];
+
+		if (pixel == 0xffff00ffu)
+			colored++;
+		else if (pixel != 0xff000000u) {
+			printf("virtio-gpu: Turnip replay unexpected pixel %u: %08x\n", i, pixel);
+			goto done;
+		}
+	}
+	if (colored != 21600 || frame[0] != 0xff000000u ||
+	    frame[pixels / 2 + TRIANGLE_WIDTH / 2] != 0xffff00ffu) {
+		printf("virtio-gpu: Turnip replay unexpected triangle area (%u pixels)\n", colored);
+		goto done;
+	}
+	passed = native_set_scanout(d, TRIANGLE_WIDTH, TRIANGLE_HEIGHT, FORMAT_R8G8B8X8_UNORM) &&
+	    native_flush_scanout(d, TRIANGLE_WIDTH, TRIANGLE_HEIGHT);
+	if (passed)
+		native_dump_frame(frame, pixels);
+done:
+	for (uint32_t i = 0; i < TRIANGLE_BUFFERS; i++)
+		native_release_blob(d, &blobs[i], i == TRIANGLE_OUTPUT && passed);
 	return passed;
 }
 
@@ -890,7 +1006,7 @@ gpu_native_context_test(struct gpu_device *d)
 	vm_offset_t shmem = 0;
 	volatile uint32_t *seqno;
 	volatile uint32_t *rsp;
-	uint64_t chip_id = 0, value = 0, va_start = 0, deadline;
+	uint64_t chip_id = 0, value = 0, va_start = 0, va_size = 0, deadline;
 	int32_t ret = -1;
 	bool passed = false;
 
@@ -914,6 +1030,7 @@ gpu_native_context_test(struct gpu_device *d)
 	}
 	chip_id = caps->chip_id;
 	va_start = caps->va_start;
+	va_size = caps->va_size;
 	printf("virtio-gpu: native context: DRM capset %u, chip_id 0x%llx, va 0x%llx+0x%llx\n",
 	    d->drm_capset_id, chip_id, caps->va_start, caps->va_size);
 
@@ -986,8 +1103,10 @@ gpu_native_context_test(struct gpu_device *d)
 		volatile uint32_t *bo = NULL;
 		uint32_t magic = 0;
 		bool gem_ok = false;
-		uint32_t width = gpu_native_test == 2 ? 640 : 320;
-		uint32_t height = gpu_native_test == 2 ? 480 : 240;
+		bool large = gpu_native_test == 2 || gpu_native_test == 3;
+		uint32_t width = large ? 640 : 320;
+		uint32_t height = large ? 480 : 240;
+		uint32_t frames = gpu_native_test == 3 ? 2 : 1;
 		const uint32_t qpl[] = { DRM_IOCTL_MSM_SUBMITQUEUE_NEW, 0, 0, 0 };
 
 		if (native_ccmd(d, shmem, MSM_CCMD_IOCTL_SIMPLE, ++seq, qpl, 4, 20, rspw, 5) &&
@@ -1021,17 +1140,20 @@ gpu_native_context_test(struct gpu_device *d)
 		}
 		printf("virtio-gpu: native context GEM submit %s (magic 0x%08x, expected 0x%08x, async_error %u)\n",
 		    gem_ok ? "passed" : "failed", magic, NATIVE_MAGIC, seqno[2]);
-		if (gem_ok)
+		if (gem_ok && gpu_native_test == 4)
+			gpu_native_scanout = native_triangle_test(d, shmem, &seq, queue_id, chip_id, va_start, va_size);
+		else if (gem_ok)
 			gpu_native_scanout = native_frame_test(d, shmem, &seq, queue_id, va_start, bo,
-			    width, height);
+			    width, height, frames);
 		native_release_blob(d, &cmd_blob, false);
 		if (gpu_ready && queue_id) {
 			const uint32_t cpl[] = { DRM_IOCTL_MSM_SUBMITQUEUE_CLOSE, queue_id };
 
 			(void)native_ccmd(d, shmem, MSM_CCMD_IOCTL_SIMPLE, ++seq, cpl, 2, 8, rspw, 2);
 		}
-		printf("virtio-gpu: native context scanout %s (%ux%u gradient via CP_MEMCPY)\n",
-		    gpu_native_scanout ? "passed" : "failed", width, height);
+		printf("virtio-gpu: native context scanout %s (%ux%u %s)\n",
+		    gpu_native_scanout ? "passed" : "failed", width, height,
+		    gpu_native_test == 4 ? "Turnip triangle via native replay" : "gradient via CP_MEMCPY");
 	}
 	if (gpu_ready) {
 		if (shmem) {
