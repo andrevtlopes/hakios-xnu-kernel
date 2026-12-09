@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "hakios-metal/a6xx.hpp"
+#include "hakios-metal/a7xx.hpp"
 #include "hakios-metal/command.hpp"
 #include "hakios-metal/texture.hpp"
 
@@ -55,9 +56,24 @@ void event(pm4::Stream& st, vgt_event_type e) {
     st.packet(CP_EVENT_WRITE, &w, 1);
 }
 
+// the same on GEN: A7XX numbers its cache events anew (CACHE_INVALIDATE 0x31 is CACHE_CLEAN there; it invalidates with
+// CACHE_INVALIDATE7), the one-word packet the same
+void eventFor(pm4::Stream& st, uint32_t gen, vgt_event_type e) {
+    uint32_t number = e;
+    if (gen >= 7 && e == CACHE_INVALIDATE) number = a7xx::CACHE_INVALIDATE7;
+    uint32_t w = gen >= 7 ? a7xx::eventWrite7_0(number, false) : eventWrite0(vgt_event_type(number), false);
+    st.packet(CP_EVENT_WRITE, &w, 1);
+}
+
 // an event that writes VALUE to ADDRESS when it has completed: how the GPU says the caches are flushed
 void eventTimestamp(pm4::Stream& st, vgt_event_type e, uint64_t address, uint32_t value, bool timestampBit) {
     uint32_t w[4] = {eventWrite0(e, timestampBit), uint32_t(address), uint32_t(address >> 32), value};
+    st.packet(CP_EVENT_WRITE, w, 4);
+}
+
+// ... A7XX's form of it (CP_EVENT_WRITE7): the write asked for by WRITE_ENABLED, of the packet's 32-bit value, to memory
+void eventWrite7(pm4::Stream& st, uint32_t event, uint64_t address, uint32_t value) {
+    uint32_t w[4] = {a7xx::eventWrite7_0(event, true), uint32_t(address), uint32_t(address >> 32), value};
     st.packet(CP_EVENT_WRITE, w, 4);
 }
 
@@ -465,10 +481,14 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
 
     // --- nothing is refused from here on: the stream, in computerator's order ---
+    const bool a7 = o.gen >= 7;
     if (o.prelude) {
         reg(stream, REG_A6XX_SP_MODE_CONTROL, A6XX_SP_MODE_CONTROL_CONSTANT_DEMOTION_ENABLE | A6XX_SP_MODE_CONTROL_ISAMMODE(ISAMMODE_GL));
         reg(stream, REG_A6XX_SP_PERFCTR_ENABLE, A6XX_SP_PERFCTR_ENABLE_CS);
         reg(stream, REG_A6XX_SP_FLOAT_CNTL, 0);
+        if (a7 && o.magic) {
+            for (const a7xx::MagicReg& m : a7xx::kA740MagicRegs) reg(stream, m.reg, m.value);
+        }
     }
     if (o.tpState) {
         // the TP's own copy of ISAMMODE (isaml's coordinate convention depends on it, and SP_MODE_CONTROL's copy above is
@@ -480,12 +500,12 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
     if (o.invalidateCmd) {
         // whatever state loads are still queued for any stage are dropped before the new program's
-        reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD,
+        reg(stream, a7 ? a7xx::REG_SP_UPDATE_CNTL : REG_A6XX_HLSQ_INVALIDATE_CMD,
             A6XX_HLSQ_INVALIDATE_CMD_VS_STATE | A6XX_HLSQ_INVALIDATE_CMD_HS_STATE | A6XX_HLSQ_INVALIDATE_CMD_DS_STATE |
                 A6XX_HLSQ_INVALIDATE_CMD_GS_STATE | A6XX_HLSQ_INVALIDATE_CMD_FS_STATE | A6XX_HLSQ_INVALIDATE_CMD_CS_STATE |
                 A6XX_HLSQ_INVALIDATE_CMD_CS_IBO | A6XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
     }
-    reg(stream, REG_A6XX_HLSQ_CS_CNTL, hlsqCsCntl(k.constlen));
+    reg(stream, a7 ? a7xx::REG_SP_CS_CONST_CONFIG : REG_A6XX_HLSQ_CS_CNTL, hlsqCsCntl(k.constlen));
     {
         // NTEX ir3's num_samp, as Gallium writes it; NSAMP the same while it fits its 5 bits, which is every kernel with
         // 16 textures or fewer. Past them (ir3 counts each image at its Metal index on top of the textures:
@@ -503,14 +523,26 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
     reg(stream, REG_A6XX_SP_CS_CTRL_REG0,
         spCsCtrlReg0(uint32_t(k.maxReg + 1), uint32_t(k.maxHalfReg + 1), k.branchstackHw, threadsize, k.mergedRegs, k.earlyPreamble));
+    if (a7) {
+        // computerator's A7XX additions: the fragment stage's wave size, and its register ids set to none
+        reg(stream, a7xx::REG_SP_PS_WAVE_CNTL, THREAD64);
+        uint32_t ids[4] = {0xfcfcfcfc, 0xfcfcfcfc, 0xfcfcfcfc, 0x0000fc00};
+        stream.registers(a7xx::REG_SP_REG_PROG_ID_0, ids, 4);
+    }
     // the shared memory and constant split, in both the SP's and (gen4's) the HLSQ's copy, the same value: Gallium gives
     // the HLSQ the real size where computerator writes 1, and the one that is right when they disagree is not measured
     uint32_t ctrl1 = spCsCtrlReg1(shared, k.constlen);
     reg(stream, REG_A6XX_SP_CS_CTRL_REG1, ctrl1);
-    if (o.hlsqCopies) {
+    if (o.hlsqCopies && !a7) {
         reg(stream, REG_A6XX_HLSQ_CS_CTRL_REG1, ctrl1);
     }
-    {
+    if (a7) {
+        // the work group dispatcher's register (no HLSQ copy on A7XX), then the work item registers, SP_CS_WIE_CNTL_0
+        // the same layout as before and _1 with the thread size a bit lower and the work item order (computerator)
+        reg(stream, a7xx::REG_SP_CS_WGE_CNTL, a7xx::csWgeCntl(threadsize, local[1]));
+        uint32_t v[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), a7xx::csWieCntl1(threadsize)};
+        stream.registers(a7xx::REG_SP_CS_WIE_CNTL_0, v, 2);
+    } else {
         uint32_t v[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), csCntl1(threadsize)};
         stream.registers(REG_A6XX_HLSQ_CS_CNTL_0, v, 2);   // HLSQ_CS_CNTL_0, HLSQ_CS_CNTL_1
         if (o.hlsqCopies) {
@@ -551,7 +583,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
     if (nibo != 0) {
         loadIndirect(stream, ST6_IBO, 0, nibo, table + kTableIbosAt);
-        reg64(stream, REG_A6XX_SP_CS_IBO, table + kTableIbosAt);
+        reg64(stream, a7 ? a7xx::REG_SP_CS_UAV_BASE : REG_A6XX_SP_CS_IBO, table + kTableIbosAt);
         reg(stream, REG_A6XX_SP_CS_IBO_COUNT, nibo);
     }
     if (numTex != 0 && o.texState) {
@@ -585,14 +617,14 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             }
         }
         stream.packet(pm4::kWaitMemWrites, nullptr, 0);
-        event(stream, CACHE_INVALIDATE);
+        eventFor(stream, o.gen, CACHE_INVALIDATE);
         stream.waitForIdle();
         if (k.numwgConstRegid != kNoConstRegid) loadIndirect(stream, ST6_CONSTANTS, k.numwgConstRegid / 4, 1, table + kTableIndirectAt);
         if (k.driverParamsOffsetVec4 >= 0) loadIndirect(stream, ST6_CONSTANTS, uint32_t(k.driverParamsOffsetVec4), 1, table + kTableIndirectAt + 16);
     }
     if (o.invalidate) {
         // what the CPU or a blit wrote last is what the kernel reads
-        event(stream, CACHE_INVALIDATE);
+        eventFor(stream, o.gen, CACHE_INVALIDATE);
     }
     if (o.marker) {
         uint32_t w = setMarker0(RM6_COMPUTE);
@@ -600,9 +632,10 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
     {
         uint32_t v[7] = {ndrange0(3, local[0], local[1], local[2]), local[0] * groups[0], 0, local[1] * groups[1], 0, local[2] * groups[2], 0};
-        stream.registers(REG_A6XX_HLSQ_CS_NDRANGE_0, v, 7);
+        stream.registers(a7 ? a7xx::REG_SP_CS_NDRANGE_0 : REG_A6XX_HLSQ_CS_NDRANGE_0, v, 7);
+        if (a7) reg(stream, a7xx::REG_SP_CS_NDRANGE_7, a7xx::ndrange7(local[0], local[1], local[2]));
         uint32_t ones[3] = {1, 1, 1};
-        stream.registers(REG_A6XX_HLSQ_CS_KERNEL_GROUP_X, ones, 3);
+        stream.registers(a7 ? a7xx::REG_SP_CS_KERNEL_GROUP_X : REG_A6XX_HLSQ_CS_KERNEL_GROUP_X, ones, 3);
     }
     // A program longer than the instruction cache is fetched from memory as it runs, and that fetch is bounds-checked
     // against SP_FS_INSTRLEN of the other register context instead of SP_CS_INSTRLEN (Mesa issue 5892, MR 19023: "affects
@@ -629,13 +662,26 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     if (o.tail) {
         // the end, as computerator's cache_flush: the GPU says it is done, the caches are flushed, and the flush is waited for
         uint64_t ts = table + kTableTimestampsAt;
-        if (o.tailRbDone) {
-            eventTimestamp(stream, RB_DONE_TS, ts, 1, o.tailTimestampBit);
-            waitForWord(stream, ts, 1);
-        }
-        if (o.tailCacheFlush) {
-            eventTimestamp(stream, CACHE_FLUSH_TS, ts + 4, 2, o.tailTimestampBit);
-            waitForWordAtLeast(stream, ts + 4, 2);
+        if (a7) {
+            // computerator's A7XX cache_flush: RB_DONE_TS writing its value through CP_EVENT_WRITE7, waited for, then
+            // CACHE_FLUSH7, which needs no wait
+            if (o.tailRbDone) {
+                eventWrite7(stream, a7xx::RB_DONE_TS, ts, 1);
+                waitForWord(stream, ts, 1);
+            }
+            if (o.tailCacheFlush) {
+                uint32_t w = a7xx::eventWrite7_0(a7xx::CACHE_FLUSH7, false);
+                stream.packet(CP_EVENT_WRITE, &w, 1);
+            }
+        } else {
+            if (o.tailRbDone) {
+                eventTimestamp(stream, RB_DONE_TS, ts, 1, o.tailTimestampBit);
+                waitForWord(stream, ts, 1);
+            }
+            if (o.tailCacheFlush) {
+                eventTimestamp(stream, CACHE_FLUSH_TS, ts + 4, 2, o.tailTimestampBit);
+                waitForWordAtLeast(stream, ts + 4, 2);
+            }
         }
     }
     return true;
@@ -711,9 +757,11 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
         b = &withScratch;
     }
     pm4::Stream added;
+    compute::Options o = options;
+    o.gen = queue_.gpu().generation();
     const bool encoded = args != nullptr ? compute::encodeIndirect(added, k, args->gpuAddress() + offset, loc, *b, immediates, program, table.gpuAddress(),
-                                                                   table.contents(), &why, options)
-                                         : compute::encode(added, k, groups, loc, *b, immediates, program, table.gpuAddress(), table.contents(), &why, options);
+                                                                   table.contents(), &why, o)
+                                         : compute::encode(added, k, groups, loc, *b, immediates, program, table.gpuAddress(), table.contents(), &why, o);
     if (!encoded) {
         return refuseWork(why);
     }

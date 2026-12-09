@@ -32,7 +32,7 @@ because it needs no Apple graphics stack.
 | 5 | Device identity: report a Vision Pro, not an iPhone | in progress, see [Identity](#device-identity) |
 | 6 | Make the boot a usable system (crashes, disk, ABI drift, RAM) | open, see [System health](#system-health) |
 | 7 | Spatial feasibility: what visionOS needs to render stereo and to know the head's pose | read from the libraries, not yet run; see [spatial-feasibility.md](spatial-feasibility.md) |
-| 8 | Metal: the Adreno driver on the Quest's GPU generation | the 7xx differences listed ([metal-a7xx.md](metal-a7xx.md)); see [Metal](#metal) |
+| 8 | Metal: the Adreno driver on the Quest's GPU generation | in progress: blits and compute run on the Quest's Adreno 740 ([metal-a7xx.md](metal-a7xx.md)); see [Metal](#metal) |
 | 9 | OpenXR presentation and input | open, see [OpenXR](#openxr-and-spatial-output) |
 | 10 | Performance | open, measured by Vulkan milestone 4 |
 
@@ -113,8 +113,13 @@ frames a second. For the Quest it needs:
    work already done.
 2. **A virtio transport.** The driver talks to the GPU through `iokit_transport.cpp` and `HakiosGPU`; the virtio backend
    (see driver gaps) is what makes it work in the VM.
-3. **What visionOS adds to iOS.** RealityKit and the visionOS compositor likely need layered or stereo rendering and
-   foveation. Unknown until it runs.
+3. **What visionOS adds to iOS.** Every one of visionOS's 301 shader libraries can be compiled from AIR, the driver's
+   input. 41 of them are precompiled M2 (`applegpu_g14g`) binaries, and each has an AIR library beside it with the same
+   functions. So no M2 machine code has to be read: Asahi Linux's and applegpu's documentation of the M2's GPU (which
+   is mostly of the M1's G13) is not on this path. The compositor's own shaders (`wakeboardd.bundle`) use
+   `air.amplification_id` (vertex amplification: both eyes in one pass) and per-eye `texture2d_array` layers. The
+   Adreno has hardware multiview for the first, as Turnip's `VK_KHR_multiview` uses it. Foveation (rasterization rate
+   maps) is still to be looked for.
 4. **The graphics daemons.** IOSurface, CoreAnimation, backboardd and SurfBoard are left out of the headless boot; the first
    graphical daemon to start is expected to hit the first hard blocker.
 

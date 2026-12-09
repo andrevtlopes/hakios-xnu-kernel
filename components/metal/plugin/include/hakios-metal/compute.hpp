@@ -133,6 +133,11 @@ struct Options {
     // A cap below a6xx::kInstrCacheSize (Mesa's instr_cache_size for this chip) on the program units CP_LOAD_STATE6
     // preloads; 0 is none. For a probe that has the GPU fetch the rest past the preload of a program that would fit.
     uint32_t preloadCap = 0;
+    // The GPU generation the stream is for: 6, the A6xx registers of a6xx.hpp (the phone's A635), or 7, the A7xx ones
+    // of a7xx.hpp (the Quest 3's A740), as computerator's A7XX path writes them. CommandBuffer sets it from the chip id.
+    uint32_t gen = 6;
+    // gen 7: the chip's magic registers (a7xx::kA740MagicRegs) in the prelude, as computerator writes them
+    bool magic = true;
 };
 
 // The whole dispatch into STREAM: KERNEL over GROUPS work groups of LOCAL threads each, BUFFERS bound by index,

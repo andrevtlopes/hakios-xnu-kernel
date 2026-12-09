@@ -1,0 +1,214 @@
+// The Metal driver on a kgsl device (Linux or Android), stage by stage: what runs on this GPU as the driver writes it
+// today. It is how the driver is brought up on the Quest 3's Adreno 740 (Documentation/metal-a7xx.md).
+//
+//     kgsl-probe [STAGE...]      (no stage: all of them, in order; each one under a watchdog)
+//
+//   params   what kgsl says of the GPU
+//   write    a CP_MEM_WRITE of 4 words, read back
+//   memcpy   a CP_MEMCPY of 64 KiB, read back
+//   blit     the driver's CommandQueue: a fill and a copy (its own stream, its own fences and tail)
+//   compute  the driver's compute dispatch of the fill_id kernel (tools/kernels/fill_id.asm, 16 groups of 64): every
+//            word must be gid * 0x9e3779b1 + 0x1234
+//
+// Every stage prints one line, `ok` or `FAIL` with why. A hang ends in the watchdog's line and exit status 3.
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+#include "hakios-metal/command.hpp"
+#include "hakios-metal/gpu.hpp"
+#include "hakios-metal/pm4.hpp"
+#include "../tests/fixtures/fill_id.hpp"
+
+using namespace hakios::metal;
+
+namespace {
+
+const char* g_stage = "";
+
+void watchdog(int) {
+    // (only async-signal-safe calls)
+    const char a[] = "kgsl-probe: watchdog: stage ";
+    write(2, a, sizeof(a) - 1);
+    write(2, g_stage, strlen(g_stage));
+    const char b[] = " did not finish (a GPU hang?)\n";
+    write(2, b, sizeof(b) - 1);
+    _exit(3);
+}
+
+bool fail(const char* stage, const std::string& why) {
+    printf("%-8s FAIL %s\n", stage, why.c_str());
+    return false;
+}
+
+// STREAM's words in a fresh buffer, run on queue 0, waited for
+bool run(Gpu& gpu, const pm4::Stream& stream, const std::vector<BoUse>& uses, std::string* why) {
+    int e = 0;
+    auto cmd = gpu.newBo(stream.size() * 4, 0, &e);
+    if (!cmd) { *why = "no command buffer: " + std::string(strerror(e)); return false; }
+    memcpy(cmd->cpu(), stream.words().data(), stream.size() * 4);
+    std::vector<BoUse> all = uses;
+    all.push_back({cmd.get(), false});
+    uint32_t fence = 0;
+    if ((e = gpu.submit(0, *cmd, 0, uint32_t(stream.size()), all, &fence)) != 0) {
+        *why = "submit: " + std::string(strerror(e));
+        return false;
+    }
+    if ((e = gpu.wait(0, fence, 5'000'000'000LL)) != 0) {
+        *why = "fence " + std::to_string(fence) + ": " + strerror(e);
+        return false;
+    }
+    return true;
+}
+
+bool params(Gpu& gpu) {
+    uint64_t gmem = 0, base = 0;
+    gpu.param(kParamGmemSize, &gmem);
+    gpu.param(kParamGmemBase, &base);
+    printf("params   ok chip %#010x, gmem %llu KiB at %#llx\n", gpu.chipId(), (unsigned long long)(gmem >> 10),
+           (unsigned long long)base);
+    return true;
+}
+
+bool memWrite(Gpu& gpu) {
+    int e = 0;
+    auto dst = gpu.newBo(4096, 0, &e);
+    if (!dst) return fail("write", "no buffer: " + std::string(strerror(e)));
+    auto* w = static_cast<uint32_t*>(dst->cpu());
+    for (int i = 0; i < 1024; i++) w[i] = 0xdeadbeef;
+    const uint32_t v[4] = {0xcafe0001, 0xcafe0002, 0xcafe0003, 0xcafe0004};
+    pm4::Stream s;
+    s.memWrite(dst->gpuAddress() + 16, v, 4);
+    s.waitMemWrites();
+    std::string why;
+    if (!run(gpu, s, {{dst.get(), true}}, &why)) return fail("write", why);
+    for (int i = 0; i < 8; i++) {
+        uint32_t want = (i >= 4 && i < 8) ? v[i - 4] : 0xdeadbeef;
+        if (w[i] != want) {
+            char m[96];
+            snprintf(m, sizeof m, "word %d is %#x, not %#x", i, w[i], want);
+            return fail("write", m);
+        }
+    }
+    printf("write    ok 4 words at %#llx\n", (unsigned long long)dst->gpuAddress() + 16);
+    return true;
+}
+
+bool memCopy(Gpu& gpu) {
+    constexpr uint32_t kWords = 16384;
+    int e = 0;
+    auto src = gpu.newBo(kWords * 4, 0, &e);
+    auto dst = gpu.newBo(kWords * 4, 0, &e);
+    if (!src || !dst) return fail("memcpy", "no buffer: " + std::string(strerror(e)));
+    auto* a = static_cast<uint32_t*>(src->cpu());
+    auto* b = static_cast<uint32_t*>(dst->cpu());
+    for (uint32_t i = 0; i < kWords; i++) { a[i] = i * 2654435761u; b[i] = 0; }
+    pm4::Stream s;
+    s.memcpy(dst->gpuAddress(), src->gpuAddress(), kWords);
+    s.waitMemWrites();
+    std::string why;
+    if (!run(gpu, s, {{src.get(), false}, {dst.get(), true}}, &why)) return fail("memcpy", why);
+    for (uint32_t i = 0; i < kWords; i++) {
+        if (b[i] != a[i]) {
+            char m[96];
+            snprintf(m, sizeof m, "word %u is %#x, not %#x", i, b[i], a[i]);
+            return fail("memcpy", m);
+        }
+    }
+    printf("memcpy   ok %u words\n", kWords);
+    return true;
+}
+
+bool blit(Gpu& gpu) {
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    if (!queue) return fail("blit", "no queue: " + why);
+    constexpr uint64_t kBytes = 100000;
+    auto a = newBuffer(gpu, kBytes, &why);
+    auto b = newBuffer(gpu, kBytes, &why);
+    if (!a || !b) return fail("blit", "no buffer: " + why);
+    memset(a->contents(), 0, kBytes);
+    memset(b->contents(), 0, kBytes);
+    auto cb = queue->commandBuffer();
+    if (!cb->fill(*a, 4, kBytes - 8, 0x5a) || !cb->copy(*a, 0, *b, 0, kBytes)) return fail("blit", "refused: " + cb->error());
+    cb->commit();
+    cb->waitUntilCompleted();
+    if (cb->status() != CommandBuffer::kCompleted) {
+        return fail("blit", "status " + std::to_string(int(cb->status())) + ": " + cb->error());
+    }
+    auto* p = static_cast<const uint8_t*>(b->contents());
+    for (uint64_t i = 0; i < kBytes; i++) {
+        uint8_t want = (i >= 4 && i < kBytes - 4) ? 0x5a : 0;
+        if (p[i] != want) {
+            char m[96];
+            snprintf(m, sizeof m, "byte %llu is %#x, not %#x", (unsigned long long)i, p[i], want);
+            return fail("blit", m);
+        }
+    }
+    printf("blit     ok fill of %llu bytes and a copy, %.3f ms on the GPU\n", (unsigned long long)(kBytes - 8),
+           cb->gpuNanoseconds() / 1e6);
+    return true;
+}
+
+bool fillId(Gpu& gpu) {
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    if (!queue) return fail("compute", "no queue: " + why);
+    auto out = newBuffer(gpu, 4096, &why);
+    if (!out) return fail("compute", "no buffer: " + why);
+    memset(out->contents(), 0xee, 4096);
+    auto cb = queue->commandBuffer();
+    const uint32_t groups[3] = {16, 1, 1};
+    if (!cb->dispatch(kernels::fill_id, groups, nullptr, {Binding{out.get(), 0}})) return fail("compute", "refused: " + cb->error());
+    cb->commit();
+    cb->waitUntilCompleted();
+    if (cb->status() != CommandBuffer::kCompleted) {
+        return fail("compute", "status " + std::to_string(int(cb->status())) + ": " + cb->error());
+    }
+    const auto* w = static_cast<const uint32_t*>(out->contents());
+    uint32_t wrong = 0, first = 0;
+    for (uint32_t i = 0; i < 1024; i++) {
+        if (w[i] != i * 0x9e3779b1u + 0x1234u) {
+            if (wrong++ == 0) first = i;
+        }
+    }
+    if (wrong) {
+        char m[160];
+        snprintf(m, sizeof m, "%u of 1024 words wrong; word %u is %#x, not %#x (words 0-3: %#x %#x %#x %#x)", wrong, first, w[first],
+                 first * 0x9e3779b1u + 0x1234u, w[0], w[1], w[2], w[3]);
+        return fail("compute", m);
+    }
+    printf("compute  ok fill_id over 1024 invocations, gen %u stream, %.3f ms on the GPU\n", gpu.generation(), cb->gpuNanoseconds() / 1e6);
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string why;
+    auto t = openKgslGpu(&why);
+    if (!t) {
+        fprintf(stderr, "kgsl-probe: %s\n", why.c_str());
+        return 2;
+    }
+    Gpu gpu(std::move(t));
+    struct Stage { const char* name; bool (*fn)(Gpu&); };
+    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}};
+    std::vector<const Stage*> chosen;
+    for (int i = 1; i < argc; i++) {
+        for (const Stage& s : stages) if (!strcmp(argv[i], s.name)) chosen.push_back(&s);
+    }
+    if (chosen.empty()) for (const Stage& s : stages) chosen.push_back(&s);
+    signal(SIGALRM, watchdog);
+    int failed = 0;
+    for (const Stage* s : chosen) {
+        g_stage = s->name;
+        alarm(15);
+        if (!s->fn(gpu)) failed++;
+        alarm(0);
+    }
+    return failed ? 1 : 0;
+}

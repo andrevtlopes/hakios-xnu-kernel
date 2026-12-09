@@ -57,6 +57,39 @@ A7XX needs writes that the A6XX path never makes. Turnip's `tu_init_hw<A7XX>` (`
 
 For each driver stage, capture the stream Turnip writes for the same work on the Quest, and compare it with ours.
 
+## State (2026-12-09)
+
+The driver runs on the Quest 3 as a plain Android program, through `src/kgsl_transport.cpp` (the msm requests on
+`/dev/kgsl-3d0`) and `tools/kgsl-probe.cpp`. Built static for arm64 in the Debian container, pushed to
+`/data/local/tmp/hakios-metal`, every stage passes on the Adreno 740:
+
+| Stage | What runs | Result |
+| --- | --- | --- |
+| params | kgsl's device info | chip 0x43050b00, GMEM 3 MiB at 0x1000000 |
+| write, memcpy | `CP_MEM_WRITE` and a 64 KiB `CP_MEMCPY` from the driver's packet builder | every word as written |
+| blit | the driver's `CommandQueue`: a fill and a copy of 100 KB | every byte; 0.67 ms on the GPU |
+| compute | the driver's dispatch of `fill_id` (16 groups of 64), with the A7xx stream | all 1024 words; 0.35 ms on the GPU |
+
+The A7xx compute stream is computerator's A7XX path (`include/hakios-metal/a7xx.hpp`, `compute::Options::gen`): the
+moved registers, `SP_CS_WGE_CNTL` and `SP_CS_WIE_CNTL_0/1` in place of the HLSQ pair, `SP_CS_NDRANGE_7`, the A7XX cache
+events (`CACHE_INVALIDATE7`, `CACHE_FLUSH7`), `RB_DONE_TS` written through `CP_EVENT_WRITE7`, and the chip's magic
+registers. `Gpu::generation()` picks it from the chip id; the phone's stream is unchanged. The `fill_id` program
+compiled by ir3 for the A6xx ran unchanged on the A7xx.
+
+To run it again:
+
+```sh
+cd components/metal/plugin && mkdir -p out/kgsl
+docker run --rm -v "$PWD":/src -w /src mesa-sid-build sh -c 'for f in src/pm4.cpp src/gpu.cpp src/command.cpp \
+  src/compute.cpp src/texture.cpp src/render.cpp src/link.cpp src/compiler.cpp src/metallib.cpp src/kgsl_transport.cpp \
+  tools/kgsl-probe.cpp; do g++ -std=c++17 -O2 -Iinclude -pthread -c $f -o out/kgsl/$(basename $f .cpp).o & done; wait;
+  g++ -static -pthread -o out/kgsl/kgsl-probe out/kgsl/*.o'
+adb push out/kgsl/kgsl-probe /data/local/tmp/hakios-metal/ && adb shell /data/local/tmp/hakios-metal/kgsl-probe
+```
+
+Next: the render pass (one sysmem draw), which needs the moved and redefined registers of the table above and the A7xx
+start of a command buffer (`tu_init_hw<A7XX>`).
+
 ## Bring-up
 
 1. **One table per chip.** Make the chip facts and the moved registers depend on the chip id, keeping the

@@ -119,6 +119,9 @@ public:
 // HakiosGPU's user client (Darwin only: src/iokit_transport.cpp). nullptr when there is no such service: no gpu=1,
 // no firmware, QEMU, or not the phone.
 std::unique_ptr<Transport> openKernelGpu(std::string* why);
+// Qualcomm's kgsl (/dev/kgsl-3d0), Linux and Android only (src/kgsl_transport.cpp): the driver as a plain program on a
+// device with an Adreno, for bringing it up on another GPU without a VM (Documentation/metal-a7xx.md)
+std::unique_ptr<Transport> openKgslGpu(std::string* why);
 
 // --- the GPU --------------------------------------------------------------------------------------------------------
 
@@ -184,6 +187,9 @@ public:
     uint32_t chipId();
     // how many times the kernel has reset a hung GPU in this run (0 when it cannot say)
     uint64_t faults();
+    // the GPU generation the command streams are written for: 7 for an A7xx chip id (0x43......, the Quest 3's A740),
+    // else 6 (a7xx.hpp: generationOf); read once
+    uint32_t generation();
 
     // a buffer of SIZE bytes (rounded up to a page), its GPU address and its mapping; nullptr with *error set
     std::unique_ptr<Bo> newBo(uint64_t size, uint32_t flags, int* error);
@@ -231,6 +237,7 @@ private:
     std::mutex queuesLock_;
     std::condition_variable queuesGone_;
     uint32_t queues_ = 0;   // (under queuesLock_) QueueHolds alive
+    std::atomic<uint32_t> generation_{0};   // 0 until generation() has asked
     std::atomic<uint64_t> allocated_{0};
     void release(Bo& bo);
     std::unique_ptr<Transport> t_;

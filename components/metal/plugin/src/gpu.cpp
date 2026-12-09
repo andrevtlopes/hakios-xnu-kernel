@@ -1,4 +1,5 @@
 #include "hakios-metal/gpu.hpp"
+#include "hakios-metal/a7xx.hpp"
 #include "hakios-metal/pm4.hpp"
 
 #include <cerrno>
@@ -34,6 +35,15 @@ int Gpu::param(uint32_t which, uint64_t* value) {
 uint32_t Gpu::chipId() {
     uint64_t v = 0;
     return param(kParamChipId, &v) == 0 ? uint32_t(v) : 0;
+}
+
+uint32_t Gpu::generation() {
+    uint32_t g = generation_.load(std::memory_order_relaxed);
+    if (g == 0) {
+        g = a7xx::generationOf(chipId());
+        generation_.store(g, std::memory_order_relaxed);
+    }
+    return g;
 }
 
 uint64_t Gpu::faults() {
