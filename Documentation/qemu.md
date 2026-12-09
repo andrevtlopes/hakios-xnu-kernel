@@ -48,6 +48,37 @@ On a Quest 3 the test passes with both of the host's GL drivers, run by the Debi
   the moment kgsl retires it; the test's run is about 266 of them on one kgsl context, all retired. Without Turnip
   QEMU stops at `gbm_create_device`, so a pass is not llvmpipe's.
 
+### The native-context path, on a Quest 3
+
+Boot with `virtio_gpu=1 virtio_gpu_test=1 virtio_gpu_native_test=1` and the device as
+`-device virtio-gpu-gl-device,drm_native_context=on,blob=on,hostmem=512M`. After the VirGL test the driver
+fetches the DRM capset, creates a native (msm) context, creates the protocol's shared-memory blob (blob 0,
+`HOST3D`), maps it with `RESOURCE_MAP_BLOB`, and round-trips one msm `GET_PARAM` (chip ID) over `SUBMIT_3D`.
+Look for `native context GET_PARAM passed (chip_id 0x43050b00, expected 0x43050b00, ret 0)` in the serial log.
+`tools/qemu/quest/run-native.sh` runs exactly this on a Quest 3, with the host's DRM context served by
+virglrenderer's kgsl backend (`build/quest/virgl/`, not in this repository) instead of a DRM render node:
+the guest's own msm commands run on the Adreno 740 directly, with no VirGL translation.
+
+Stock QEMU 11.1.4 cannot do this over mmio, for two reasons, both patched in
+`tools/qemu/quest/qemu-virtio-gpu-gl-hostmem.patch` (apply it to a v11.1.4 tree, build only the one module,
+and replace Debian's `hw-display-virtio-gpu-gl.so` with it, keeping the Debian file as `.so.debian`):
+
+- `VirtIOGPUBase.hostmem` is never `memory_region_init`ed in the mmio variant, so any `hostmem=` segfaults in
+  `memory_region_add_subregion` (with any virglrenderer). The patch initializes it, and maps it into guest
+  space at the fixed GPA `0x200000000` — upstream maps hostmem only for the PCI device, as a BAR. The guest
+  driver hardcodes the same base (`HOSTMEM_BASE` in `drivers/board/virtio_gpu.c`).
+- A locally built module fails Debian's module stamp check (`qemu_stamp_*`, looked up by symbol hash, so
+  renaming the string in the binary does not work). The patch forces `CONFIG_STAMP` to Debian's value
+  (`_bebe840ec12f26ff79e0b96b79237b4a01a65072`, from the Debian module's exported symbol) in `meson.build`.
+
+The module builds in the `mesa-sid-build` container image, which has the toolchain but not QEMU's libraries:
+
+```sh
+docker run --rm -v "$PWD/build/quest/qemu-build:/work" -w /work/qemu114/build mesa-sid-build sh -c \
+  'apt-get update -qq && apt-get install -y -qq libvirglrenderer-dev libepoxy-dev libpixman-1-dev \
+   libglib2.0-dev libgbm-dev libdrm-dev git && ninja hw-display-virtio-gpu-gl.so'
+```
+
 ## The machine
 
 | What | How the kernel has it |

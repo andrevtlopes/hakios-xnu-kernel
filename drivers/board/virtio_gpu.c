@@ -60,12 +60,31 @@ extern struct vc_info vinfo;            /* the loader's framebuffer, as the text
 #define CMD_TRANSFER_TO_HOST_2D         0x0105
 #define CMD_RESOURCE_ATTACH_BACKING     0x0106
 #define CMD_GET_CAPSET_INFO             0x0108
+#define CMD_GET_CAPSET                  0x0109
+#define CMD_RESOURCE_CREATE_BLOB        0x010c
 
 /* answers */
 #define RESP_OK_NODATA                  0x1100
 #define RESP_OK_DISPLAY_INFO            0x1101
 #define RESP_OK_CAPSET_INFO             0x1102
+#define RESP_OK_CAPSET                  0x1103
+#define RESP_OK_MAP_INFO                0x1106
 #define RESP_ERR_FIRST                  0x1200
+
+/* capability set ids (the device's config lists them by index) */
+#define CAPSET_DRM                      6       /* a DRM native context */
+#define CONTEXT_TYPE_MSM                1       /* virgl_renderer_capset_drm.context_type */
+
+/* RESOURCE_CREATE_BLOB */
+#define BLOB_MEM_HOST3D                 2       /* the host allocates the backing store */
+#define BLOB_MEM_HOST3D_GUEST           3       /* the guest supplies the backing pages */
+#define BLOB_FLAG_USE_MAPPABLE          0x0001
+
+/* Guest physical base of the device's hostmem window, where RESOURCE_MAP_BLOB
+ * mappings appear. Upstream QEMU maps hostmem only for the PCI device (a BAR);
+ * our patched mmio module maps it at this fixed address instead (see
+ * hw/display/virtio-gpu-gl.c in the QEMU tree). Above the virt machine's RAM. */
+#define HOSTMEM_BASE                    0x200000000ULL
 
 #define FORMAT_B8G8R8X8_UNORM           2       /* the framebuffer's 32-bit pixels: bytes blue, green, red, unused */
 
@@ -154,6 +173,41 @@ struct gpu_capset_info {
 	struct gpu_hdr hdr;
 	uint32_t capset_id, capset_max_version, capset_max_size, padding;
 };
+struct gpu_get_capset {
+	struct gpu_hdr hdr;
+	uint32_t capset_id, capset_version;
+};
+/* virgl_renderer_capset_drm, the DRM capset's payload (drm_hw.h) */
+struct gpu_capset_drm {
+	uint32_t wire_format_version, version_major, version_minor, version_patchlevel;
+	uint32_t context_type, pad;
+	uint32_t has_cached_coherent, priorities;
+	uint64_t va_start, va_size;
+	uint32_t gpu_id, gmem_size;
+	uint64_t gmem_base, chip_id;
+	uint32_t max_freq, highest_bank_bit;
+	uint64_t ubwc_swizzle, macrotile_mode;
+	uint32_t has_raytracing, has_preemption;
+	uint64_t uche_trap_base;
+};
+struct gpu_create_blob {
+	struct gpu_hdr hdr;
+	uint32_t resource_id, blob_mem, blob_flags, nr_entries;
+	uint64_t blob_id, size;
+	struct {
+		uint64_t addr;
+		uint32_t length, padding;
+	} entries[1];
+};
+struct gpu_map_blob {
+	struct gpu_hdr hdr;
+	uint32_t resource_id, padding;
+	uint64_t offset;
+};
+struct gpu_unmap_blob {
+	struct gpu_hdr hdr;
+	uint32_t resource_id, padding;
+};
 
 /* the ring and one request with its answer share a page */
 #define OFFSET_DESC             0x0000
@@ -176,6 +230,7 @@ struct gpu_device {
 	uint16_t             seen;
 	uint64_t             features;          /* what the device offered */
 	uint32_t             scanouts, capsets;
+	uint32_t             drm_capset_id;     /* CAPSET_DRM's id, 0 if none offered */
 	uint32_t             width, height;     /* of the resource over the framebuffer */
 	lck_mtx_t            lock;
 };
@@ -186,6 +241,7 @@ static bool gpu_ready;
 static struct gpu_device *gpu_driven;   /* the device set going: reset on the way back to the loader */
 static uint32_t gpu_hz = 30;
 static uint32_t gpu_test_3d;  /* virtio_gpu_test=1 runs one VirGL clear and readback at boot */
+static uint32_t gpu_native_test;  /* virtio_gpu_native_test=1 runs one native-context GET_PARAM at boot */
 
 static inline uint32_t
 reg_read(struct gpu_device *d, uint32_t reg)
@@ -217,6 +273,8 @@ cmd_name(uint32_t type)
 	case CMD_TRANSFER_TO_HOST_2D:     return "TRANSFER_TO_HOST_2D";
 	case CMD_RESOURCE_ATTACH_BACKING: return "RESOURCE_ATTACH_BACKING";
 	case CMD_GET_CAPSET_INFO:         return "GET_CAPSET_INFO";
+	case CMD_GET_CAPSET:              return "GET_CAPSET";
+	case CMD_RESOURCE_CREATE_BLOB:    return "RESOURCE_CREATE_BLOB";
 	default:                          return "a request";
 	}
 }
@@ -313,8 +371,16 @@ gpu_attach(struct gpu_device *d, int slot)
 	hi = reg_read(d, VIRTIO_DEVICE_FEATURES);
 	d->features = ((uint64_t)hi << 32) | lo;
 	/* 2D needs none of the low features; bit 32 is VIRTIO_F_VERSION_1 */
+	uint32_t want = 0;
+
+	if (gpu_test_3d || gpu_native_test) {
+		want |= (1u << VIRTIO_GPU_F_VIRGL);
+	}
+	if (gpu_native_test) {
+		want |= (1u << VIRTIO_GPU_F_CONTEXT_INIT) | (1u << VIRTIO_GPU_F_RESOURCE_BLOB);
+	}
 	reg_write(d, VIRTIO_DRIVER_FEATURES_SEL, 0);
-	reg_write(d, VIRTIO_DRIVER_FEATURES, gpu_test_3d ? lo & (1u << VIRTIO_GPU_F_VIRGL) : 0);
+	reg_write(d, VIRTIO_DRIVER_FEATURES, lo & want);
 	reg_write(d, VIRTIO_DRIVER_FEATURES_SEL, 1);
 	reg_write(d, VIRTIO_DRIVER_FEATURES, 1);
 	reg_write(d, VIRTIO_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK);
@@ -370,6 +436,9 @@ gpu_describe(struct gpu_device *d)
 			struct gpu_capset_info *c = (struct gpu_capset_info *)d->response;
 			printf("virtio-gpu: capability set %u: id %u, version %u, %u bytes\n", i, c->capset_id,
 			    c->capset_max_version, c->capset_max_size);
+			if (c->capset_id == CAPSET_DRM) {
+				d->drm_capset_id = c->capset_id;
+			}
 		}
 	}
 }
@@ -387,6 +456,8 @@ gpu_describe(struct gpu_device *d)
 #define CMD_RESOURCE_CREATE_3D          0x0204
 #define CMD_TRANSFER_FROM_HOST_3D       0x0206
 #define CMD_SUBMIT_3D                   0x0207
+#define CMD_RESOURCE_MAP_BLOB           0x0208
+#define CMD_RESOURCE_UNMAP_BLOB         0x0209
 #define VIRGL_COMMAND(cmd, obj, words)  ((cmd) | ((obj) << 8) | ((words) << 16))
 
 static bool
@@ -454,6 +525,141 @@ gpu_test_readback(struct gpu_device *d)
 done:
 	printf("virtio-gpu: VirGL readback %s (RGBA8 0x%08x, expected 0xffff00ff)\n",
 	    passed ? "passed" : "failed", *pixel);
+}
+
+/*
+	* One native-context round trip (virtio_gpu_native_test=1): fetch the DRM
+	* capset, create a context of that kind, create a HOST3D blob for the
+	* protocol's shared memory (blob 0) and map it into the hostmem window,
+	* then ask the host one msm GET_PARAM over SUBMIT_3D. The answer comes
+	* back in the shared memory, at the offset the host wrote there. This is
+	* the guest half of the path Turnip's virtio backend speaks; the host
+	* half is virglrenderer's DRM context (on a Quest 3, its kgsl backend).
+	*/
+#define NATIVE_CTX                      2
+#define NATIVE_SHMEM_RESOURCE           3
+#define NATIVE_SHMEM_SIZE               (64 * 1024)
+#define MSM_CCMD_IOCTL_SIMPLE           2
+#define MSM_PARAM_CHIP_ID               0x03
+#define MSM_PIPE_3D0                    0x10
+#define DRM_IOCTL_MSM_GET_PARAM         0xc0186440u   /* _IOC_READ|_IOC_WRITE, 24, 'd', 0x40 */
+
+static void
+gpu_native_context_test(struct gpu_device *d)
+{
+	struct gpu_get_capset *q;
+	struct gpu_capset_drm *caps;
+	struct gpu_create_blob *blob;
+	struct { uint32_t name_len, context_init; char name[64]; } ctx = { 13, 0, "hakios-native" };
+	const uint32_t unref[] = { NATIVE_SHMEM_RESOURCE, 0 };
+	/* SUBMIT_3D body: size, padding, then the ccmd (hdr, ioctl, 24-byte param) */
+	struct {
+		uint32_t size, padding;
+		uint32_t words[11];
+	} submit = { 44, 0, { MSM_CCMD_IOCTL_SIMPLE, 44, 1, 0,
+	    DRM_IOCTL_MSM_GET_PARAM, MSM_PIPE_3D0, MSM_PARAM_CHIP_ID, 0, 0, 0, 0 } };
+	vm_offset_t shmem = 0;
+	volatile uint32_t *seqno;
+	volatile uint32_t *rsp;
+	uint64_t chip_id = 0, value = 0, deadline;
+	int32_t ret = -1;
+	bool passed = false;
+
+	if (!(d->features & (1ULL << VIRTIO_GPU_F_CONTEXT_INIT)) ||
+	    !(d->features & (1ULL << VIRTIO_GPU_F_RESOURCE_BLOB)) || d->drm_capset_id == 0) {
+		printf("virtio-gpu: native context skipped (no DRM capset or context-init)\n");
+		return;
+	}
+
+	q = request(d, CMD_GET_CAPSET, sizeof(*q));
+	q->capset_id = d->drm_capset_id;
+	q->capset_version = 0;
+	if (gpu_command(d, sizeof(*q), sizeof(struct gpu_hdr) + sizeof(struct gpu_capset_drm)) != RESP_OK_CAPSET) {
+		printf("virtio-gpu: native context: GET_CAPSET refused\n");
+		return;
+	}
+	caps = (struct gpu_capset_drm *)(d->response + sizeof(struct gpu_hdr));
+	if (caps->context_type != CONTEXT_TYPE_MSM) {
+		printf("virtio-gpu: native context: capset is not msm (type %u)\n", caps->context_type);
+		return;
+	}
+	chip_id = caps->chip_id;
+	printf("virtio-gpu: native context: DRM capset %u, chip_id 0x%llx, va 0x%llx+0x%llx\n",
+	    d->drm_capset_id, chip_id, caps->va_start, caps->va_size);
+
+	ctx.context_init = d->drm_capset_id;
+	if (!gpu_test_command(d, CMD_CTX_CREATE, NATIVE_CTX, &ctx, sizeof(ctx))) {
+		goto done;
+	}
+	/* The host allocates the shared memory (blob 0 of the native context);
+	 * the request must carry the context id, or the host cannot find the
+	 * context to create the blob in. */
+	blob = request(d, CMD_RESOURCE_CREATE_BLOB,
+	    (size_t)offsetof(struct gpu_create_blob, entries[0]));
+	blob->hdr.ctx_id = NATIVE_CTX;
+	blob->resource_id = NATIVE_SHMEM_RESOURCE;
+	blob->blob_mem = BLOB_MEM_HOST3D;
+	blob->blob_flags = BLOB_FLAG_USE_MAPPABLE;
+	blob->nr_entries = 0;
+	blob->blob_id = 0;
+	blob->size = NATIVE_SHMEM_SIZE;
+	if (gpu_command(d, (size_t)offsetof(struct gpu_create_blob, entries[0]),
+	    sizeof(struct gpu_hdr)) != RESP_OK_NODATA) {
+		goto done;
+	}
+	{
+		struct gpu_map_blob *map = request(d, CMD_RESOURCE_MAP_BLOB, sizeof(*map));
+
+		map->hdr.ctx_id = NATIVE_CTX;
+		map->resource_id = NATIVE_SHMEM_RESOURCE;
+		map->offset = 0;
+		if (gpu_command(d, sizeof(*map),
+		    sizeof(struct gpu_hdr) + 2 * sizeof(uint32_t)) != RESP_OK_MAP_INFO) {
+			goto done;
+		}
+	}
+	shmem = ml_io_map(HOSTMEM_BASE, NATIVE_SHMEM_SIZE);
+	seqno = (volatile uint32_t *)shmem;   /* vdrm_shmem: seqno, then rsp_mem_offset */
+	/* The host copies back at most the response length seeded here
+	 * (vdrm_alloc_rsp in Mesa's vdrm does the same): hdr + ret + the
+	 * 24-byte drm_msm_param payload. */
+	((volatile uint32_t *)(shmem + seqno[1]))[0] = 32;
+	__builtin_arm_dmb(0xb);
+	if (!gpu_test_command(d, CMD_SUBMIT_3D, NATIVE_CTX, &submit, sizeof(submit))) {
+		goto done;
+	}
+	clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
+	while (*seqno != 1) {
+		__builtin_arm_dmb(0xb);
+		if (mach_absolute_time() > deadline) {
+			break;
+		}
+		delay(1000);
+	}
+	__builtin_arm_dmb(0xb);
+	if (*seqno == 1) {
+		rsp = (volatile uint32_t *)(shmem + seqno[1]);   /* rsp_mem_offset */
+		ret = (int32_t)rsp[1];
+		value = (uint64_t)rsp[4] | ((uint64_t)rsp[5] << 32);
+		passed = ret == 0 && value == chip_id;
+	}
+	if (gpu_ready) {
+		if (shmem) {
+			struct gpu_unmap_blob *unmap = request(d, CMD_RESOURCE_UNMAP_BLOB, sizeof(*unmap));
+
+			unmap->hdr.ctx_id = NATIVE_CTX;
+			unmap->resource_id = NATIVE_SHMEM_RESOURCE;
+			(void)gpu_command(d, sizeof(*unmap), sizeof(struct gpu_hdr));
+			/* ml_io_map entries are permanent (vm_map_delete panics on
+			 * them): this one-time boot mapping is simply leaked. */
+			shmem = 0;
+		}
+		(void)gpu_test_command(d, CMD_CTX_DESTROY, NATIVE_CTX, NULL, 0);
+		(void)gpu_test_command(d, CMD_RESOURCE_UNREF, 0, unref, sizeof(unref));
+	}
+done:
+	printf("virtio-gpu: native context GET_PARAM %s (chip_id 0x%llx, expected 0x%llx, ret %d)\n",
+	    passed ? "passed" : "failed", value, chip_id, ret);
 }
 
 /* The loader's framebuffer as resource FB_RESOURCE, shown on scanout 0 */
@@ -555,6 +761,7 @@ hakios_virtio_gpu_init(void)
 		return;
 	}
 	(void)PE_parse_boot_argn("virtio_gpu_test", &gpu_test_3d, sizeof(gpu_test_3d));
+	(void)PE_parse_boot_argn("virtio_gpu_native_test", &gpu_native_test, sizeof(gpu_native_test));
 	(void)PE_parse_boot_argn("virtio_gpu_hz", &gpu_hz, sizeof(gpu_hz));
 	if (gpu_hz == 0 || gpu_hz > 120) {
 		gpu_hz = 30;
@@ -581,6 +788,9 @@ hakios_virtio_gpu_init(void)
 		gpu_describe(d);
 		if (gpu_ready && gpu_test_3d) {
 			gpu_test_readback(d);
+		}
+		if (gpu_ready && gpu_native_test) {
+			gpu_native_context_test(d);
 		}
 		bool shown = gpu_ready && gpu_scanout_framebuffer(d);
 		lck_mtx_unlock(&d->lock);

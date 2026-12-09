@@ -1,0 +1,53 @@
+diff --git a/hw/display/virtio-gpu-gl.c b/hw/display/virtio-gpu-gl.c
+index 2b7a41c..11e5a1b 100644
+--- a/hw/display/virtio-gpu-gl.c
++++ b/hw/display/virtio-gpu-gl.c
+@@ -18,6 +18,7 @@
+ #include "qemu/error-report.h"
+ #include "qapi/error.h"
+ #include "system/system.h"
++#include "system/address-spaces.h" /* Hakios patch: get_system_memory() */
+ #include "hw/virtio/virtio.h"
+ #include "hw/virtio/virtio-gpu.h"
+ #include "hw/virtio/virtio-gpu-bswap.h"
+@@ -144,6 +145,18 @@ static void virtio_gpu_gl_device_realize(DeviceState *qdev, Error **errp)
+ 
+ #if !defined(CONFIG_WIN32)
+     if (virtio_gpu_hostmem_enabled(b->conf)) {
++        memory_region_init(&b->hostmem, OBJECT(b), "virtio-gpu-hostmem", b->conf.hostmem);
++        /*
++         * Hakios Quest patch (2 of 2): the mmio variant never maps the
++         * hostmem region into guest address space (only the PCI variant
++         * does, as a BAR via virtio_pci_add_shm_cap), so RESOURCE_MAP_BLOB
++         * mappings would be invisible to an mmio guest. Map it at a fixed
++         * GPA above the virt machine's RAM (3G ends at 0x140000000); the
++         * Hakios guest driver hardcodes the same base (HOSTMEM_BASE in
++         * drivers/board/virtio_gpu.c).
++         */
++        memory_region_add_subregion(get_system_memory(), 0x200000000ULL,
++                                    &b->hostmem);
+         map = qemu_ram_mmap(-1, b->conf.hostmem, qemu_real_host_page_size(),
+                             0, 0);
+         if (map == MAP_FAILED) {
+diff --git a/meson.build b/meson.build
+index 38bb8b4..ee80e63 100644
+--- a/meson.build
++++ b/meson.build
+@@ -2397,11 +2397,12 @@ config_host_data.set_quoted('CONFIG_QEMU_MODDIR', get_option('prefix') / qemu_mo
+ config_host_data.set_quoted('CONFIG_SYSCONFDIR', get_option('prefix') / get_option('sysconfdir'))
+ 
+ if enable_modules
+-  config_host_data.set('CONFIG_STAMP', run_command(
+-      meson.current_source_dir() / 'scripts/qemu-stamp.py',
+-      meson.project_version(), get_option('pkgversion'), '--',
+-      meson.current_source_dir() / 'configure',
+-      capture: true, check: true).stdout().strip())
++  # Hakios Quest: force the Debian qemu-system-aarch64 (11.1.4) module stamp so
++  # this locally-built hw-display-virtio-gpu-gl module (with the hostmem
++  # memory_region_init fix) passes module_load_dso()'s stamp check in the
++  # Debian main binary. Value taken from the Debian module's exported
++  # qemu_stamp_bebe840ec12f26ff79e0b96b79237b4a01a65072 symbol.
++  config_host_data.set('CONFIG_STAMP', '_bebe840ec12f26ff79e0b96b79237b4a01a65072')
+ endif
+ 
+ have_slirp_smbd = get_option('slirp_smbd') \
