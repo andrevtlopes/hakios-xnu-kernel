@@ -15,12 +15,16 @@
 //            clear (the triangle landed), the centre among them
 //   copy     the 2D engine's copies: a 16x16 rectangle between two 64x64 RGBA8 textures and an unaligned buffer
 //            copy of 20000 bytes (CommandBuffer::blit and ::copy): texel and byte exact, the rest untouched
+//   blend    two draws in one pass with additive blending (One, One) over a 0x40 grey clear, against an unblended
+//            reference of the same quad: every channel must be min(0x40 + 2 x reference, 0xff), within 2
 //   tex      the whole 64x64 quad (six vertices) with tri_tex's FS sampling a 4x4 texture nearest/clamp at tri_color's
 //            varying: every pixel must be one of the 16 texels, and exactly the ten reachable ones must be seen (the FS prefetch and the
 //            texture and sampler state on this GPU)
 //
 // Every stage prints one line, `ok` or `FAIL` with why. A hang ends in the watchdog's line and exit status 3.
+#include <algorithm>
 #include <csignal>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -381,6 +385,63 @@ bool copyStage(Gpu& gpu) {
     return true;
 }
 
+bool blendStage(Gpu& gpu) {
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    if (!queue) return fail("blend", "no queue: " + why);
+    auto ref = probeTarget(gpu, &why), t = probeTarget(gpu, &why);
+    if (!ref || !t) return fail("blend", "no target: " + why);
+    Program plain{kernels::tri_color_vs_air, kernels::tri_color_fs_air, Linkage{}, "tri_color"};
+    Program added = plain;
+    added.blend.enabled = true;
+    added.blend.srcRgb = added.blend.dstRgb = added.blend.srcAlpha = added.blend.dstAlpha = 1;   // One, One
+    Draw draw;
+    draw.vertexCount = 6;
+    draw.viewport = Viewport{0, 0, 64, 64, 0, 1};
+    RenderPass a;
+    a.color0 = ref.get();
+    a.load = LoadAction::kClear;
+    a.clearColor[3] = 1.0;
+    RenderPass b;
+    b.color0 = t.get();
+    b.load = LoadAction::kClear;
+    b.clearColor[0] = b.clearColor[1] = b.clearColor[2] = 0.25;
+    b.clearColor[3] = 1.0;
+    auto cb = queue->commandBuffer();
+    if (!cb->draw(plain, a, draw, Bindings{}, Bindings{})) return fail("blend", "reference refused: " + cb->error());
+    // the second draw joins the pass: the same attachments with no Clear (a draw whose pass asks for one begins a new
+    // pass and clears again: render.cpp, CommandBuffer::draw)
+    RenderPass joined = b;
+    joined.load = LoadAction::kLoad;
+    if (!cb->draw(added, b, draw, Bindings{}, Bindings{}) || !cb->draw(added, joined, draw, Bindings{}, Bindings{})) {
+        return fail("blend", "refused: " + cb->error());
+    }
+    cb->commit();
+    cb->waitUntilCompleted();
+    if (cb->status() != CommandBuffer::kCompleted) {
+        return fail("blend", "status " + std::to_string(int(cb->status())) + ": " + cb->error());
+    }
+    writeBmp(*t, "/data/local/tmp/hakios-metal/blend.bmp");
+    uint32_t saturated = 0;
+    for (uint32_t y = 0; y < 64; y++) {
+        for (uint32_t x = 0; x < 64; x++) {
+            const uint8_t *r = pixelAt(*ref, x, y), *p = pixelAt(*t, x, y);
+            for (int c = 0; c < 4; c++) {
+                const int want = std::min(0x40 + 2 * int(r[c]), 0xff);
+                if (want == 0xff) saturated++;
+                if (std::abs(int(p[c]) - want) > 2) {
+                    char m[160];
+                    snprintf(m, sizeof m, "pixel (%u,%u) channel %d is %02x, not %02x (0x40 + 2 x %02x)", x, y, c, p[c], want, r[c]);
+                    return fail("blend", m);
+                }
+            }
+        }
+    }
+    printf("blend    ok two One/One draws in one pass over a grey clear (the second joining it), every channel 0x40 + 2 x the reference (%u saturated), "
+           "gen %u stream, %.3f ms on the GPU\n", saturated, gpu.generation(), cb->gpuNanoseconds() / 1e6);
+    return true;
+}
+
 bool texStage(Gpu& gpu) {
     std::string why;
     auto queue = CommandQueue::make(gpu, &why);
@@ -468,7 +529,7 @@ int main(int argc, char** argv) {
     }
     Gpu gpu(std::move(t));
     struct Stage { const char* name; bool (*fn)(Gpu&); };
-    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"tex", texStage}};
+    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage}};
     std::vector<const Stage*> chosen;
     for (int i = 1; i < argc; i++) {
         for (const Stage& s : stages) if (!strcmp(argv[i], s.name)) chosen.push_back(&s);
