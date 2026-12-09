@@ -38,6 +38,10 @@ XNUDEPS   ?= $(abspath $(HAKIOS))/xnu-deps
 IOS_ARCH  ?= arm64
 -include tools/kernels.mk
 -include tools/compiler.mk
+# render_test's hakios_bench_mark is weak and defined only on the phone; macOS's linker wants weak undefined symbols named
+ifeq ($(shell uname),Darwin)
+HOSTLIBS  += -Wl,-U,_hakios_bench_mark
+endif
 ifneq ($(strip $(MESA)),)
 override CXXFLAGS += -DHAKIOS_METAL_MESA $(HAKIOS_METAL_MESA_CXXFLAGS)
 HOSTLIBS  += $(HAKIOS_METAL_MESA_LIBS)
