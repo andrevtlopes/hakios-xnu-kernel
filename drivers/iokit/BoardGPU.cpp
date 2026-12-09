@@ -2249,8 +2249,9 @@ hakios_virtgpu_map_user(uint64_t phys, uint32_t size, uint64_t *address)
 {
 	IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(phys, size,
 	    kIODirectionInOut | kIOMemoryMapperNone, NULL);
+	/* This is buffer memory, so permit ordinary unaligned and vector accesses. */
 	IOMemoryMap *map = memory ? memory->createMappingInTask(current_task(), 0,
-	    kIOMapAnywhere | kIOMapInhibitCache) : NULL;
+	    kIOMapAnywhere | kIOMapWriteCombineCache) : NULL;
 
 	OSSafeReleaseNULL(memory);
 	if (map)

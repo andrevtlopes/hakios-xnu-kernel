@@ -623,7 +623,7 @@ native_ccmd_ctx(struct gpu_device *d, uint32_t ctx, vm_offset_t shmem, uint32_t 
 {
 	struct {
 		uint32_t size, padding;
-		uint32_t words[84];
+		uint32_t words[HAKIOS_VGPU_WORDS + 4];
 	} body;
 	volatile uint32_t *seqno = (volatile uint32_t *)shmem;
 	uint32_t offset = seqno[1];

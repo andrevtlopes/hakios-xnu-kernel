@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define HAKIOS_VGPU_PATH "/dev/hakios-virtgpu"
-#define HAKIOS_VGPU_WORDS 80
+#define HAKIOS_VGPU_WORDS 256
 #define HAKIOS_VGPU_RSP_WORDS 32
 
 struct hakios_vgpu_caps {
@@ -39,6 +39,17 @@ struct hakios_vgpu_command {
 	uint32_t response[HAKIOS_VGPU_RSP_WORDS];
 };
 
+/* Version shipped by the user-space fill and replay probes. */
+#define HAKIOS_VGPU_COMMAND_V1_WORDS 80
+struct hakios_vgpu_command_v1 {
+	uint32_t command;
+	uint32_t words;
+	uint32_t response_words;
+	uint32_t async_error;
+	uint32_t data[HAKIOS_VGPU_COMMAND_V1_WORDS];
+	uint32_t response[HAKIOS_VGPU_RSP_WORDS];
+};
+
 struct hakios_vgpu_present {
 	uint32_t handle;
 	uint32_t width;
@@ -55,6 +66,7 @@ struct hakios_vgpu_present {
 #define HAKIOS_VGPU_CAPS    HAKIOS_VGPU_IOCTL(0, struct hakios_vgpu_caps)
 #define HAKIOS_VGPU_CREATE  HAKIOS_VGPU_IOCTL(1, struct hakios_vgpu_create)
 #define HAKIOS_VGPU_MAP     HAKIOS_VGPU_IOCTL(2, struct hakios_vgpu_map)
+#define HAKIOS_VGPU_COMMAND_V1 HAKIOS_VGPU_IOCTL(3, struct hakios_vgpu_command_v1)
 #define HAKIOS_VGPU_COMMAND HAKIOS_VGPU_IOCTL(3, struct hakios_vgpu_command)
 #define HAKIOS_VGPU_CLOSE   HAKIOS_VGPU_IOCTL(4, uint32_t)
 #define HAKIOS_VGPU_PRESENT HAKIOS_VGPU_IOCTL(5, struct hakios_vgpu_present)

@@ -339,7 +339,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  #include <san/kasan.h>
  #include <sys/cdefs.h>
  
-@@ -128,6 +130,11 @@ _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
+@@ -128,6 +130,14 @@ _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
  
  extern u_int32_t random(void); /* from <libkern/libkern.h> */
  
@@ -347,11 +347,14 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 + * non-cacheable (see wimg_to_pte); set by a driver before it maps its DMA memory there */
 +extern pmap_paddr_t hakios_normal_nc_lo, hakios_normal_nc_hi;
 +pmap_paddr_t hakios_normal_nc_lo, hakios_normal_nc_hi;
++/* The QEMU virtio GPU's shared buffer aperture is separate from the DMA range. */
++extern pmap_paddr_t hakios_virtgpu_nc_lo, hakios_virtgpu_nc_hi;
++pmap_paddr_t hakios_virtgpu_nc_lo, hakios_virtgpu_nc_hi;
 +
  static bool alloc_asid(pmap_t pmap);
  static void free_asid(pmap_t pmap);
  static void flush_mmu_tlb_region_asid_async(vm_offset_t va, size_t length, pmap_t pmap, bool last_level_only, bool strong);
-@@ -4952,8 +4959,8 @@ pmap_page_protect_options_with_flush_range(
+@@ -4952,8 +4962,8 @@ pmap_page_protect_options_with_flush_range(
  			}
  #endif
  			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
@@ -362,7 +365,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  			}
  			goto protect_skip_pve_pass1;
  		}
-@@ -6028,7 +6035,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+@@ -6028,7 +6038,13 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
  		pte |= ARM_PTE_NX | ARM_PTE_PNX;
  		break;
  	case VM_WIMG_WCOMB:
@@ -371,11 +374,13 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 +		 * the loader's lowdma=) is RAM all the same, and must be Normal non-cacheable rather than
 +		 * Device: the driver bzero()s and memcpy()s it, and DC ZVA or an unaligned access to Device
 +		 * memory is an alignment fault (panic "Unaligned kernel data abort" in bzero). */
-+		if (is_dram_addr(pa) || (pa >= hakios_normal_nc_lo && pa < hakios_normal_nc_hi)) {
++		if (is_dram_addr(pa) ||
++		    (pa >= hakios_normal_nc_lo && pa < hakios_normal_nc_hi) ||
++		    (pa >= hakios_virtgpu_nc_lo && pa < hakios_virtgpu_nc_hi)) {
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
  		} else {
  #if HAS_FEAT_XS
-@@ -7235,7 +7246,8 @@ void
+@@ -7235,7 +7251,8 @@ void
  pmap_sync_page_attributes_phys(
  	ppnum_t pp)
  {
@@ -385,7 +390,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  }
  
  #if CONFIG_COREDUMP
-@@ -12243,7 +12255,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12243,7 +12260,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else

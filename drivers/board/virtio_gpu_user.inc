@@ -10,6 +10,7 @@
 
 extern void *hakios_virtgpu_map_user(uint64_t phys, uint32_t size, uint64_t *address);
 extern void hakios_virtgpu_unmap_user(void *mapping);
+extern uint64_t hakios_virtgpu_nc_lo, hakios_virtgpu_nc_hi;
 
 struct gpu_user_bo {
 	struct native_blob blob;
@@ -25,7 +26,7 @@ static struct {
 	uint32_t seq;
 	uint32_t queue, pending_fence;
 	bool failed;
-	uint32_t scanout;
+	uint32_t scanout, scanout_width, scanout_height, scanout_format;
 	bool fallback;
 	struct gpu_capset_drm caps;
 	struct gpu_user_bo bos[USER_BO_COUNT];
@@ -211,12 +212,14 @@ gpu_user_create(struct gpu_device *d, struct hakios_vgpu_create *args)
 static int
 gpu_user_execute(struct gpu_device *d, struct hakios_vgpu_command *args)
 {
-	enum { MSM_CCMD_NOP = 1, MSM_CCMD_GEM_SET_IOVA = 4, MSM_CCMD_SET_NAME = 6 };
+	enum { MSM_CCMD_NOP = 1, MSM_CCMD_GEM_SET_IOVA = 4, MSM_CCMD_GEM_CPU_PREP = 5,
+		MSM_CCMD_SET_NAME = 6, MSM_CCMD_SUBMITQUEUE_QUERY = 9 };
 
 	if (args->words > HAKIOS_VGPU_WORDS || args->response_words > HAKIOS_VGPU_RSP_WORDS)
 		return EINVAL;
 	if (args->command != MSM_CCMD_NOP && args->command != MSM_CCMD_IOCTL_SIMPLE &&
 	    args->command != MSM_CCMD_GEM_SET_IOVA && args->command != MSM_CCMD_SET_NAME &&
+	    args->command != MSM_CCMD_GEM_CPU_PREP && args->command != MSM_CCMD_SUBMITQUEUE_QUERY &&
 	    args->command != MSM_CCMD_GEM_SUBMIT && args->command != MSM_CCMD_WAIT_FENCE)
 		return ENOTSUP;
 	if (args->command == MSM_CCMD_IOCTL_SIMPLE) {
@@ -321,6 +324,25 @@ gpu_user_ioctl(__unused dev_t dev, u_long request_code, caddr_t data, __unused i
 	case HAKIOS_VGPU_COMMAND:
 		error = gpu_user_execute(d, (void *)data);
 		break;
+	case HAKIOS_VGPU_COMMAND_V1: {
+		struct hakios_vgpu_command_v1 *old = (void *)data;
+		struct hakios_vgpu_command command = {
+			.command = old->command, .words = old->words,
+			.response_words = old->response_words, .async_error = old->async_error,
+		};
+
+		if (old->words > HAKIOS_VGPU_COMMAND_V1_WORDS) {
+			error = EINVAL;
+			break;
+		}
+		memcpy(command.data, old->data, old->words * sizeof(old->data[0]));
+		error = gpu_user_execute(d, &command);
+		if (!error) {
+			old->async_error = command.async_error;
+			memcpy(old->response, command.response, sizeof(old->response));
+		}
+		break;
+	}
 	case HAKIOS_VGPU_CLOSE:
 		bo = gpu_user_lookup(*(const uint32_t *)data);
 		if (!bo)
@@ -340,10 +362,15 @@ gpu_user_ioctl(__unused dev_t dev, u_long request_code, caddr_t data, __unused i
 			error = EINVAL;
 		} else if (gpu_user.pending_fence) {
 			error = EBUSY;
-		} else if (!native_set_scanout(d, bo->blob.resource, args->width, args->height, args->format)) {
+		} else if ((gpu_user.scanout != bo->blob.resource || gpu_user.scanout_width != args->width ||
+		    gpu_user.scanout_height != args->height || gpu_user.scanout_format != args->format) &&
+		    !native_set_scanout(d, bo->blob.resource, args->width, args->height, args->format)) {
 			error = EIO;
 		} else {
 			gpu_user.scanout = bo->blob.resource;
+			gpu_user.scanout_width = args->width;
+			gpu_user.scanout_height = args->height;
+			gpu_user.scanout_format = args->format;
 			if (!native_flush_scanout(d, bo->blob.resource, args->width, args->height))
 				error = EIO;
 		}
@@ -387,7 +414,10 @@ gpu_user_register(struct gpu_device *d)
 		(void)cdevsw_remove(major, &gpu_user_cdevsw);
 		return;
 	}
+	hakios_virtgpu_nc_lo = HOSTMEM_BASE + gpu_user_hostmem(1);
+	hakios_virtgpu_nc_hi = HOSTMEM_BASE + gpu_user_hostmem(USER_BO_COUNT + 1);
 	if (!devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "hakios-virtgpu")) {
+		hakios_virtgpu_nc_hi = 0;
 		ml_io_unmap(gpu_user.shmem, NATIVE_SHMEM_SIZE);
 		native_release_blob_ctx(d, USER_CTX, &gpu_user.shared, false);
 		if (gpu_ready)
