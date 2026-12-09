@@ -70,5 +70,7 @@ struct hakios_vgpu_present {
 #define HAKIOS_VGPU_COMMAND HAKIOS_VGPU_IOCTL(3, struct hakios_vgpu_command)
 #define HAKIOS_VGPU_CLOSE   HAKIOS_VGPU_IOCTL(4, uint32_t)
 #define HAKIOS_VGPU_PRESENT HAKIOS_VGPU_IOCTL(5, struct hakios_vgpu_present)
+/* Release scanout if this handle is still on display. */
+#define HAKIOS_VGPU_UNPRESENT HAKIOS_VGPU_IOCTL(6, uint32_t)
 
 #endif

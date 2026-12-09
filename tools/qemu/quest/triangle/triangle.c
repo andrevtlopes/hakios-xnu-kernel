@@ -1,6 +1,7 @@
 /* Offscreen Vulkan triangle for exercising Turnip's native context. */
 #include <stdbool.h>
 #include <stdint.h>
+#include <errno.h>
 #ifdef __APPLE__
 #include <dlfcn.h>
 #endif
@@ -135,7 +136,7 @@ make_pipeline(VkDevice device, VkPipelineLayout layout, VkShaderModule vertex, V
 
 static void
 record_draw(VkCommandBuffer commands, VkPipeline pipeline, VkImage image, VkImageView view,
-    VkBuffer readback, bool green_background)
+    VkBuffer readback, unsigned background)
 {
 	VkCommandBufferBeginInfo begin = {
 		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -154,7 +155,7 @@ record_draw(VkCommandBuffer commands, VkPipeline pipeline, VkImage image, VkImag
 		.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
 		.imageView = view, .imageLayout = layout.newLayout,
 		.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-		.clearValue.color.float32 = { 0.0f, green_background ? 1.0f : 0.0f, 0.0f, 1.0f }
+		.clearValue.color.float32 = { 0.0f, background == 1, background == 2, 1.0f }
 	};
 	VkRenderingInfo rendering = {
 		.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea.extent = { WIDTH, HEIGHT },
@@ -190,9 +191,9 @@ record_draw(VkCommandBuffer commands, VkPipeline pipeline, VkImage image, VkImag
 }
 
 static void
-check_triangle(const uint8_t *pixels, const char *path, bool green_background)
+check_triangle(const uint8_t *pixels, const char *path, unsigned color)
 {
-	const uint8_t background[] = { 0, green_background ? 255 : 0, 0, 255 };
+	const uint8_t background[] = { 0, color == 1 ? 255 : 0, color == 2 ? 255 : 0, 255 };
 	const uint8_t magenta[] = { 255, 0, 255, 255 };
 	unsigned colored = 0;
 
@@ -220,13 +221,48 @@ check_triangle(const uint8_t *pixels, const char *path, bool green_background)
 	printf("vk-triangle: passed (%u magenta pixels)\n", colored);
 }
 
+struct readback {
+	VkBuffer buffer;
+	VkDeviceMemory memory;
+	void *pixels;
+};
+
+static struct readback
+make_readback(VkPhysicalDevice physical, VkDevice device)
+{
+	VkBufferCreateInfo info = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = PIXELS * 4, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT
+	};
+	struct readback readback;
+	VkMemoryRequirements requirements;
+
+	VK_CHECK(vkCreateBuffer(device, &info, NULL, &readback.buffer));
+	vkGetBufferMemoryRequirements(device, readback.buffer, &requirements);
+	readback.memory = allocate(physical, device, requirements,
+	    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	VK_CHECK(vkBindBufferMemory(device, readback.buffer, readback.memory, 0));
+	VK_CHECK(vkMapMemory(device, readback.memory, 0, PIXELS * 4, 0, &readback.pixels));
+	return readback;
+}
+
+static void
+free_readback(VkDevice device, struct readback readback)
+{
+	vkUnmapMemory(device, readback.memory);
+	vkDestroyBuffer(device, readback.buffer, NULL);
+	vkFreeMemory(device, readback.memory, NULL);
+}
+
 int
 main(int argc, char **argv)
 {
 	if (argc != 4)
-		fail("usage: vk-triangle triangle.vert.spv triangle.frag.spv triangle.ppm|--present");
-	bool present = strcmp(argv[3], "--present") == 0;
+		fail("usage: vk-triangle triangle.vert.spv triangle.frag.spv triangle.ppm|--present|--present-alternating");
+	bool alternating = strcmp(argv[3], "--present-alternating") == 0;
+	bool present = alternating || strcmp(argv[3], "--present") == 0;
 	int (*present_memory)(VkDeviceMemory, uint32_t, uint32_t) = NULL;
+	int (*unpresent_memory)(VkDeviceMemory) = NULL;
 #ifdef __APPLE__
 	void *icd = NULL;
 #endif
@@ -252,11 +288,13 @@ main(int argc, char **argv)
 			fail("expected a Turnip Adreno device");
 #ifdef __APPLE__
 		icd = dlopen("/hakios/lib/libvulkan_freedreno.dylib", RTLD_NOW | RTLD_NOLOAD);
-		if (icd)
+		if (icd) {
 			present_memory = (int (*)(VkDeviceMemory, uint32_t, uint32_t))
 			    dlsym(icd, "hakios_turnip_present");
+			unpresent_memory = (int (*)(VkDeviceMemory))dlsym(icd, "hakios_turnip_unpresent");
+		}
 #endif
-		if (!present_memory)
+		if (!present_memory || (alternating && !unpresent_memory))
 			fail("the XNU Turnip presentation hook is unavailable");
 	}
 
@@ -311,16 +349,11 @@ main(int argc, char **argv)
 	VkImageView view;
 	VK_CHECK(vkCreateImageView(device, &view_info, NULL, &view));
 
-	VkBufferCreateInfo readback_info = {
-		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-		.size = PIXELS * 4, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT
-	};
-	VkBuffer readback;
-	VK_CHECK(vkCreateBuffer(device, &readback_info, NULL, &readback));
-	vkGetBufferMemoryRequirements(device, readback, &requirements);
-	VkDeviceMemory readback_memory = allocate(physical, device, requirements,
-	    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-	VK_CHECK(vkBindBufferMemory(device, readback, readback_memory, 0));
+	struct readback frames[2];
+	unsigned buffer_count = alternating ? 2 : 1;
+	unsigned frame_count = alternating ? 3 : present ? 2 : 1;
+	for (unsigned i = 0; i < buffer_count; i++)
+		frames[i] = make_readback(physical, device);
 
 	VkPipelineLayoutCreateInfo layout_info = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
 	VkPipelineLayout layout;
@@ -346,29 +379,39 @@ main(int argc, char **argv)
 	};
 	VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
 	VkFence fence;
-	void *pixels;
 	VK_CHECK(vkCreateFence(device, &fence_info, NULL, &fence));
-	VK_CHECK(vkMapMemory(device, readback_memory, 0, PIXELS * 4, 0, &pixels));
-	for (unsigned i = 0; i < (present ? 2u : 1u); i++) {
+	for (unsigned i = 0; i < frame_count; i++) {
+		struct readback frame = frames[i % buffer_count];
 		if (i) {
 			VK_CHECK(vkResetCommandPool(device, pool, 0));
 			VK_CHECK(vkResetFences(device, 1, &fence));
 		}
-		record_draw(commands, pipeline, image, view, readback, i != 0);
+		record_draw(commands, pipeline, image, view, frame.buffer, i);
 		VK_CHECK(vkQueueSubmit(queue, 1, &submit, fence));
 		VK_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000ull));
-		check_triangle(pixels, present ? NULL : argv[3], i != 0);
-		if (present && present_memory(readback_memory, WIDTH, HEIGHT))
+		check_triangle(frame.pixels, present ? NULL : argv[3], i);
+		if (present && present_memory(frame.memory, WIDTH, HEIGHT))
 			fail("finished Vulkan buffer could not be presented");
 	}
-	vkUnmapMemory(device, readback_memory);
+	if (alternating) {
+		if (unpresent_memory(frames[1].memory) != EBUSY)
+			fail("a retired buffer could release another buffer's scanout");
+		if (unpresent_memory(frames[0].memory))
+			fail("could not restore the console scanout");
+	}
 
 	vkDestroyFence(device, fence, NULL);
 	vkDestroyCommandPool(device, pool, NULL);
 	vkDestroyPipeline(device, pipeline, NULL);
 	vkDestroyPipelineLayout(device, layout, NULL);
-	vkDestroyBuffer(device, readback, NULL);
-	vkFreeMemory(device, readback_memory, NULL);
+	for (unsigned i = 0; i < buffer_count; i++)
+		free_readback(device, frames[i]);
+	if (alternating) {
+		/* A new BO allocation makes Turnip retire the completed buffers. */
+		struct readback replacement = make_readback(physical, device);
+		free_readback(device, replacement);
+		puts("vk-triangle: alternating scanout released and replacement allocated");
+	}
 	vkDestroyImageView(device, view, NULL);
 	vkDestroyImage(device, image, NULL);
 	vkFreeMemory(device, image_memory, NULL);

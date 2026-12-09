@@ -103,7 +103,7 @@ vulkan_boot_test(void)
 	};
 	char *fill[] = { "/sbin/launchd", "vkchroot", "/hakios/vkfill", NULL };
 	char *triangle[] = { "/sbin/launchd", "vkchroot", "/hakios/vk-triangle",
-	    "/hakios/triangle.vert.spv", "/hakios/triangle.frag.spv", "--present", NULL };
+	    "/hakios/triangle.vert.spv", "/hakios/triangle.frag.spv", "--present-alternating", NULL };
 	const char *step = "mount runtime";
 	long error = syscall6(SYS_mount, (long)"apfs", (long)"/mnt", 1, (long)"/dev/rvblk0", 0, 0);
 	if (error)

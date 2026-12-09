@@ -223,7 +223,7 @@ index 68715b0..9c14a16 100644
  
  void
 diff --git a/src/freedreno/vulkan/tu_knl_drm_virtio.cc b/src/freedreno/vulkan/tu_knl_drm_virtio.cc
-index b8d72db..ff095bf 100644
+index b8d72db..e2b8f14 100644
 --- a/src/freedreno/vulkan/tu_knl_drm_virtio.cc
 +++ b/src/freedreno/vulkan/tu_knl_drm_virtio.cc
 @@ -13,13 +13,22 @@
@@ -423,7 +423,7 @@ index b8d72db..ff095bf 100644
  
     device->submitqueue_priority_count = caps.u.msm.priorities;
  
-@@ -1383,3 +1433,24 @@ fail:
+@@ -1383,3 +1433,37 @@ fail:
     vk_free(&instance->vk.alloc, device);
     return result;
  }
@@ -446,6 +446,19 @@ index b8d72db..ff095bf 100644
 +      .format = HAKIOS_VGPU_RGBX,
 +   };
 +   return ioctl(dev->fd, HAKIOS_VGPU_PRESENT, &present) ? errno : 0;
++}
++
++extern "C" PUBLIC int hakios_turnip_unpresent(VkDeviceMemory memory);
++
++int
++hakios_turnip_unpresent(VkDeviceMemory memory)
++{
++   VK_FROM_HANDLE(tu_device_memory, mem, memory);
++   if (!mem || !mem->bo)
++      return EINVAL;
++   struct tu_device *dev = container_of(mem->vk.base.device, struct tu_device, vk);
++   uint32_t handle = mem->bo->gem_handle;
++   return ioctl(dev->fd, HAKIOS_VGPU_UNPRESENT, &handle) ? errno : 0;
 +}
 +#endif
 diff --git a/src/virtio/vdrm/meson.build b/src/virtio/vdrm/meson.build

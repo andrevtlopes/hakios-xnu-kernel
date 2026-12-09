@@ -149,7 +149,9 @@ The device reports the msm capset and allocates host blobs at client-selected GP
 buffer or file closes. `COMMAND` submits individual native commands and returns their response
 and error count. There is one open client, one submit queue, and one outstanding GPU fence.
 Wait for the fence before replacing or releasing its buffers. `PRESENT` puts a completed linear
-buffer on scanout 0 and flushes it. Closing the device restores the console scanout.
+buffer on scanout 0 and flushes it. `UNPRESENT` restores the console scanout before the active
+buffer is freed. It returns `EBUSY` if a fence is pending or another buffer owns scanout.
+Closing the device also restores the console scanout.
 
 Build the small QEMU root with `tools/qemu-root.sh` and also pass `virtio_gpu_user_test=1` to
 run `gpufill` and `gputriangle` as separate processes during boot. On the Quest, run `run-shot.sh`
@@ -189,19 +191,22 @@ Quest. The disk needs `/dev` and `/hakios` directories for the devfs and ramfs m
 attaches the disk read-only. The guest copies the bundle to ramfs for execution.
 
 The acceptance run requires two `vkfill: OK` messages from separate guest processes and then
-`Vulkan guest: passed`. The triangle process submits two draws and validates their readback
-before presenting each frame. Compare the QEMU captures with the vtest triangle reference.
-The second frame should have the same magenta pixels with a green background.
+`Vulkan guest: passed`. The triangle process submits three draws with black, green, and blue
+backgrounds. It checks each readback before presenting, alternates between two buffers, and
+returns to the console before freeing the buffers. It then allocates a replacement to exercise
+resource reuse while the same device is open.
 
 ```sh
-python3 tools/qemu/quest/triangle/check-captures.py triangle.ppm display.ppm display-2.ppm
+python3 tools/qemu/quest/triangle/check-captures.py triangle.ppm display.ppm display-2.ppm \
+  --alternating-trace quest.trace
 ```
 
-Check `quest.trace` for one `set_scanout_blob` and two `res_flush` entries for that resource.
-On the Quest 3, both fill processes passed all four rounds and exited cleanly. Each 320×240
-capture contained the expected 21,600 magenta pixels. Both captures matched the reference
-comparison byte for byte, and QEMU recorded one scanout assignment and two flushes for the
-same buffer.
+On the Quest 3, both fill processes passed all four rounds and exited cleanly. The first two
+320×240 QEMU captures matched the reference comparison byte for byte. The third frame passed
+the guest readback check. QEMU recorded three full flushes following the buffer assignments
+`0x25`, `0x26`, `0x25`, then a console restore. Both resources were released and the next
+allocation reused the first resource ID. Pass `--present` as the last argument to
+`vk-triangle` to exercise repeated flushes of a single scanout buffer.
 
 Stock QEMU 11.1.4 cannot do this over mmio, for two reasons, both patched in
 `tools/qemu/quest/qemu-virtio-gpu-gl-hostmem.patch` (apply it to a v11.1.4 tree, build only the one module,

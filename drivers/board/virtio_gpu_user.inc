@@ -96,10 +96,12 @@ gpu_user_command_locked(struct gpu_device *d, uint32_t command, const uint32_t *
 	    count, response_words * sizeof(uint32_t), response, response_words);
 }
 
-static void
+static bool
 gpu_user_restore_scanout(struct gpu_device *d)
 {
-	if (gpu_ready && gpu_user.scanout) {
+	if (gpu_user.scanout) {
+		if (!gpu_ready)
+			return false;
 		struct gpu_set_scanout *set = request(d, CMD_SET_SCANOUT, sizeof(*set));
 
 		if (gpu_user.fallback) {
@@ -107,9 +109,11 @@ gpu_user_restore_scanout(struct gpu_device *d)
 			set->r.width = d->width;
 			set->r.height = d->height;
 		}
-		(void)gpu_command(d, sizeof(*set), sizeof(struct gpu_hdr));
+		if (gpu_command(d, sizeof(*set), sizeof(struct gpu_hdr)) != RESP_OK_NODATA)
+			return false;
 	}
 	gpu_user.scanout = 0;
+	return true;
 }
 
 static void
@@ -129,7 +133,8 @@ gpu_user_close(__unused dev_t dev, __unused int flags, __unused int kind, __unus
 	lck_mtx_lock(&d->lock);
 	if (!gpu_user.owner)
 		goto out;
-	gpu_user_restore_scanout(d);
+	if (!gpu_user_restore_scanout(d))
+		gpu_user.failed = true;
 	if (gpu_ready && gpu_user.pending_fence) {
 		const uint32_t wait[] = { gpu_user.queue, gpu_user.pending_fence };
 		uint32_t response[2];
@@ -376,6 +381,16 @@ gpu_user_ioctl(__unused dev_t dev, u_long request_code, caddr_t data, __unused i
 		}
 		break;
 	}
+	case HAKIOS_VGPU_UNPRESENT:
+		bo = gpu_user_lookup(*(const uint32_t *)data);
+		if (!bo)
+			error = ENOENT;
+		else if (gpu_user.pending_fence ||
+		    (gpu_user.scanout && gpu_user.scanout != bo->blob.resource))
+			error = EBUSY;
+		else if (!gpu_user_restore_scanout(d))
+			error = EIO;
+		break;
 	default:
 		error = ENOTTY;
 	}
