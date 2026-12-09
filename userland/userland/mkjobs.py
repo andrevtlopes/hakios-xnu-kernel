@@ -233,7 +233,7 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'loca
 # (A test for 26 alone gave 27, unpacked into its own directory, 16.5's list for two weeks: no dmd, so every App Intents
 # restriction check of linkd failed -- "Couldn't communicate with a helper application" --, no homed and no
 # caraccessoryd, whose App Intents linkd could not register, no ReportCrash, and the rest of those 16 jobs.)
-DARWIN_VERSION = re.match(r'(?:darwin|ios)(\d+)', os.path.basename(os.environ.get('DARWIN_FW', os.environ.get('IOS', '')).rstrip('/')))
+DARWIN_VERSION = re.match(r'(?:darwin|ios|visionos)(\d+)', os.path.basename(os.environ.get('DARWIN_FW', os.environ.get('IOS', '')).rstrip('/')))
 if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
     # (bluetoothd is allowed: with it denied, audiomxd looked up com.apple.bluetooth.xpc and
     # com.apple.BTAudioHALPlugin.xpc some 16000 times a second, all session long, and the home screen crawled;
