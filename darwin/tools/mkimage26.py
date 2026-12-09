@@ -483,7 +483,7 @@ def write_job_cache(jobs):
     System/Library/xpc/launchd.plist with our jobs. On a normal (not restore) boot launchd takes its jobs
     from this cache, which the boot task launchd_cache_loader hands it (RequireSuccess: without the file
     the boot ends). The cache is Apple's, with its LaunchDaemons replaced by ours; the boot-arg
-    launchd_unsecure_cache=/System/Library/xpc/launchd.plist has it taken without the .sig and AMFI's
+    launchd_unsecure_cache=1 has it taken without the .sig and AMFI's
     trust cache, which this kernel has not got.
     """
     with open(ROOT + '/System/Library/xpc/launchd.plist', 'rb') as f:
