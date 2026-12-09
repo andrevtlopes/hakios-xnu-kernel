@@ -74,6 +74,7 @@ The driver runs on the Quest 3 as a plain Android program, through `src/kgsl_tra
 | copy | the 2D engine's copies: a 16x16 rectangle between two RGBA8 textures (`CommandBuffer::blit`) and 20000 unaligned bytes (`CommandBuffer::copy`) | every texel and byte, the rest untouched; 0.35 ms on the GPU |
 | blend | two draws of `tri_color` with One/One blending in one pass over a 0x40 grey clear, the second joining the pass (load, not clear) | every channel 0x40 + 2 x an unblended reference, within 2; 0.44 ms on the GPU |
 | tex | the whole quad with `tri_tex`'s FS sampling a 4x4 texture nearest/clamp at the varying (the FS prefetch, texture and sampler state) | every pixel a texel, exactly the ten reachable texels; 0.41 ms on the GPU |
+| views | hardware multiview: `tri_color` with `Draw::views` 2 into a 2-layer `RenderPass::layers` 2D array cleared green; then 1 view | both layers hold the same 2016-pixel triangle; with 1 view layer 1 stays green; 0.33 ms on the GPU |
 
 The A7xx compute stream is computerator's A7XX path (`include/hakios-metal/a7xx.hpp`, `compute::Options::gen`): the
 moved registers, `SP_CS_WGE_CNTL` and `SP_CS_WIE_CNTL_0/1` in place of the HLSQ pair, `SP_CS_NDRANGE_7`, the A7XX cache
@@ -107,7 +108,15 @@ the A7XX spellings (`FakeGpu::setChipId`), and `make test` covers the clear's pi
 the fake (327 tests). Not yet ported: GMEM tiling and binning, a compressed target's flag handling (there is no `FLAG_MRTS` bit to set on A7XX), and the shading-rate
 lookup table in the static writes (no stage here reads a shading rate).
 
-Next: GMEM (tiling and binning on A7XX) and multiview (the two eyes in one pass, `air.amplification_id`).
+Multiview (the two eyes in one pass) is `Draw::views` (Metal's `-setVertexAmplificationCount:`) over a layered pass
+(`RenderPass::layers`, `renderTargetArrayLength`): `PC/VFD_MULTIVIEW_CNTL` and on A7XX `VPC_STEREO_RENDERING_CNTL` with
+ENABLE, DISABLEMULTIPOS (the VS once per view) and VIEWS, the view masks, `GRAS_SU_CNTL`'s MULTIVIEW_ENABLE and
+RENDERTARGETINDEXINCR (the view added to the layer; without it every view lands in layer 0), `GRAS_MAX_LAYER_INDEX`
+layers - 1 and `RB_MRT_ARRAY_PITCH` the slice size; a Clear fills every layer. Sysmem only, colour attachment 0 alone.
+
+Next: the VS's view index (`air.amplification_id` to `nir_load_view_index`, `VFD_CONTROL_1.REGID4VIEWID` from the
+compiled VS, `VPC_PS_CNTL.VIEWIDLOC` for an FS that reads it), so each eye's VS can pick its own matrices; then GMEM on
+A7XX.
 
 ## Bring-up
 

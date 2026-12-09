@@ -129,6 +129,9 @@ inline constexpr uint32_t REG_VPC_UNKNOWN_CNTL = 0x930a;              // a6xx.xm
 inline constexpr uint32_t REG_SP_A2D_OUTPUT_INFO = 0xa9bf;            // a6xx.xml:4359, was SP_2D_DST_FORMAT 0xacc0 (same layout)
 inline constexpr uint32_t REG_TPL1_A2D_WINDOW_OFFSET = 0xb2d1;        // a6xx.xml, tu6_emit_window_offset's A7XX fifth
 inline constexpr uint32_t REG_TPL1_A2D_BLT_CNTL = 0xb2d2;             // a6xx.xml, RAW_COPY bit 0, TYPE bits 29..31 (TEX_2D = 1)
+inline constexpr uint32_t REG_VPC_STEREO_RENDERING_VIEWMASK = 0x910b;  // a6xx.xml, A7XX only
+inline constexpr uint32_t REG_VPC_STEREO_RENDERING_CNTL = 0x910c;      // a6xx.xml, A7XX only (a6xx_stereo_rendering_cntl, as PC's)
+inline constexpr uint32_t REG_PC_STEREO_RENDERING_VIEWMASK = 0x9b08;   // a6xx.xml, A6XX-A7XX (supports_multiview_mask parts)
 inline constexpr uint32_t REG_TPL1_A2D_SRC_TEXTURE_INFO = 0xb2c0;     // a6xx.xml, was SP_PS_2D_SRC_INFO 0xb4c0: the whole
                                                                        // source block (INFO, SIZE, BASE, PITCH, FLAG_BASE at
                                                                        // +0xa, FLAG_PITCH +0xc) moved 0x200 down, same layout

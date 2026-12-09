@@ -7357,3 +7357,121 @@ TEST(an_a7xx_unaligned_buffer_copy_goes_through_the_a7xx_2d_engine) {
     CHECK_EQ(pb[1028], 0xee);
     CHECK_EQ(pb[21029], 0xee);
 }
+
+// --- vertex amplification (Draw::views) into a layered pass (RenderPass::layers): the hardware's multiview, the VS
+// once per view and view i into layer i (measured on the Quest 3: kgsl-probe's views stage) ------------------------
+namespace {
+std::shared_ptr<Texture> arrayTarget(Rig& r, uint32_t layers) {
+    TextureDesc d;
+    d.type = TextureType::k2DArray;
+    d.width = 64;
+    d.height = 64;
+    d.depth = layers;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    std::string why;
+    auto t = Texture::make(*r.gpu, d, &why);
+    CHECK(t != nullptr);
+    return t;
+}
+}  // namespace
+
+TEST(an_amplified_draw_turns_multiview_on_and_lays_the_views_out_as_layers) {
+    using namespace a6xx;
+    for (uint32_t chip : {0x06030500u, 0x43050b00u}) {
+        Rig r(chip);
+        auto t = arrayTarget(r, 2);
+        RenderPass pass;
+        pass.color0 = t.get();
+        pass.layers = 2;
+        Draw d = wholeDraw();
+        d.views = 2;
+        render::Options o;
+        o.gen = chip == 0x43050b00u ? 7 : 6;
+        Encoded e(r, colorProgram(), pass, d, o);
+        CHECK(e.ok);
+        if (!e.ok) std::printf("       %s\n", e.error.c_str());
+        const uint32_t stereo = A6XX_PC_MULTIVIEW_CNTL_ENABLE | A6XX_PC_MULTIVIEW_CNTL_DISABLEMULTIPOS | (2u << A6XX_PC_MULTIVIEW_CNTL_VIEWS__SHIFT);
+        CHECK_EQ(e.reg(REG_A6XX_PC_MULTIVIEW_CNTL), stereo);
+        CHECK_EQ(e.reg(REG_A6XX_VFD_MULTIVIEW_CNTL), stereo);
+        if (o.gen == 7) {
+            CHECK_EQ(e.reg(a7xx::REG_VPC_STEREO_RENDERING_CNTL), stereo);
+            CHECK_EQ(e.reg(a7xx::REG_VPC_STEREO_RENDERING_VIEWMASK), 3u);
+            CHECK_EQ(e.reg(a7xx::REG_PC_STEREO_RENDERING_VIEWMASK), 3u);
+        }
+        const uint32_t su = e.reg(REG_A6XX_GRAS_SU_CNTL);
+        CHECK((su & A6XX_GRAS_SU_CNTL_MULTIVIEW_ENABLE) != 0);
+        CHECK((su & A6XX_GRAS_SU_CNTL_RENDERTARGETINDEXINCR) != 0);
+        CHECK_EQ(e.reg(REG_A6XX_GRAS_MAX_LAYER_INDEX), 1u);
+        CHECK_EQ(e.reg(REG_A6XX_RB_MRT_ARRAY_PITCH), rbMrtArrayPitch(uint32_t(t->sliceBytes())));
+    }
+}
+
+TEST(a_draw_of_one_view_leaves_multiview_off) {
+    using namespace a6xx;
+    Rig r(0x43050b00);
+    auto t = arrayTarget(r, 2);
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.layers = 2;
+    render::Options o;
+    o.gen = 7;
+    Encoded e(r, colorProgram(), pass, wholeDraw(), o);
+    CHECK(e.ok);
+    CHECK_EQ(e.reg(REG_A6XX_PC_MULTIVIEW_CNTL), 0u);
+    CHECK_EQ(e.reg(REG_A6XX_GRAS_SU_CNTL) & (A6XX_GRAS_SU_CNTL_MULTIVIEW_ENABLE | A6XX_GRAS_SU_CNTL_RENDERTARGETINDEXINCR), 0u);
+    CHECK_EQ(e.reg(REG_A6XX_GRAS_MAX_LAYER_INDEX), 1u);
+}
+
+TEST(amplified_draws_and_layered_passes_outside_what_is_served_are_refused) {
+    Rig r(0x43050b00);
+    auto arr = arrayTarget(r, 2), flat = target(r);
+    render::Options o;
+    o.gen = 7;
+    {   // more views than layers
+        RenderPass pass;
+        pass.color0 = arr.get();
+        Draw d = wholeDraw();
+        d.views = 2;
+        Encoded e(r, colorProgram(), pass, d, o);
+        CHECK(!e.ok);
+        CHECK(has(e.error, "views in a pass of 1 layers"));
+    }
+    {   // layers past the array's slices
+        RenderPass pass;
+        pass.color0 = arr.get();
+        pass.slice = 1;
+        pass.layers = 2;
+        Encoded e(r, colorProgram(), pass, wholeDraw(), o);
+        CHECK(!e.ok);
+        CHECK(has(e.error, "a 2D array (3) holding all of them"));
+    }
+    {   // a layered pass over a plain 2D texture
+        RenderPass pass;
+        pass.color0 = flat.get();
+        pass.layers = 2;
+        Encoded e(r, colorProgram(), pass, wholeDraw(), o);
+        CHECK(!e.ok);
+    }
+}
+
+TEST(a_layered_clear_fills_every_layer) {
+    Rig r(0x43050b00);
+    auto t = arrayTarget(r, 2);
+    memset(t->contents(), 0xa5, t->buffer()->length());
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.layers = 2;
+    pass.load = LoadAction::kClear;
+    pass.clearColor[0] = 0.25;
+    pass.clearColor[1] = 0.5;
+    pass.clearColor[2] = 0.75;
+    pass.clearColor[3] = 1.0;
+    auto cb = clearOnce(r, pass);
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    const uint8_t want[4] = {0x40, 0x80, 0xbf, 0xff};
+    bool all = true;
+    const auto* b = static_cast<const uint8_t*>(t->contents());
+    for (uint64_t i = 0; i < 2 * t->sliceBytes(); i += 4) all = all && memcmp(b + i, want, 4) == 0;
+    CHECK(all);
+}

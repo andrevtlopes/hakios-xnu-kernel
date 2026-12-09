@@ -289,6 +289,10 @@ struct RenderPass {
     const Texture* color0 = nullptr;             // made with kTextureUsageRenderTarget
     uint32_t level = 0;                          // its mip level drawn into: the window is that level's size
     uint32_t slice = 0;                          // its layer, face or depth plane drawn into (as ColorAttachment::slice)
+    // MTLRenderPassDescriptor.renderTargetArrayLength: the layers SLICE to SLICE + LAYERS - 1 of a 2D array colour0 are
+    // the pass's, each draw's views (Draw::views) going to one layer each (layer i = view i, the hardware's multiview);
+    // a Clear fills every one. Past 1: colour attachment 0 alone, a 2D array, no depth, stencil or resolve.
+    uint32_t layers = 1;
     LoadAction load = LoadAction::kLoad;         // kClear: the 2D engine fills the whole target with clearColor before the draw (turnip's sysmem clear)
     StoreAction store = StoreAction::kStore;
     double clearColor[4] = {0, 0, 0, 0};         // MTLClearColor, RGBA whatever the format's memory order; whole numbers for an integer target
@@ -344,6 +348,10 @@ struct Draw {
     uint32_t vertexStart = 0;                    // VFD_INDEX_OFFSET: added to vertex_id by VFD_ADD_OFFSET.VERTEX (the static table)
     uint32_t vertexCount = 0;                    // CP_DRAW_INDX_OFFSET's NUM_INDICES (the index count of an indexed draw); 0 refused
     uint32_t instanceCount = 1;                  // NUM_INSTANCES, 1 or more
+    // -setVertexAmplificationCount: the views the draw is run for, 1 to the pass's layers (at most 16): the VS once per
+    // view ([[amplification_id]] is the view), view i rasterized into the pass's layer i (PC/VFD/VPC_STEREO_RENDERING_CNTL,
+    // multi-position off, as turnip's tu6_emit_vs with a view mask of VIEWS bits)
+    uint32_t views = 1;
     // an indexed draw (-drawIndexedPrimitives:...): INDEX_BUFFER's indices from INDEX_OFFSET, INDEX_TYPE an MTLIndexType
     // (UInt16 0, UInt32 1), BASE_VERTEX added to each (VFD_INDEX_OFFSET; a negative one is refused). Primitive restart is
     // on, as Metal has it, at the type's all-ones index. VERTEX_START is not read then.

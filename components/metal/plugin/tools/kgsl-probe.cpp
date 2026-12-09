@@ -17,6 +17,9 @@
 //            copy of 20000 bytes (CommandBuffer::blit and ::copy): texel and byte exact, the rest untouched
 //   blend    two draws in one pass with additive blending (One, One) over a 0x40 grey clear, against an unblended
 //            reference of the same quad: every channel must be min(0x40 + 2 x reference, 0xff), within 2
+//   views    hardware multiview: a pass over both layers of a 64x64x2 RGBA8 2D array cleared green, tri_color drawn
+//            with 2 views (Draw::views): both layers must hold the triangle, pixel for pixel the same; then a 1-view draw
+//            in a fresh 2-layer pass must leave layer 1 green
 //   tex      the whole 64x64 quad (six vertices) with tri_tex's FS sampling a 4x4 texture nearest/clamp at tri_color's
 //            varying: every pixel must be one of the 16 texels, and exactly the ten reachable ones must be seen (the FS prefetch and the
 //            texture and sampler state on this GPU)
@@ -442,6 +445,61 @@ bool blendStage(Gpu& gpu) {
     return true;
 }
 
+bool viewsStage(Gpu& gpu) {
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    if (!queue) return fail("views", "no queue: " + why);
+    TextureDesc d;
+    d.type = TextureType::k2DArray;
+    d.format = PixelFormat::kRGBA8Unorm;
+    d.width = 64;
+    d.height = 64;
+    d.depth = 2;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto t = Texture::make(gpu, d, &why);
+    if (!t) return fail("views", "no 2D array: " + why);
+    const Program program{kernels::tri_color_vs_air, kernels::tri_color_fs_air, Linkage{}, "tri_color"};
+    const uint8_t green[4] = {0x00, 0xff, 0x00, 0xff};
+    auto layerPixel = [&](uint32_t layer, uint32_t x, uint32_t y) {
+        return static_cast<const uint8_t*>(t->contents()) + layer * t->sliceBytes() + y * t->bytesPerRow() + x * 4;
+    };
+    auto drawnIn = [&](uint32_t layer) {
+        uint32_t n = 0;
+        for (uint32_t y = 0; y < 64; y++) for (uint32_t x = 0; x < 64; x++) n += memcmp(layerPixel(layer, x, y), green, 4) != 0;
+        return n;
+    };
+    for (uint32_t views : {2u, 1u}) {
+        memset(t->contents(), 0xa5, t->buffer()->length());
+        RenderPass pass;
+        pass.color0 = t.get();
+        pass.layers = 2;
+        pass.load = LoadAction::kClear;
+        pass.clearColor[1] = 1.0;
+        pass.clearColor[3] = 1.0;
+        Draw draw;
+        draw.vertexCount = 3;
+        draw.views = views;
+        draw.viewport = Viewport{0, 0, 64, 64, 0, 1};
+        auto cb = queue->commandBuffer();
+        if (!cb->draw(program, pass, draw, Bindings{}, Bindings{})) return fail("views", "refused: " + cb->error());
+        cb->commit();
+        cb->waitUntilCompleted();
+        if (cb->status() != CommandBuffer::kCompleted) {
+            return fail("views", "status " + std::to_string(int(cb->status())) + ": " + cb->error());
+        }
+        const uint32_t n0 = drawnIn(0), n1 = drawnIn(1);
+        if (views == 2) {
+            if (n0 == 0 || n1 == 0) return fail("views", "2 views: drawn pixels per layer " + std::to_string(n0) + " and " + std::to_string(n1) + ": both must hold the triangle");
+            if (memcmp(layerPixel(0, 0, 0), layerPixel(1, 0, 0), t->sliceBytes()) != 0) return fail("views", "2 views: the two layers differ");
+            printf("views    2 views: %u pixels drawn in each layer, the layers identical, %.3f ms on the GPU\n", n0, cb->gpuNanoseconds() / 1e6);
+        } else {
+            if (n0 == 0 || n1 != 0) return fail("views", "1 view: drawn pixels per layer " + std::to_string(n0) + " and " + std::to_string(n1) + ": layer 0 alone must hold it");
+        }
+    }
+    printf("views    ok hardware multiview into a 2-layer target (and 1 view into layer 0 alone), gen %u stream\n", gpu.generation());
+    return true;
+}
+
 bool texStage(Gpu& gpu) {
     std::string why;
     auto queue = CommandQueue::make(gpu, &why);
@@ -529,7 +587,7 @@ int main(int argc, char** argv) {
     }
     Gpu gpu(std::move(t));
     struct Stage { const char* name; bool (*fn)(Gpu&); };
-    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage}};
+    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage}, {"views", viewsStage}};
     std::vector<const Stage*> chosen;
     for (int i = 1; i < argc; i++) {
         for (const Stage& s : stages) if (!strcmp(argv[i], s.name)) chosen.push_back(&s);

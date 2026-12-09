@@ -1137,6 +1137,18 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
         if (a.slice >= slices) {
             return refuse(why, at() + "slice " + n(a.slice) + " of a texture of " + n(slices));
         }
+        if (i == 0 && pass.layers != 1) {
+            if (pass.layers == 0 || pass.layers > 16) {
+                return refuse(why, "a pass of " + n(pass.layers) + " layers: renderTargetArrayLength 1 to 16 is served");
+            }
+            if (t.type() != TextureType::k2DArray || uint64_t(a.slice) + pass.layers > slices) {
+                return refuse(why, "a pass of " + n(pass.layers) + " layers from slice " + n(a.slice) + " of a texture of type " + n(uint32_t(t.type())) +
+                                       " and " + n(slices) + " slices: a 2D array (3) holding all of them is served");
+            }
+        }
+        if (i != 0 && pass.layers != 1) {
+            return refuse(why, "a layered pass with a colour attachment past 0: one layered target is served");
+        }
         if (!rbMrtPitchValid(uint32_t(t.bytesPerRow())) || t.buffer()->length() >= (1ull << 32)) {
             return refuse(why, at() + "the target's pitch of " + n(t.bytesPerRow()) + " bytes or its " + n(t.buffer()->length()) +
                                    " bytes do not fit RB_MRT_PITCH / RB_MRT_ARRAY_PITCH");
@@ -1250,8 +1262,11 @@ void clearAll(pm4::Stream& stream, const RenderPass& pass, const ClearWords c[kM
               uint32_t gen = 6) {
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         const Attachment a = attachmentOf(pass, i);
-        if (a.texture != nullptr && a.load == LoadAction::kClear && !((skip >> i) & 1))
-            clearStream(stream, *a.texture, c[i], clearFlushAt(table, i), a.level, a.slice, gen);
+        if (a.texture != nullptr && a.load == LoadAction::kClear && !((skip >> i) & 1)) {
+            // (a layered pass's other layers filled first, the last one's clear flushing them all)
+            for (uint32_t l = 1; i == 0 && l < pass.layers; l++) fillStream(stream, *a.texture, c[i], TILE6_LINEAR, a.level, a.slice + l - 1, gen);
+            clearStream(stream, *a.texture, c[i], clearFlushAt(table, i), a.level, a.slice + (i == 0 ? pass.layers - 1 : 0), gen);
+        }
     }
 }
 
@@ -1746,6 +1761,12 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     } else if (draw.instanceCount == 0) {
         return refuse(why, "a draw of 0 instances");
     }
+    if (draw.views == 0 || draw.views > pass.layers) {
+        return refuse(why, "a draw amplified to " + n(draw.views) + " views in a pass of " + n(pass.layers) + " layers: 1 to the layers, one a layer");
+    }
+    if (pass.layers != 1 && (pass.depth != nullptr || pass.stencil != nullptr || pass.resolve != nullptr)) {
+        return refuse(why, "a layered pass with a depth, stencil or resolve attachment: not served yet");
+    }
     if (draw.visibilityMode > 2) {
         return refuse(why, "visibility result mode " + n(draw.visibilityMode) + ": MTLVisibilityResultMode is Disabled (0), Boolean (1) or Counting (2)");
     }
@@ -1860,6 +1881,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                                                   named == attachmentOf(pass, 0).texture ? attachmentOf(pass, 0).slice : 0);
         if (mrts[i].srgb && fs.colorRegid[i] != kRegidNone) srgbMask |= 1u << i;
     }
+    // a layered pass: the layers a slice apart (fd6_layout's layer_size, turnip's RB_MRT_ARRAY_PITCH)
+    if (pass.layers != 1 && pass.color0 != nullptr) mrts[0].arrayPitch = rbMrtArrayPitch(uint32_t(pass.color0->sliceBytes()));
     // each attachment's bin in a pass drawn in tiles
     for (uint32_t i = 0; gmem != nullptr && i < numRt; i++) {
         if (attachmentOf(pass, i).texture != nullptr) mrts[i].baseGmem = gmem->base[i];
@@ -1961,7 +1984,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(sMrt, REG_A6XX_RB_DITHER_CNTL, 0);
         reg(sMrt, REG_A6XX_RB_SRGB_CNTL, srgbMask);
         reg(sMrt, REG_A6XX_SP_SRGB_CNTL, srgbMask);
-        reg(sMrt, REG_A6XX_GRAS_MAX_LAYER_INDEX, 0);
+        reg(sMrt, REG_A6XX_GRAS_MAX_LAYER_INDEX, pass.layers - 1);   // GRAS_CL_ARRAY_SIZE: turnip's layers - 1
     }
     // 6. one sample (tu6_emit_msaa, tu_cmd_buffer.cc:892-910; fd6 emit_msaa, fd6_gmem.cc:1037-1061): RAS_MSAA_CNTL 0 and
     // DEST_MSAA_CNTL MSAA_DISABLE in the three blocks, the sample-location configs 0 (fd6_context.cc:300-306),
@@ -2141,8 +2164,19 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // each used fetch by Metal buffer index (BASE, SIZE to the bound end, STRIDE); the 32 fetch sizes were zeroed at the
     // batch start, so an unused fetch reads nothing (fd6_emit.cc:1056-1059).
     if (o.vfd) {
-        reg(stream, REG_A6XX_PC_MULTIVIEW_CNTL, 0);
-        reg(stream, REG_A6XX_VFD_MULTIVIEW_CNTL, 0);
+        // multiview (Draw::views): ENABLE, DISABLEMULTIPOS (one position, the VS run once per view) and VIEWS, as
+        // tu6_emit_vs writes them for a view mask of VIEWS bits; the A7XX VPC copy and the view masks beside them
+        const uint32_t stereo = draw.views > 1 ? A6XX_PC_MULTIVIEW_CNTL_ENABLE | A6XX_PC_MULTIVIEW_CNTL_DISABLEMULTIPOS |
+                                                     ((draw.views << A6XX_PC_MULTIVIEW_CNTL_VIEWS__SHIFT) & A6XX_PC_MULTIVIEW_CNTL_VIEWS__MASK)
+                                               : 0u;
+        const uint32_t viewMask = (1u << draw.views) - 1;
+        reg(stream, REG_A6XX_PC_MULTIVIEW_CNTL, stereo);
+        reg(stream, REG_A6XX_VFD_MULTIVIEW_CNTL, stereo);
+        if (a7) {
+            if (draw.views > 1) reg(stream, a7xx::REG_PC_STEREO_RENDERING_VIEWMASK, viewMask);
+            reg(stream, a7xx::REG_VPC_STEREO_RENDERING_CNTL, stereo);
+            reg(stream, a7xx::REG_VPC_STEREO_RENDERING_VIEWMASK, viewMask);
+        }
         regs(stream, REG_A6XX_VFD_CONTROL_0,
              {A6XX_VFD_CONTROL_0_FETCH_CNT(fetch.count) | A6XX_VFD_CONTROL_0_DECODE_CNT(fetch.count),
               vfdControl1(vs.vertexIdRegid, vs.instanceIdRegid, kRegidNone, kRegidNone), vfdControl2None(), vfdControl3None(), vfdControl4None(),
@@ -2301,7 +2335,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // first vertex provokes, no restart)
     if (o.rast) {
         reg(stream, REG_A6XX_GRAS_CL_CNTL, grasClCntl());
-        reg(stream, REG_A6XX_GRAS_SU_CNTL, grasSuCntl(draw.cullMode == 1, draw.cullMode == 2, draw.winding == 0));
+        // (an amplified draw: MULTIVIEW_ENABLE and RENDERTARGETINDEXINCR, the view added to the layer -- tu6_emit_rast's
+        // multiview; on gen3 parts the second is what turns multiview on, a6xx.xml says)
+        reg(stream, REG_A6XX_GRAS_SU_CNTL, grasSuCntl(draw.cullMode == 1, draw.cullMode == 2, draw.winding == 0) |
+                                               (draw.views > 1 ? A6XX_GRAS_SU_CNTL_MULTIVIEW_ENABLE | A6XX_GRAS_SU_CNTL_RENDERTARGETINDEXINCR : 0u));
         reg(stream, REG_A6XX_VPC_POLYGON_MODE, A6XX_VPC_POLYGON_MODE_MODE(POLYMODE6_TRIANGLES));
         // PC_POLYGON_MODE is PC_DGEN_RAST_CNTL on A7XX (the same MODE bits); PC_RASTER_CNTL and the RB_UNKNOWN_8A*
         // writes do not exist there and are skipped, as turnip's A7XX rasterizer state has none of them
@@ -2787,6 +2824,7 @@ bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw
         }
     }
     if (draw.visibilityMode != 0) return refuse(why, "a visibility result: the tiles would count each sample once a tile");
+    if (pass.layers != 1 || draw.views != 1) return refuse(why, "a layered pass or an amplified draw: its bins are not planned per layer");
     for (const Bindings* b : {&vsBindings, &fsBindings}) {
         for (const Texture* t : b->textures) {
             // (a draw sampling what the pass draws into reads memory, which in GMEM holds the target as it was before the pass)
@@ -3864,6 +3902,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     // (the same level and slice of each: a draw into another face of the cube, or another layer of the depth array, is
     // another pass, whose attachments are other memory)
     bool joins = open_ != nullptr && open_->pass.color0 == pass.color0 && open_->pass.level == pass.level && open_->pass.slice == pass.slice &&
+                 open_->pass.layers == pass.layers &&
                  open_->pass.depth == pass.depth && open_->pass.depthLevel == pass.depthLevel && open_->pass.depthSlice == pass.depthSlice &&
                  open_->pass.stencil == pass.stencil && !(pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear) &&
                  pass.load != LoadAction::kClear &&
