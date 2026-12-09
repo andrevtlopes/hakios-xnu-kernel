@@ -44,6 +44,7 @@ pm4::Header readHeader(uint32_t w) {
 // whether this fake is an A7XX part (setChipId): the checks below then read the A7XX spellings of the registers
 // and events (a7xx.hpp), as the hardware does
 bool isA7xx(uint32_t chipId) { return a7xx::generationOf(chipId) >= 7; }
+constexpr uint64_t kA7xxGmemBase = 0x1000000;
 
 std::string text(const char* format, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0) {
     char buffer[160];
@@ -610,7 +611,8 @@ bool FakeGpu::check2d(const uint32_t* d, const char* what, uint32_t i, bool samp
             return false;
         }
         const uint64_t cache = ccuColorOffset(reg(isA7xx(chipId_) ? a7xx::REG_RB_CCU_CACHE_CNTL : REG_A6XX_RB_CCU_CNTL), chipId_);
-        if (pitch != uint64_t(binW) * bpp || base + uint64_t(binW) * binH * bpp > cache ||
+        const uint64_t aperture = isA7xx(chipId_) ? kA7xxGmemBase : 0;
+        if (pitch != uint64_t(binW) * bpp || base < aperture || base - aperture + uint64_t(binW) * binH * bpp > cache ||
             fieldOf(d[2], A6XX_TEX_CONST_2_TYPE__MASK, A6XX_TEX_CONST_2_TYPE__SHIFT) != A6XX_TEX_2D ||
             fieldOf(d[5], A6XX_TEX_CONST_5_DEPTH__MASK, A6XX_TEX_CONST_5_DEPTH__SHIFT) != 1) {
             fault(who + text(": a GMEM read of pitch %llu at %#llx: ", pitch, base) + text("not the %llu-pixel bin's rows, ", binW) +
@@ -1972,7 +1974,15 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             const uint64_t width = (br & 0x3fff) + 1, rows = ((br >> 16 & 0x3fff) + 1 + 15) / 16 * 16;
             // (a multisample one holds the draw's sample count of 4-byte depths a texel: fdl6's cpp 4 * samples, its pitch a
             // multiple of 64 such texels)
-            if (base % 4096 != 0 || pitch % (256 * d.samples) != 0 || pitch < width * 4 * d.samples || at(base, rows * pitch) == nullptr) {
+            const uint64_t binBase = reg(REG_A6XX_RB_DEPTH_BUFFER_INFO + 5);
+            if (inTile_ && isA7xx(chipId_)) {
+                const uint64_t cache = ccuColorOffset(reg(a7xx::REG_RB_CCU_CACHE_CNTL), chipId_);
+                const uint32_t align = std::max(8u, 4 * d.samples) * a7xx::kTileAlignW * a7xx::kTileAlignH;
+                if (binBase % align != 0 || binBase + uint64_t(binW) * binH * 4 * d.samples > cache) {
+                    fault("A7XX depth bin is misaligned or extends beyond GMEM's color cache boundary");
+                    return false;
+                }
+            } else if (base % 4096 != 0 || pitch % (256 * d.samples) != 0 || pitch < width * 4 * d.samples || at(base, rows * pitch) == nullptr) {
                 fault(text("the depth buffer at %#llx with a pitch of %llu bytes, ", base, pitch) + text("%llu rows, ", rows) +
                       text("%llu sample(s): not 4096-aligned, not a multiple of 256 a sample, narrower than the window, or outside every buffer", d.samples));
                 return false;
@@ -2985,7 +2995,7 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
         case kParamChipId: p->value = chipId_ | kSpeedBin << 32; return 0;
         case kParamMaxFreq: p->value = kMaxFrequencyHz; return 0;
         case kParamTimestamp: p->value = uint64_t(nowNs()); return 0;
-        case kParamGmemBase: p->value = 0; return 0;
+        case kParamGmemBase: p->value = isA7xx(chipId_) ? kA7xxGmemBase : 0; return 0;
         case kParamPriorities: p->value = 1; return 0;
         case kParamPpPgtable: p->value = 0; return 0;
         case kParamFaults: p->value = stats_.recoveries; return 0;

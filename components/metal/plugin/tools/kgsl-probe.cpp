@@ -31,6 +31,9 @@
 //   gmem     tiled rendering: a 1920x1080 RGBA8 pass cleared green with tri_color's triangle drawn, once in GMEM (the
 //            clear and the draw in each of the 740's 2x2 bins, loaded nothing, stored) and once in sysmem: the two
 //            pictures byte for byte the same, the first counted as one GMEM pass of 4 tiles
+//   binning matches the four-tile clear and load passes against sysmem with visibility streams enabled
+//   gmem-z   compares tiled depth testing and 2x/4x resolves against sysmem
+//   gmem-fb  checks two dependent framebuffer fetches across multiple tiles
 //   tex      the whole 64x64 quad (six vertices) with tri_tex's FS sampling a 4x4 texture nearest/clamp at tri_color's
 //            varying: every pixel must be one of the 16 texels, and exactly the ten reachable ones must be seen (the FS prefetch and the
 //            texture and sampler state on this GPU)
@@ -53,6 +56,9 @@
 #include "../tests/fixtures/fill_id.hpp"
 #include "../tests/fixtures/tri_color_fs_air.hpp"
 #include "../tests/fixtures/tri_color_vs_air.hpp"
+#include "../tests/fixtures/tri_fb_fs_air.hpp"
+#include "../tests/fixtures/tri_flat_fs_air.hpp"
+#include "../tests/fixtures/tri_flat_vs_air.hpp"
 #include "../tests/fixtures/tri_tex_fs_air.hpp"
 #include "../tests/fixtures/tri_amp_vs_air.hpp"
 #include "../tests/fixtures/tri_amp_fs_air.hpp"
@@ -821,6 +827,132 @@ bool gmemRun(Gpu& gpu, bool binning) {
 bool gmemStage(Gpu& gpu) { return gmemRun(gpu, false); }
 bool binningStage(Gpu& gpu) { return gmemRun(gpu, true); }
 
+bool gmemDepthRun(Gpu& gpu, uint32_t samples) {
+    const char* stage = "gmem-z";
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    if (!queue) return fail(stage, why);
+    TextureDesc desc;
+    desc.width = 768;
+    desc.height = 512;
+    desc.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto output = Texture::make(gpu, desc, &why);
+    auto reference = Texture::make(gpu, desc, &why);
+    if (samples > 1) desc.type = TextureType::k2DMultisample;
+    desc.samples = samples;
+    auto color = samples > 1 ? Texture::make(gpu, desc, &why) : nullptr;
+    desc.format = PixelFormat::kDepth32Float;
+    auto depth = Texture::make(gpu, desc, &why);
+    if (!output || !reference || !depth || (samples > 1 && !color)) return fail(stage, why);
+    Program first{kernels::tri_color_vs_air, kernels::tri_color_fs_air, Linkage{}, "tri_color"};
+    Program second{kernels::tri_flat_vs_air, kernels::tri_flat_fs_air, Linkage{}, "tri_flat"};
+    first.samples = second.samples = samples;
+    for (bool tiled : {false, true}) {
+        RenderPass pass;
+        const Texture* target = tiled ? output.get() : reference.get();
+        pass.color0 = samples > 1 ? color.get() : target;
+        if (samples > 1) {
+            pass.resolve = target;
+            pass.store = StoreAction::kDontCare;
+        }
+        pass.load = LoadAction::kClear;
+        pass.clearColor[3] = 1.0;
+        pass.depth = depth.get();
+        pass.depthLoad = LoadAction::kClear;
+        pass.depthStore = StoreAction::kDontCare;
+        pass.clearDepth = 1.0;
+        Draw draw;
+        draw.vertexCount = 3;
+        draw.viewport = Viewport{0, 0, double(desc.width), double(desc.height), 0, 1};
+        draw.depth = DepthState{1, true};
+        auto cb = queue->commandBuffer();
+        cb->setGmem(tiled);
+        if (!cb->draw(first, pass, draw, Bindings{}, Bindings{})) return fail(stage, cb->error());
+        pass.load = pass.depthLoad = LoadAction::kLoad;
+        if (!cb->draw(second, pass, draw, Bindings{}, Bindings{})) return fail(stage, cb->error());
+        cb->commit();
+        cb->waitUntilCompleted();
+        if (cb->status() != CommandBuffer::kCompleted) return fail(stage, cb->error());
+        if (cb->counts().passes != 1 || cb->counts().gmemPasses != uint32_t(tiled)) return fail(stage, "unexpected pass count: " + cb->gmemRefusal());
+        if (tiled && cb->counts().tiles < 2) return fail(stage, "expected a multi-tile depth pass");
+    }
+    uint32_t different = 0, colorful = 0, tiledColorful = 0, rejectedColor = 0;
+    char detail[120] = {};
+    const uint8_t flat[] = {0x20, 0x40, 0x80, 0xff};
+    for (uint32_t y = 0; y < desc.height; y++) {
+        const auto* a = static_cast<const uint8_t*>(output->contents()) + y * output->bytesPerRow();
+        const auto* b = static_cast<const uint8_t*>(reference->contents()) + y * reference->bytesPerRow();
+        for (uint32_t x = 0; x < desc.width; x++, a += 4, b += 4) {
+            if (std::abs(int(a[0]) - b[0]) > 1 || std::abs(int(a[1]) - b[1]) > 1 || std::abs(int(a[2]) - b[2]) > 1 || a[3] != b[3]) {
+                if (different++ == 0) snprintf(detail, sizeof detail, "first mismatch at (%u,%u): %02x%02x%02x%02x vs %02x%02x%02x%02x",
+                                               x, y, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+            }
+            if (b[0] || b[1] || b[2]) colorful++;
+            if (a[0] || a[1] || a[2]) tiledColorful++;
+            if (memcmp(b, flat, 4) == 0) rejectedColor++;
+        }
+    }
+    if (different != 0 || colorful == 0 || rejectedColor != 0) {
+        return fail(stage, std::to_string(samples) + "x: " + std::to_string(different) + " pixels differ, " +
+                               std::to_string(tiledColorful) + "/" + std::to_string(colorful) + " pixels drawn, " +
+                               std::to_string(rejectedColor) + " reference pixels of the rejected draw's color. " + detail);
+    }
+    printf("%-8s ok %ux depth test and color store match sysmem (%u drawn)\n", stage, samples, colorful);
+    return true;
+}
+
+bool gmemDepthStage(Gpu& gpu) {
+    bool ok = true;
+    for (uint32_t samples : {1u, 2u, 4u}) ok = gmemDepthRun(gpu, samples) && ok;
+    return ok;
+}
+
+bool gmemFetchStage(Gpu& gpu) {
+    const char* stage = "gmem-fb";
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    if (!queue) return fail(stage, why);
+    TextureDesc desc;
+    desc.width = desc.height = 1024;
+    desc.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto color = Texture::make(gpu, desc, &why);
+    if (!color) return fail(stage, why);
+    RenderPass pass;
+    pass.color0 = color.get();
+    pass.load = LoadAction::kClear;
+    pass.clearColor[0] = 0.25;
+    pass.clearColor[1] = 0.5;
+    pass.clearColor[2] = 0.75;
+    pass.clearColor[3] = 1.0;
+    Draw draw;
+    draw.vertexCount = 6;
+    draw.viewport = Viewport{0, 0, double(desc.width), double(desc.height), 0, 1};
+    const Program p{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    auto cb = queue->commandBuffer();
+    cb->setGmem(true);
+    if (!cb->draw(p, pass, draw, Bindings{}, Bindings{})) return fail(stage, cb->error());
+    pass.load = LoadAction::kLoad;
+    if (!cb->draw(p, pass, draw, Bindings{}, Bindings{})) return fail(stage, cb->error());
+    cb->commit();
+    cb->waitUntilCompleted();
+    if (cb->status() != CommandBuffer::kCompleted) return fail(stage, cb->error());
+    if (cb->counts().gmemPasses != 1 || cb->counts().passes != 1 || cb->counts().tiles < 2) return fail(stage, "expected one multi-tile GMEM pass");
+    const uint8_t expected[] = {0xbf, 0x40, 0x80, 0xff};
+    for (uint32_t y = 0; y < desc.height; y++) {
+        const auto* row = static_cast<const uint8_t*>(color->contents()) + y * color->bytesPerRow();
+        for (uint32_t x = 0; x < desc.width; x++) {
+            const uint8_t* pixel = row + 4 * x;
+            if (memcmp(pixel, expected, 4) != 0) {
+                char message[100];
+                snprintf(message, sizeof message, "pixel (%u,%u) is %02x%02x%02x%02x, expected bf4080ff", x, y, pixel[0], pixel[1], pixel[2], pixel[3]);
+                return fail(stage, message);
+            }
+        }
+    }
+    printf("%-8s ok two dependent fetches across %u tiles\n", stage, cb->counts().tiles);
+    return true;
+}
+
 bool texStage(Gpu& gpu) {
     std::string why;
     auto queue = CommandQueue::make(gpu, &why);
@@ -908,7 +1040,7 @@ int main(int argc, char** argv) {
     }
     Gpu gpu(std::move(t));
     struct Stage { const char* name; bool (*fn)(Gpu&); };
-    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage}, {"views", viewsStage}, {"amp", ampStage}, {"ampfs", ampFsStage}, {"zviews", zViewsStage}, {"gmem", gmemStage}, {"binning", binningStage}};
+    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage}, {"views", viewsStage}, {"amp", ampStage}, {"ampfs", ampFsStage}, {"zviews", zViewsStage}, {"gmem", gmemStage}, {"binning", binningStage}, {"gmem-z", gmemDepthStage}, {"gmem-fb", gmemFetchStage}};
     std::vector<const Stage*> chosen;
     for (int i = 1; i < argc; i++) {
         for (const Stage& s : stages) if (!strcmp(argv[i], s.name)) chosen.push_back(&s);

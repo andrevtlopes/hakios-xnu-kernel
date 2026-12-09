@@ -152,7 +152,14 @@ cleans UCHE before the tile commands consume the visibility streams. The bin pre
 after a context switch at a tile boundary. The Quest's `binning` stage compares both a clear pass and a load pass
 in four binned tiles against sysmem at 1920×1080.
 
-Next: depth, MSAA resolve and framebuffer fetch in A7XX GMEM, then stencil in a layered pass.
+GMEM depth and color share the 740's interleaved memory. The allocation unit starts at 24 KiB
+(96 × 32 × 8 bytes) and increases with the sample footprint. The probe checks depth clears and
+tests whose depth is discarded at pass end, plus uncompressed 8-bit UNORM color resolves.
+Framebuffer fetch uses the GMEM aperture reported by KGSL and A7XX's texture-cache invalidate
+event. The probe rotates each pixel's color twice to check that a fetch sees the preceding draw
+across tile boundaries.
+
+Next: stencil in a layered pass.
 
 ## Bring-up
 

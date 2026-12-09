@@ -574,6 +574,8 @@ struct GmemPlan {
     // are a6xx.hpp's (the 7c3's 512 KiB); the 740's 3 MiB below a colour cache of 6 x 64 KiB / 8 (a7xx.hpp), bins
     // 96 x 32 aligned -- 96 is no power of two -- up to 1728 x 1728
     uint32_t top = 491520, alignW = 32, alignH = 16, maxW = 1024, maxH = 1008;   // (a6xx.hpp's, static_assert in render.cpp)
+    uint32_t baseAlign = 0x4000;
+    uint64_t gpuBase = 0;  // GMEM aperture for TP descriptors. RB and blit registers use offsets.
     uint32_t tiles() const { return cols * rows; }
 };
 // whether PASS can be drawn in GMEM and how: its colour attachments the window's size, linear, 4 or 8 bytes a pixel, of

@@ -759,7 +759,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
             if (gmem != nullptr) {
                 // In a tile the attachment is its bin in GMEM, which the fetch reads where the draws before it in the
                 // tile left it (tu_emit_input_attachments' patch for GMEM): GMEM's layout, the bin's width a row, the bin
-                // at GMEM's base (0 on this chip: the kernel's GMEM_BASE, as Linux answers for the A650 family) plus the
+                // at the GPU's GMEM aperture (zero on the A6XX path here) plus the
                 // attachment's place; the TP takes the tile's corner off the coordinates (SP_TP_WINDOW_OFFSET). No
                 // swap: GMEM holds the components in the RB's order, and the store puts the swap back.
                 // A multisample one keeps its descriptor's sample count, its row the bin's width of all its samples
@@ -768,8 +768,9 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
                 d.dword[0] |= A6XX_TEX_CONST_0_TILE_MODE(TILE6_2);
                 d.dword[2] = A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(gmem->binW * a.texture->info().bytesPerPixel * a.texture->samples());
                 d.dword[3] = 0;
-                d.dword[4] = gmem->base[kt.fbTarget - 1u];
-                d.dword[5] &= A6XX_TEX_CONST_5_DEPTH__MASK;
+                const uint64_t address = gmem->gpuBase + gmem->base[kt.fbTarget - 1u];
+                d.dword[4] = uint32_t(address);
+                d.dword[5] = (d.dword[5] & A6XX_TEX_CONST_5_DEPTH__MASK) | A6XX_TEX_CONST_5_BASE_HI(uint32_t(address >> 32));
                 for (uint32_t w = 6; w < 16; w++) d.dword[w] = 0;
             }
             memcpy(out->texWords[t], d.dword, sizeof d.dword);
@@ -1953,7 +1954,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // well, 17.57 without, its paths the same to the pixel, metal_gmem_cycle=0,1024@20, logs/085911-run.log)
     if (barrier && gmem != nullptr) {
         if (!o.fbReadBarrierLight) stream.waitForIdle();
-        event(stream, CACHE_INVALIDATE);
+        eventFor(stream, o.gen, CACHE_INVALIDATE);
         stream.waitForIdle();
     }
     if (barrier && gmem == nullptr) {
@@ -2651,8 +2652,8 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
     // (the depth's 4 bytes a sample and the stencil's 1, after the colours, shared out by bytes as they are)
     const uint32_t depthBpp = pass.depth != nullptr ? 4 * S : 0, stencilBpp = pass.stencil != nullptr ? S : 0;
     bytes += depthBpp + stencilBpp;
-    // GMEM below the colour cache in shares by bytes a pixel, each 16 KiB aligned (bins of whole 32 x 16 granules fit
-    // their share whatever the bins' shape), among the likely attachments; an unlikely one has none (its base 0, inside
+    // GMEM below the colour cache in shares by bytes a pixel, aligned to each generation's allocation unit,
+    // among the likely attachments; an unlikely one has none (its base 0, inside
     // the bins: a stray write there would show, not hang the colour cache above them)
     GmemPlan p;
     if (gen >= 7) {
@@ -2661,8 +2662,19 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
         p.alignH = a7xx::kTileAlignH;
         p.maxW = a7xx::kTileMaxW;
         p.maxH = a7xx::kTileMaxH;
+        // The 740 interleaves GMEM across six CCUs. Use Turnip's allocation unit,
+        // rounded to the largest attachment's tile footprint for multisample bins.
+        uint32_t blockCpp = std::max(8u, depthBpp);
+        for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+            const Attachment a = attachmentOf(pass, i);
+            if (a.texture != nullptr) blockCpp = std::max(blockCpp, a.texture->info().bytesPerPixel * S);
+        }
+        p.baseAlign = blockCpp * p.alignW * p.alignH;
     }
     p.samples = S;
+    auto boundary = [&](uint32_t bppBefore) {
+        return uint32_t(uint64_t(p.top) * bppBefore / bytes / p.baseAlign) * p.baseAlign;
+    };
     uint32_t before = 0;
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         const Attachment a = attachmentOf(pass, i);
@@ -2672,21 +2684,21 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
             p.unplanned |= 1u << i;
             continue;
         }
-        p.base[i] = uint32_t(uint64_t(p.top) * before / bytes) & ~0x3fffu;
+        p.base[i] = boundary(before);
         before += p.bpp[i];
-        p.room[i] = (uint32_t(uint64_t(p.top) * before / bytes) & ~0x3fffu) - p.base[i];
+        p.room[i] = boundary(before) - p.base[i];
     }
     if (depthBpp != 0) {
         p.depthBpp = depthBpp;
-        p.depthBase = uint32_t(uint64_t(p.top) * before / bytes) & ~0x3fffu;
+        p.depthBase = boundary(before);
         before += depthBpp;
-        p.depthRoom = (uint32_t(uint64_t(p.top) * before / bytes) & ~0x3fffu) - p.depthBase;
+        p.depthRoom = boundary(before) - p.depthBase;
     }
     if (stencilBpp != 0) {
         p.stencilBpp = stencilBpp;
-        p.stencilBase = uint32_t(uint64_t(p.top) * before / bytes) & ~0x3fffu;
+        p.stencilBase = boundary(before);
         before += stencilBpp;
-        p.stencilRoom = (uint32_t(uint64_t(p.top) * before / bytes) & ~0x3fffu) - p.stencilBase;
+        p.stencilRoom = boundary(before) - p.stencilBase;
     }
     const uint32_t whole[4] = {0, 0, W - 1, H - 1};
     p.square = square;
@@ -2755,7 +2767,7 @@ bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
 }
 
 bool gmemShare(GmemPlan* plan, uint32_t touched) {
-    const uint32_t top = plan->top & ~0x3fffu;
+    const uint32_t top = plan->top / plan->baseAlign * plan->baseAlign;
     bool changed = false;
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         if (plan->bpp[i] == 0) continue;
@@ -3229,7 +3241,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             pm4::Stream& into = conditional && o.gmemCondDraws ? drawn : stream;
             if (fetch) {
                 into.waitForIdle();
-                event(into, CACHE_INVALIDATE);
+                eventFor(into, o.gen, CACHE_INVALIDATE);
             }
             if (o.gmemGrouped && !o.gmemGroupedNoCtrlReset) reg(stream, REG_A6XX_SP_FS_CTRL_REG0, 0);
             // (an IB2: the draws' words once in memory, not once a tile in the stream; IB2s, past what one IB_SIZE counts)
@@ -4069,16 +4081,18 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     // GMEM is decided as a pass opens, before its first draw is encoded (a draw in a tile is encoded for the tile:
     // encodeInPass). A draw a tile cannot replay ends a GMEM pass and opens a sysmem one of its own.
     std::string gmemWhy;
-    // (A7XX, the first step of its GMEM port: single-sample colour attachments alone, none compressed, no depth or stencil,
-    // no resolve or framebuffer fetch)
     auto a7Tileable = [&]() {
         if (options.gen < 7) return true;
-        if (program.fs.fbRead) return false;
-        if (pass.depth != nullptr || pass.stencil != nullptr) return false;
+        if (program.fs.fbRead && !queue_.gmemBaseKnown_) {
+            gmemWhy = "framebuffer fetch requires the GMEM aperture address";
+            return false;
+        }
+        if (pass.stencil != nullptr) return false;
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const render::Attachment a = render::attachmentOf(pass, i);
             if (a.texture == nullptr) continue;
-            if (a.resolve != nullptr || a.texture->samples() != 1 || a.texture->compressed()) return false;
+            if (a.texture->compressed() || (a.resolve != nullptr && a.resolve->compressed())) return false;
+            if (a.resolve != nullptr && (a.texture->info().fmt6 != a6xx::FMT6_8_8_8_8_UNORM || a.texture->info().srgb)) return false;
         }
         return true;
     };
@@ -4188,6 +4202,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             std::string unused;
             if ((attached & ~likely) != 0 && render::gmemPlan(pass, &narrow, &unused, likely, (gmemOff_ & kGmemSquareBins) != 0, options.gen)) plan = narrow;
         }
+        if (options.gen >= 7) plan.gpuBase = queue_.gmemBase_;
     }
     Piece passTable;
     pm4::Stream head, headSys;

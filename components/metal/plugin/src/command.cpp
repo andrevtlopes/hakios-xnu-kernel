@@ -716,6 +716,7 @@ std::shared_ptr<CommandQueue> CommandQueue::make(Gpu& gpu, std::string* why) {
         return nullptr;
     }
     std::shared_ptr<CommandQueue> q(new CommandQueue(gpu, id));
+    if (gpu.generation() >= 7) q->gmemBaseKnown_ = gpu.param(kParamGmemBase, &q->gmemBase_) == 0;
     q->thread_ = std::thread([p = q.get(), orphaned = q->orphaned_] { p->waiter(orphaned); });
     return q;
 }

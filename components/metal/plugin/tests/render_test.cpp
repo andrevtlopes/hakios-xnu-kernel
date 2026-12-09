@@ -7583,6 +7583,53 @@ TEST(a_pass_on_the_740_is_drawn_in_gmem_as_in_sysmem) {
     CHECK_EQ(a7xx::rbCcuCacheCntlGmem(), (1u << 2) | (3u << 21) | (0xf4u << 23));
 }
 
+TEST(the_740_draws_depth_and_resolves_msaa_in_gmem) {
+    Rig r(0x43050b00);
+    auto ms = msTarget(r);
+    auto depth = msDepth(r, 4, PixelFormat::kDepth32Float);
+    auto out = target(r);
+    if (!ms || !depth || !out) return;
+    RenderPass pass = msPass(*ms, *depth, *out);
+    pass.stencil = nullptr;
+    Program p = flatProgram();
+    p.samples = 4;
+    Draw d = wholeDraw(3);
+    d.depth = DepthState{1, true};
+    auto cb = r.queue->commandBuffer();
+    cb->setGmem(true);
+    CHECK(cb->draw(p, pass, d, Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    CHECK_EQ(cb->counts().gmemPasses, 1u);
+    CHECK_EQ(r.fake->stats().tileClears, 2u);
+    CHECK_EQ(r.fake->stats().tileStores, 1u);
+    CHECK_EQ(pixelsNot(*out, 0xffbf8040u), 0u);
+}
+
+TEST(the_740_fetches_color_through_the_gmem_aperture) {
+    Rig r(0x43050b00);
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.load = LoadAction::kClear;
+    pass.clearColor[0] = 0.25;
+    pass.clearColor[1] = 0.5;
+    pass.clearColor[2] = 0.75;
+    pass.clearColor[3] = 1.0;
+    const Program p{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    auto cb = r.queue->commandBuffer();
+    cb->setGmem(true);
+    CHECK(cb->draw(p, pass, wholeDraw(3), Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    CHECK_EQ(cb->counts().gmemPasses, 1u);
+    CHECK_EQ(r.fake->stats().tileStores, 1u);
+}
+
 TEST(a_layered_clear_fills_every_layer) {
     Rig r(0x43050b00);
     auto t = arrayTarget(r, 2);

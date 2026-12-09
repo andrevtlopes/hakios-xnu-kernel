@@ -576,6 +576,8 @@ private:
 
     Gpu::QueueHold hold_;   // first: let go after every other member, the last of them to touch the Gpu
     Gpu& gpu_;
+    uint64_t gmemBase_ = 0;
+    bool gmemBaseKnown_ = false;
     std::shared_ptr<Texture> null_;   // (under lock_) nullTexture's
     std::shared_ptr<Buffer> vsc_;     // (under lock_) vscBuffer's
     // (under poolLock_, a lock of its own: a command buffer gives its stamps back as it is destroyed, which can be under
