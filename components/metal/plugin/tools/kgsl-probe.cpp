@@ -287,6 +287,37 @@ bool drawStage(Gpu& gpu) {
     if (drawn == 0) {
         return fail("draw", "every pixel is still the clear colour (the triangle did not land)");
     }
+    // the target as a 24-bit BMP beside the binary, for pulling back and looking at (rows bottom-up, BGR)
+    {
+        FILE* f = fopen("/data/local/tmp/hakios-metal/draw.bmp", "wb");
+        if (f != nullptr) {
+            const uint32_t rowBytes = 64 * 3, imageBytes = rowBytes * 64;
+            uint8_t header[54] = {};
+            header[0] = 'B';
+            header[1] = 'M';
+            uint32_t total = 54 + imageBytes;
+            memcpy(header + 2, &total, 4);
+            uint32_t offset = 54;
+            memcpy(header + 10, &offset, 4);
+            uint32_t infoSize = 40, width = 64, height = 64;
+            uint16_t planes = 1, bpp = 24;
+            memcpy(header + 14, &infoSize, 4);
+            memcpy(header + 18, &width, 4);
+            memcpy(header + 22, &height, 4);
+            memcpy(header + 26, &planes, 2);
+            memcpy(header + 28, &bpp, 2);
+            memcpy(header + 34, &imageBytes, 4);
+            fwrite(header, 1, sizeof header, f);
+            for (int y = 63; y >= 0; y--) {
+                for (uint32_t x = 0; x < 64; x++) {
+                    const uint8_t* px = pixelAt(*t, x, uint32_t(y));
+                    uint8_t bgr[3] = {px[2], px[1], px[0]};
+                    fwrite(bgr, 1, 3, f);
+                }
+            }
+            fclose(f);
+        }
+    }
     const uint8_t* centre = pixelAt(*t, 32, 32);
     printf("draw     ok tri_color sysmem over a clear, %u pixels drawn in (%u,%u)-(%u,%u), first %02x%02x%02x%02x centre %02x%02x%02x%02x, "
            "gen %u stream, %.3f ms on the GPU\n",
