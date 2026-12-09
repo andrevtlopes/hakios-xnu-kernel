@@ -1,0 +1,199 @@
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index a2d22da..253abc4 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -47,6 +47,55 @@ safe_ioctl(int fd, unsigned long request, void *arg)
+    return ret;
+ }
+ 
++/*
++ * IOCTL_KGSL_GPUMEM_ALLOC_ID, or the same allocation through IOCTL_KGSL_GPUOBJ_ALLOC where the kernel
++ * refuses the legacy call: Meta's Quest 3 kernel answers GPUMEM_ALLOC_ID with EACCES to every process while
++ * GPUOBJ_ALLOC (the same allocator underneath) works. The answer is put where GPUMEM_ALLOC_ID puts it.
++ */
++static int
++kgsl_alloc_id(int fd, struct kgsl_gpumem_alloc_id *req)
++{
++   int ret = safe_ioctl(fd, IOCTL_KGSL_GPUMEM_ALLOC_ID, req);
++   if (ret == 0 || (errno != EACCES && errno != EPERM))
++      return ret;
++
++   struct kgsl_gpuobj_alloc obj = {
++      .size = req->size,
++      .flags = req->flags,
++   };
++   ret = safe_ioctl(fd, IOCTL_KGSL_GPUOBJ_ALLOC, &obj);
++   if (ret)
++      return ret;
++
++   struct kgsl_gpuobj_info info = { .id = obj.id };
++   ret = safe_ioctl(fd, IOCTL_KGSL_GPUOBJ_INFO, &info);
++   if (ret) {
++      int saved = errno;
++      struct kgsl_gpuobj_free free_req = { .id = obj.id };
++      safe_ioctl(fd, IOCTL_KGSL_GPUOBJ_FREE, &free_req);
++      errno = saved;
++      return ret;
++   }
++   req->id = obj.id;
++   req->flags = (unsigned int) obj.flags;
++   req->size = (size_t) info.size;
++   req->mmapsize = (size_t) obj.mmapsize;
++   req->gpuaddr = (unsigned long) info.gpuaddr;
++   return 0;
++}
++
++/* IOCTL_KGSL_GPUMEM_FREE_ID, or IOCTL_KGSL_GPUOBJ_FREE where the kernel refuses the legacy call (as kgsl_alloc_id). */
++static int
++kgsl_free_id(int fd, unsigned int id)
++{
++   struct kgsl_gpumem_free_id req = { .id = id };
++   int ret = safe_ioctl(fd, IOCTL_KGSL_GPUMEM_FREE_ID, &req);
++   if (ret == 0 || (errno != EACCES && errno != EPERM))
++      return ret;
++   struct kgsl_gpuobj_free obj = { .id = id };
++   return safe_ioctl(fd, IOCTL_KGSL_GPUOBJ_FREE, &obj);
++}
++
+ static int
+ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+ {
+@@ -298,8 +347,7 @@ kgsl_bo_init(struct tu_device *dev,
+ 
+    int ret;
+ 
+-   ret = safe_ioctl(dev->physical_device->local_fd,
+-                    IOCTL_KGSL_GPUMEM_ALLOC_ID, &req);
++   ret = kgsl_alloc_id(dev->physical_device->local_fd, &req);
+    if (ret) {
+       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                        "GPUMEM_ALLOC_ID failed (%s)", strerror(errno));
+@@ -466,7 +514,7 @@ kgsl_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+    /* Tell sparse array that entry is free */
+    memset(bo, 0, sizeof(*bo));
+ 
+-   safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_GPUMEM_FREE_ID, &req);
++   kgsl_free_id(dev->physical_device->local_fd, req.id);
+ }
+ 
+ static VkResult
+@@ -521,15 +569,16 @@ kgsl_sparse_vma_init(struct tu_device *dev,
+       /* For some cursed reason, the ioctl doesn't return the GPU address so
+        * we have to query it.
+        */
+-      struct kgsl_gpumem_get_info info = {
++      struct kgsl_gpuobj_info info = {
+          .id = req.id,
+       };
+ 
++      /* (GPUOBJ_INFO rather than GPUMEM_GET_INFO, which the Quest 3's kernel refuses) */
+       ret = safe_ioctl(dev->physical_device->local_fd,
+-                       IOCTL_KGSL_GPUMEM_GET_INFO, &info);
++                       IOCTL_KGSL_GPUOBJ_INFO, &info);
+       if (ret) {
+          return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+-                          "GPUMEM_GET_INFO failed (%s)", strerror(errno));
++                          "GPUOBJ_INFO failed (%s)", strerror(errno));
+       }
+ 
+       bo->iova = info.gpuaddr;
+@@ -576,7 +625,7 @@ kgsl_is_memory_type_supported(int fd, uint32_t flags)
+       .size = 0x1000,
+    };
+ 
+-   int ret = safe_ioctl(fd, IOCTL_KGSL_GPUMEM_ALLOC_ID, &req_alloc);
++   int ret = kgsl_alloc_id(fd, &req_alloc);
+    if (ret) {
+       return false;
+    }
+@@ -588,9 +637,7 @@ kgsl_is_memory_type_supported(int fd, uint32_t flags)
+     */
+    bool supported = (req_alloc.flags & flags) == flags;
+ 
+-   struct kgsl_gpumem_free_id req_free = { .id = req_alloc.id };
+-
+-   safe_ioctl(fd, IOCTL_KGSL_GPUMEM_FREE_ID, &req_free);
++   kgsl_free_id(fd, req_alloc.id);
+ 
+    return supported;
+ }
+@@ -608,7 +655,6 @@ kgsl_is_virtual_bo_supported(int fd)
+    };
+    struct kgsl_gpumem_bind_range req_range = {};
+    struct kgsl_gpumem_bind_ranges req_ranges = {};
+-   struct kgsl_gpumem_free_id req_free_child = {};
+    struct kgsl_gpuobj_free req_free_parent = {};
+ 
+    int ret = safe_ioctl(fd, IOCTL_KGSL_GPUOBJ_ALLOC, &req_alloc_parent);
+@@ -616,7 +662,7 @@ kgsl_is_virtual_bo_supported(int fd)
+       return false;
+    }
+ 
+-   ret = safe_ioctl(fd, IOCTL_KGSL_GPUMEM_ALLOC_ID, &req_alloc_child);
++   ret = kgsl_alloc_id(fd, &req_alloc_child);
+    if (ret) {
+       goto free_parent;
+    }
+@@ -645,8 +691,7 @@ kgsl_is_virtual_bo_supported(int fd)
+    supported = true;
+ 
+ free_child:
+-   req_free_child = { .id = req_alloc_child.id };
+-   safe_ioctl(fd, IOCTL_KGSL_GPUMEM_FREE_ID, &req_free_child);
++   kgsl_free_id(fd, req_alloc_child.id);
+ 
+ free_parent:
+    req_free_parent = { .id = req_alloc_parent.id };
+@@ -778,6 +823,31 @@ get_relative_ms(uint64_t abs_timeout_ns)
+    return abs_timeout_ms - cur_time_ms;
+ }
+ 
++/* TU_KGSL_LOG=1: each GPU command's kgsl timestamp, and what the kernel says the GPU has retired, on stderr --
++ * evidence that the work reached the Adreno and finished there (HakiOS's Quest 3 bring-up). */
++static bool
++kgsl_log_enabled(void)
++{
++   static int on = -1;
++   if (on < 0)
++      on = debug_get_bool_option("TU_KGSL_LOG", false);
++   return on;
++}
++
++static void
++kgsl_log_retired(int fd, unsigned int context_id, const char *what, unsigned int timestamp)
++{
++   struct kgsl_cmdstream_readtimestamp_ctxtid rt = {
++      .context_id = context_id,
++      .type = KGSL_TIMESTAMP_RETIRED,
++   };
++   int ret = ioctl(fd, IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID, &rt);
++   if (ret)
++      fprintf(stderr, "TU kgsl: %s ctx %u ts %u\n", what, context_id, timestamp);
++   else
++      fprintf(stderr, "TU kgsl: %s ctx %u ts %u; retired %u\n", what, context_id, timestamp, rt.timestamp);
++}
++
+ /* safe_ioctl is not enough as restarted waits would not adjust the timeout
+  * which could lead to waiting substantially longer than requested
+  */
+@@ -808,6 +878,8 @@ wait_timestamp_safe(int fd,
+          assert(errno == ETIMEDOUT);
+          return VK_TIMEOUT;
+       } else {
++         if (kgsl_log_enabled())
++            kgsl_log_retired(fd, context_id, "waited", timestamp);
+          return VK_SUCCESS;
+       }
+    }
+@@ -1571,6 +1643,11 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+                        IOCTL_KGSL_GPU_COMMAND, &req);
+ 
+       timestamp = req.timestamp;
++      if (!ret && kgsl_log_enabled()) {
++         char what[48];
++         snprintf(what, sizeof what, "submitted %u command buffer(s),", req.numcmds);
++         kgsl_log_retired(queue->device->physical_device->local_fd, queue->msm_queue_id, what, timestamp);
++      }
+    } else {
+       /* kgsl doesn't support multiple bind commands at once */
+       uint32_t i = 0;

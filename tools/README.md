@@ -32,7 +32,7 @@ first lines; `make` lists the common ones.
 | `qupclocks.py` | The clocks of a serial engine, for `touch { }` of a board file, out of Linux's clock driver for the SoC. |
 | `recording.py` | A video of a screen recording the kernel's display driver left (`rec_secs=N`, `./bench recording`). |
 | `apfs/` | APFS on this machine, from the kernel's own sources: `mkapfs.py` makes images, `apfs-tool` reads and checks them, `mksparse.py` makes the sparse images `/dev/rsp0` stands for; their tests (`run-tests.sh`). |
-| `qemu/` | Helpers for a kernel in QEMU: `screendump.sh` (a picture of its screen), `touch.py` (a touch through QMP). |
+| `qemu/` | Helpers for a kernel in QEMU: `screendump.sh` (a picture of its screen), `touch.py` (a touch through QMP); `quest/`: QEMU on a Quest 3 with the Adreno as its GL (`mk-turnip.sh`, `run-adreno.sh`). |
 | `qemu-init/` | The program that is `/sbin/launchd` of `qemu-root.sh`'s root: says what the kernel says of itself, then a shell whose commands try the rest of the kernel. |
 | `sapd/` | The App Store's SAP (Mescal) signer for the phone: the service's source and `build-ios.sh`, which cross-builds it on Linux with ipatool's engine and Unicorn and gathers the Apple files it reads. [sapd/README.md](sapd/README.md) |
 
