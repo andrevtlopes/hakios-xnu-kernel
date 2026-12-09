@@ -185,6 +185,7 @@ static struct gpu_device gpu_dev;
 static bool gpu_ready;
 static struct gpu_device *gpu_driven;   /* the device set going: reset on the way back to the loader */
 static uint32_t gpu_hz = 30;
+static uint32_t gpu_test_3d;  /* virtio_gpu_test=1 runs one VirGL clear and readback at boot */
 
 static inline uint32_t
 reg_read(struct gpu_device *d, uint32_t reg)
@@ -286,7 +287,7 @@ gpu_attach(struct gpu_device *d, int slot)
 {
 	uint32_t lo, hi;
 
-	if (kmem_alloc(kernel_map, &d->page, OFFSET_RESPONSE + RESPONSE_MAX,
+	if (kmem_alloc(kernel_map, &d->page, OFFSET_RESPONSE + RESPONSE_MAX + (gpu_test_3d ? sizeof(uint32_t) : 0),
 	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		return false;
 	}
@@ -313,7 +314,7 @@ gpu_attach(struct gpu_device *d, int slot)
 	d->features = ((uint64_t)hi << 32) | lo;
 	/* 2D needs none of the low features; bit 32 is VIRTIO_F_VERSION_1 */
 	reg_write(d, VIRTIO_DRIVER_FEATURES_SEL, 0);
-	reg_write(d, VIRTIO_DRIVER_FEATURES, 0);
+	reg_write(d, VIRTIO_DRIVER_FEATURES, gpu_test_3d ? lo & (1u << VIRTIO_GPU_F_VIRGL) : 0);
 	reg_write(d, VIRTIO_DRIVER_FEATURES_SEL, 1);
 	reg_write(d, VIRTIO_DRIVER_FEATURES, 1);
 	reg_write(d, VIRTIO_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK);
@@ -371,6 +372,88 @@ gpu_describe(struct gpu_device *d)
 			    c->capset_max_version, c->capset_max_size);
 		}
 	}
+}
+
+/* The VirGL v1 context (the default context type when CONTEXT_INIT is not negotiated).
+ * IDs belong to this driver. The framebuffer has resource 1; the test uses resource 2.
+ * All payload words are little-endian, like the virtio-mmio transport on arm64. */
+#define TEST_CTX                        1
+#define TEST_RESOURCE                   2
+#define TEST_SURFACE                    1
+#define VIRGL_RGBA8_UNORM               67
+#define CMD_CTX_CREATE                  0x0200
+#define CMD_CTX_DESTROY                 0x0201
+#define CMD_CTX_ATTACH_RESOURCE         0x0202
+#define CMD_RESOURCE_CREATE_3D          0x0204
+#define CMD_TRANSFER_FROM_HOST_3D       0x0206
+#define CMD_SUBMIT_3D                   0x0207
+#define VIRGL_COMMAND(cmd, obj, words)  ((cmd) | ((obj) << 8) | ((words) << 16))
+
+static bool
+gpu_test_command(struct gpu_device *d, uint32_t type, uint32_t ctx, const void *body, size_t size)
+{
+	struct gpu_hdr *hdr = request(d, type, sizeof(*hdr) + size);
+	hdr->ctx_id = ctx;
+	if (size != 0) {
+		memcpy(hdr + 1, body, size);
+	}
+	if (type == CMD_TRANSFER_FROM_HOST_3D) {
+		hdr->flags = 1;  /* VIRTIO_GPU_FLAG_FENCE: wait for the host before reading the pixel */
+		hdr->fence_id = 1;
+	}
+	return gpu_command(d, sizeof(*hdr) + size, sizeof(*hdr)) == RESP_OK_NODATA;
+}
+
+static void
+gpu_test_readback(struct gpu_device *d)
+{
+	/* Reserve a separate word of guest memory for DMA, outside the queue and both command buffers. */
+	vm_offset_t backing = d->page + OFFSET_RESPONSE + RESPONSE_MAX;
+	volatile uint32_t *pixel = (volatile uint32_t *)backing;
+	uint64_t pa = kvtophys(backing);
+	struct { uint32_t name_len, context_init; char name[64]; } ctx = { 7, 0, "readback" };
+	/* resource, PIPE_TEXTURE_2D, format, PIPE_BIND_RENDER_TARGET, w/h/d, array size, mip/samples/flags/pad */
+	const uint32_t texture[] = { TEST_RESOURCE, 2, VIRGL_RGBA8_UNORM, 2, 1, 1, 1, 1, 0, 0, 0, 0 };
+	const uint32_t ref[] = { TEST_RESOURCE, 0 };
+	const uint32_t attach[] = { TEST_RESOURCE, 1, (uint32_t)pa, (uint32_t)(pa >> 32), 4, 0 };
+	/* box x/y/z/w/h/d, 64-bit backing offset, resource, level, stride and layer stride */
+	const uint32_t transfer[] = { 0, 0, 0, 1, 1, 1, 0, 0, TEST_RESOURCE, 0, 0, 0 };
+	const struct {
+		uint32_t size, padding;
+		uint32_t words[19];
+	} submit = { sizeof(submit.words), 0, {
+		VIRGL_COMMAND(1, 8, 5), TEST_SURFACE, TEST_RESOURCE, VIRGL_RGBA8_UNORM, 0, 0, /* CREATE_OBJECT SURFACE */
+		VIRGL_COMMAND(5, 0, 3), 1, 0, TEST_SURFACE, /* SET_FRAMEBUFFER_STATE */
+		VIRGL_COMMAND(7, 0, 8), 4, 0x3f800000, 0, 0x3f800000, 0x3f800000, 0, 0, 0 /* CLEAR color0 magenta */
+	} };
+	bool resource = false;
+	bool passed = false;
+
+	if (!(d->features & (1u << VIRTIO_GPU_F_VIRGL))) {
+		printf("virtio-gpu: readback skipped (device lacks VirGL)\n");
+		return;
+	}
+	*pixel = 0;
+	if (!gpu_test_command(d, CMD_CTX_CREATE, TEST_CTX, &ctx, sizeof(ctx))) {
+		goto done;
+	}
+	resource = gpu_test_command(d, CMD_RESOURCE_CREATE_3D, 0, texture, sizeof(texture));
+	if (resource &&
+	    gpu_test_command(d, CMD_RESOURCE_ATTACH_BACKING, 0, attach, sizeof(attach)) &&
+	    gpu_test_command(d, CMD_CTX_ATTACH_RESOURCE, TEST_CTX, ref, sizeof(ref)) &&
+	    gpu_test_command(d, CMD_SUBMIT_3D, TEST_CTX, &submit, sizeof(submit)) &&
+	    gpu_test_command(d, CMD_TRANSFER_FROM_HOST_3D, TEST_CTX, transfer, sizeof(transfer))) {
+		passed = *pixel == 0xffff00ff;
+	}
+	if (gpu_ready) {
+		(void)gpu_test_command(d, CMD_CTX_DESTROY, TEST_CTX, NULL, 0);
+	}
+	if (gpu_ready && resource) {
+		(void)gpu_test_command(d, CMD_RESOURCE_UNREF, 0, ref, sizeof(ref));
+	}
+done:
+	printf("virtio-gpu: VirGL readback %s (RGBA8 0x%08x, expected 0xffff00ff)\n",
+	    passed ? "passed" : "failed", *pixel);
 }
 
 /* The loader's framebuffer as resource FB_RESOURCE, shown on scanout 0 */
@@ -471,6 +554,7 @@ hakios_virtio_gpu_init(void)
 		printf("virtio-gpu: disabled: this board's board.dts lists no \"virtio\"\n");
 		return;
 	}
+	(void)PE_parse_boot_argn("virtio_gpu_test", &gpu_test_3d, sizeof(gpu_test_3d));
 	(void)PE_parse_boot_argn("virtio_gpu_hz", &gpu_hz, sizeof(gpu_hz));
 	if (gpu_hz == 0 || gpu_hz > 120) {
 		gpu_hz = 30;
@@ -495,6 +579,9 @@ hakios_virtio_gpu_init(void)
 		printf("virtio-gpu: in slot %d\n", slot);
 		lck_mtx_lock(&d->lock);
 		gpu_describe(d);
+		if (gpu_ready && gpu_test_3d) {
+			gpu_test_readback(d);
+		}
 		bool shown = gpu_ready && gpu_scanout_framebuffer(d);
 		lck_mtx_unlock(&d->lock);
 		if (shown) {

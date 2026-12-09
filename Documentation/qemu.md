@@ -30,6 +30,24 @@ command here while it types (`--then`). `--identity DeviceTree.bin` gives the pa
 is, as `./bench` does on a phone (`BENCH_IDENTITY`), for a loader built without one; `--image FILE` boots an image of
 `tools/image.py` as it is. Its head lists every option.
 
+## Checking the VirGL command path
+
+Boot with `virtio_gpu=1 virtio_gpu_test=1` and a modern virtio-mmio
+`virtio-gpu-gl-device`. The test creates a VirGL context, clears a 1×1 RGBA8
+texture to magenta, waits for a fenced transfer back to guest memory, and
+compares the pixel. Look for `VirGL readback passed` and `0xffff00ff` in
+the serial log. The ordinary 2D scanout starts after the test.
+
+On a Quest 3 the test passes with both of the host's GL drivers, run by the Debian QEMU 11.1.4 for arm64:
+
+- **Software** (llvmpipe): `LIBGL_ALWAYS_SOFTWARE=1`, with `-global virtio-mmio.force-legacy=false
+  -device virtio-gpu-gl-device -device ramfb -display egl-headless,rendernode=/dev/null`.
+- **The Adreno 740**: the same QEMU, with Zink on Turnip talking to `/dev/kgsl-3d0`
+  (`MESA_LOADER_DRIVER_OVERRIDE=zink`, the Turnip ICD in `VK_ICD_FILENAMES`), from an ordinary adb shell.
+  `tools/qemu/quest/` builds Turnip and runs it. With `TU_KGSL_LOG=1` Turnip logs each submission to the GPU and
+  the moment kgsl retires it; the test's run is about 266 of them on one kgsl context, all retired. Without Turnip
+  QEMU stops at `gbm_create_device`, so a pass is not llvmpipe's.
+
 ## The machine
 
 | What | How the kernel has it |
