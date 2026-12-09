@@ -494,6 +494,8 @@ start_with_stack(long *stack)
 			status = gpufill_run(argc - 1, argv + 1);
 		else if (same(argv[1], "gputriangle"))
 			status = gputriangle_run();
+		else if (same(argv[1], "vkchroot"))
+			status = vulkan_chroot_run(argc - 1, argv + 1);
 		else
 			status = run_words(argc - 1, argv + 1) ? 0 : 127;
 		syscall6(SYS_exit, status, 0, 0, 0, 0, 0);
@@ -518,7 +520,10 @@ start_with_stack(long *stack)
 		int count = split(bootargs, args);
 
 		for (int i = 0; i < count; i++)
-			if (same(args[i], "virtio_gpu_user_test=1")) {
+			if (same(args[i], "virtio_gpu_vulkan_test=1")) {
+				vulkan_boot_test();
+				break;
+			} else if (same(args[i], "virtio_gpu_user_test=1")) {
 				int failed = spawn_gpu_probe("gpufill", "present") ||
 				    spawn_gpu_probe("gputriangle", NULL);
 				say(failed ? "GPU user transport: failed\n" : "GPU user transport: passed\n");

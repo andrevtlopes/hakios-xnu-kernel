@@ -29,4 +29,8 @@ printf '%s\n' "This root was made by tools/qemu-root.sh: an APFS image of nothin
 	"/sbin/launchd, which is tools/qemu-init/, and /dev, where the kernel mounts devfs." > "$W/root/etc/motd"
 python3 "$HERE/kernel/host/llvm/place-kernel.py" --program "$W/init.lld" "$W/root/sbin/launchd" > /dev/null
 chmod 755 "$W/root/sbin/launchd"
+if [ -n "${HAKIOS_QEMU_GPU_BUNDLE:-}" ]; then
+	mkdir -p "$W/root/gpu"
+	cp -R "$HAKIOS_QEMU_GPU_BUNDLE/." "$W/root/gpu/"
+fi
 python3 "$HERE/tools/apfs/mkapfs.py" -o "$out" Root="$W/root" | tail -1

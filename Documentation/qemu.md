@@ -134,9 +134,8 @@ QEMU native context address windows. Confirm the new trace's readback buffer add
 regenerating the fixture. The guest accepts this fixture only for the matching Adreno chip and
 when its recorded addresses fit in the capset window.
 
-Mode 4 is a boot diagnostic that replays one Turnip submission. Running arbitrary guest
-Vulkan programs still requires an XNU user space transport for Mesa's buffer allocation and
-mapping, command submission, and synchronization calls.
+Mode 4 is a boot diagnostic that replays one Turnip submission. The live Turnip test below
+builds new submissions inside the guest.
 
 #### XNU user space native context
 
@@ -157,9 +156,52 @@ run `gpufill` and `gputriangle` as separate processes during boot. On the Quest,
 with `USER_TEST=1 CAPTURE=2`. `gpufill` writes new GPU fill and copy commands from user space,
 checks four different patterns, and presents a solid frame. The second process opens the same
 device and submits the saved Turnip triangle through the user space ABI. The Quest outputs
-matched the expected fill and the earlier Turnip reference image. `gputriangle` still uses the
-saved commands. Compiling and submitting a new draw through a guest Turnip ICD requires the
-Mesa `vdrm` binding and Vulkan synchronization adapter.
+matched the expected fill and the earlier Turnip reference image.
+
+#### Live Turnip in the XNU guest
+
+The visionOS build of Turnip uses a Mesa `vdrm` backend for `/dev/hakios-virtgpu`. The
+backend waits for the native GPU fence before completing a Vulkan queue submission and
+signaling its in-process synchronization objects. The guest maps the virtio GPU blob slots
+as normal non-cacheable memory so Turnip can use ordinary loads and stores for shader uploads
+and readback. The presentation probe calls a private ICD hook with its linear readback BO.
+The transport supports one client and one submit queue. Window system integration and external
+semaphore or memory file descriptors are outside the probe's scope.
+
+Build with the visionOS SDK, a Mesa 26.2.8 checkout (the checkout from `mk-turnip.sh` works),
+Homebrew LLVM, CMake, Ninja, `glslc`, and Docker. The bundle builder reuses `mesa-sid-build`
+for build-machine shader generation and uses `kiri build` if it needs to build that image and
+Kiri is installed. Set `MESA_SRC` to use a different Mesa checkout.
+The root builder needs GNU `realpath` and `XNU_CLANG_DIR` pointing at a directory containing
+both `clang` and `ld64.lld`.
+
+```sh
+tools/qemu/quest/turnip-darwin/build.sh
+HAKIOS_QEMU_GPU_BUNDLE="$PWD/build/quest/turnip-darwin/bundle" \
+  tools/qemu-root.sh build/quest/turnip-darwin/root.img
+```
+
+Build the payload with the updated kernel and this root image. Use `rd=md0 virtio_blk=1
+virtio_gpu=1 virtio_gpu_user=1 virtio_gpu_vulkan_test=1` in its command line. Stage it in a Quest
+run directory with the native-context and EGL capture modules. Run `run-shot.sh` with
+`VULKAN_TEST=1 CAPTURE=2` and `RUNTIME_DISK` pointing at a compatible visionOS APFS disk on the
+Quest. The disk needs `/dev` and `/hakios` directories for the devfs and ramfs mounts. QEMU
+attaches the disk read-only. The guest copies the bundle to ramfs for execution.
+
+The acceptance run requires two `vkfill: OK` messages from separate guest processes and then
+`Vulkan guest: passed`. The triangle process submits two draws and validates their readback
+before presenting each frame. Compare the QEMU captures with the vtest triangle reference.
+The second frame should have the same magenta pixels with a green background.
+
+```sh
+python3 tools/qemu/quest/triangle/check-captures.py triangle.ppm display.ppm display-2.ppm
+```
+
+Check `quest.trace` for one `set_scanout_blob` and two `res_flush` entries for that resource.
+On the Quest 3, both fill processes passed all four rounds and exited cleanly. Each 320×240
+capture contained the expected 21,600 magenta pixels. Both captures matched the reference
+comparison byte for byte, and QEMU recorded one scanout assignment and two flushes for the
+same buffer.
 
 Stock QEMU 11.1.4 cannot do this over mmio, for two reasons, both patched in
 `tools/qemu/quest/qemu-virtio-gpu-gl-hostmem.patch` (apply it to a v11.1.4 tree, build only the one module,

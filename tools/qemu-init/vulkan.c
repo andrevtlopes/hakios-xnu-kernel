@@ -1,0 +1,141 @@
+/* Run the Darwin Vulkan probes using an existing read-only runtime disk. */
+#include "init.h"
+
+#define SYS_wait4       7
+#define SYS_chdir       12
+#define SYS_execve      59
+#define SYS_chroot      61
+#define SYS_dup2        90
+#define SYS_mkdir       136
+#define SYS_mount       167
+#define SYS_posix_spawn 244
+#define O_CREATE_WRITE  (0x200 | 0x400 | 1)
+
+static int
+copy_bundle_file(const char *name)
+{
+	char from[96] = "/gpu/", to[96] = "/mnt/hakios/";
+	char bytes[8192];
+	long input, output, got;
+
+	if (length(name) + sizeof("/mnt/hakios/") > sizeof(to))
+		return 1;
+	for (size_t i = 0; i <= length(name); i++) {
+		from[i + sizeof("/gpu/") - 1] = name[i];
+		to[i + sizeof("/mnt/hakios/") - 1] = name[i];
+	}
+	input = syscall6(SYS_open, (long)from, 0, 0, 0, 0, 0);
+	if (input < 0)
+		return 1;
+	output = syscall6(SYS_open, (long)to, O_CREATE_WRITE, 0755, 0, 0, 0);
+	if (output < 0) {
+		syscall6(SYS_close, input, 0, 0, 0, 0, 0);
+		return 1;
+	}
+	while ((got = syscall6(SYS_read, input, (long)bytes, sizeof(bytes), 0, 0, 0)) > 0) {
+		long offset = 0;
+		while (offset < got) {
+			long wrote = syscall6(SYS_write, output, (long)(bytes + offset), got - offset, 0, 0, 0);
+			if (wrote <= 0) {
+				got = -1;
+				break;
+			}
+			offset += wrote;
+		}
+		if (got < 0)
+			break;
+	}
+	syscall6(SYS_close, output, 0, 0, 0, 0, 0);
+	syscall6(SYS_close, input, 0, 0, 0, 0, 0);
+	return got < 0;
+}
+
+int
+vulkan_chroot_run(int argc, char **argv)
+{
+	char *env[] = { "VK_DRIVER_FILES=/hakios/icd.json", "TU_DEBUG=startup",
+	    "MESA_SHADER_CACHE_DISABLE=1", "HOME=/tmp", NULL };
+	long error;
+
+	if (argc < 2)
+		return 1;
+	long console_fd = syscall6(SYS_open, (long)"/dev/console", 2, 0, 0, 0, 0);
+	if (console_fd >= 0) {
+		for (int i = 0; i < 3; i++)
+			syscall6(SYS_dup2, console_fd, i, 0, 0, 0, 0);
+		if (console_fd > 2)
+			syscall6(SYS_close, console_fd, 0, 0, 0, 0, 0);
+	}
+	error = syscall6(SYS_chroot, (long)"/mnt", 0, 0, 0, 0, 0);
+	if (!error)
+		error = syscall6(SYS_chdir, (long)"/", 0, 0, 0, 0, 0);
+	if (!error)
+		error = syscall6(SYS_execve, (long)argv[1], (long)(argv + 1), (long)env, 0, 0, 0);
+	say("Vulkan guest: exec failed: ");
+	say_error(error);
+	say("\n");
+	return 1;
+}
+
+static int
+run_in_runtime(char **args)
+{
+	char *env[] = { NULL };
+	int32_t pid = 0, status = 0;
+
+	if (syscall6(SYS_posix_spawn, (long)&pid, (long)args[0], 0, (long)args, (long)env, 0) ||
+	    syscall6(SYS_wait4, pid, (long)&status, 0, 0, 0, 0) != pid)
+		return 1;
+	if (status) {
+		say("Vulkan guest: child status ");
+		say_number((uint32_t)status);
+		say("\n");
+	}
+	return status != 0;
+}
+
+void
+vulkan_boot_test(void)
+{
+	static const char *const files[] = {
+		"lib/libvulkan.1.dylib", "lib/libvulkan_freedreno.dylib", "icd.json",
+		"vkfill", "vk-triangle", "triangle.vert.spv", "triangle.frag.spv"
+	};
+	char *fill[] = { "/sbin/launchd", "vkchroot", "/hakios/vkfill", NULL };
+	char *triangle[] = { "/sbin/launchd", "vkchroot", "/hakios/vk-triangle",
+	    "/hakios/triangle.vert.spv", "/hakios/triangle.frag.spv", "--present", NULL };
+	const char *step = "mount runtime";
+	long error = syscall6(SYS_mount, (long)"apfs", (long)"/mnt", 1, (long)"/dev/rvblk0", 0, 0);
+	if (error)
+		goto failed;
+	step = "mount devfs";
+	error = syscall6(SYS_mount, (long)"devfs", (long)"/mnt/dev", 0, (long)"devfs", 0, 0);
+	if (error)
+		goto failed;
+	step = "mount probe bundle";
+	error = syscall6(SYS_mount, (long)"ramfs", (long)"/mnt/hakios", 0, (long)"ramfs", 0, 0);
+	if (error)
+		goto failed;
+	error = syscall6(SYS_mkdir, (long)"/mnt/hakios/lib", 0755, 0, 0, 0, 0);
+	if (error)
+		goto failed;
+	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+		if (copy_bundle_file(files[i])) {
+			step = files[i];
+			goto failed;
+		}
+	}
+	step = "Vulkan probes";
+	if (run_in_runtime(fill) || run_in_runtime(fill) || run_in_runtime(triangle))
+		goto failed;
+	say("Vulkan guest: passed\n");
+	return;
+failed:
+	say("Vulkan guest: failed at ");
+	say(step);
+	if (error) {
+		say(": ");
+		say_error(error);
+	}
+	say("\n");
+}

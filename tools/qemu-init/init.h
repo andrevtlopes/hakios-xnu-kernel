@@ -209,6 +209,8 @@ void command_gpufill(int argc, char **argv);
 void command_gputriangle(int argc, char **argv);
 int gpufill_run(int argc, char **argv);
 int gputriangle_run(void);
+int vulkan_chroot_run(int argc, char **argv);
+void vulkan_boot_test(void);
 void command_udp(int argc, char **argv);
 void command_unix(int argc, char **argv);
 void command_uptime(int argc, char **argv);

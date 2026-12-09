@@ -1,5 +1,9 @@
 /* Offscreen Vulkan triangle for exercising Turnip's native context. */
+#include <stdbool.h>
 #include <stdint.h>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -131,7 +135,7 @@ make_pipeline(VkDevice device, VkPipelineLayout layout, VkShaderModule vertex, V
 
 static void
 record_draw(VkCommandBuffer commands, VkPipeline pipeline, VkImage image, VkImageView view,
-    VkBuffer readback)
+    VkBuffer readback, bool green_background)
 {
 	VkCommandBufferBeginInfo begin = {
 		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -150,7 +154,7 @@ record_draw(VkCommandBuffer commands, VkPipeline pipeline, VkImage image, VkImag
 		.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
 		.imageView = view, .imageLayout = layout.newLayout,
 		.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-		.clearValue.color.float32 = { 0.0f, 0.0f, 0.0f, 1.0f }
+		.clearValue.color.float32 = { 0.0f, green_background ? 1.0f : 0.0f, 0.0f, 1.0f }
 	};
 	VkRenderingInfo rendering = {
 		.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea.extent = { WIDTH, HEIGHT },
@@ -186,30 +190,33 @@ record_draw(VkCommandBuffer commands, VkPipeline pipeline, VkImage image, VkImag
 }
 
 static void
-save_triangle(const uint8_t *pixels, const char *path)
+check_triangle(const uint8_t *pixels, const char *path, bool green_background)
 {
-	const uint8_t black[] = { 0, 0, 0, 255 }, magenta[] = { 255, 0, 255, 255 };
+	const uint8_t background[] = { 0, green_background ? 255 : 0, 0, 255 };
+	const uint8_t magenta[] = { 255, 0, 255, 255 };
 	unsigned colored = 0;
 
 	for (unsigned i = 0; i < PIXELS; i++) {
 		const uint8_t *pixel = pixels + 4 * i;
 		if (!memcmp(pixel, magenta, sizeof(magenta)))
 			colored++;
-		else if (memcmp(pixel, black, sizeof(black)))
+		else if (memcmp(pixel, background, sizeof(background)))
 			fail("Unexpected triangle pixel");
 	}
-	if (memcmp(pixels, black, sizeof(black)) ||
+	if (memcmp(pixels, background, sizeof(background)) ||
 	    memcmp(pixels + 4 * (WIDTH * (HEIGHT / 2) + WIDTH / 2), magenta, sizeof(magenta)) ||
 	    colored < 21000 || colored > 22200)
 		fail("Triangle geometry did not match");
-	FILE *file = fopen(path, "wb");
-	if (!file || fprintf(file, "P6\n%d %d\n255\n", WIDTH, HEIGHT) < 0)
-		fail(path);
-	for (unsigned i = 0; i < PIXELS; i++)
-		if (fwrite(pixels + i * 4, 1, 3, file) != 3)
-			fail("Failed writing triangle PPM");
-	if (fclose(file))
-		fail("Failed closing triangle PPM");
+	if (path) {
+		FILE *file = fopen(path, "wb");
+		if (!file || fprintf(file, "P6\n%d %d\n255\n", WIDTH, HEIGHT) < 0)
+			fail(path);
+		for (unsigned i = 0; i < PIXELS; i++)
+			if (fwrite(pixels + i * 4, 1, 3, file) != 3)
+				fail("Failed writing triangle PPM");
+		if (fclose(file))
+			fail("Failed closing triangle PPM");
+	}
 	printf("vk-triangle: passed (%u magenta pixels)\n", colored);
 }
 
@@ -217,7 +224,12 @@ int
 main(int argc, char **argv)
 {
 	if (argc != 4)
-		fail("usage: vk-triangle triangle.vert.spv triangle.frag.spv triangle.ppm");
+		fail("usage: vk-triangle triangle.vert.spv triangle.frag.spv triangle.ppm|--present");
+	bool present = strcmp(argv[3], "--present") == 0;
+	int (*present_memory)(VkDeviceMemory, uint32_t, uint32_t) = NULL;
+#ifdef __APPLE__
+	void *icd = NULL;
+#endif
 	VkApplicationInfo app = {
 		.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3
 	};
@@ -235,6 +247,18 @@ main(int argc, char **argv)
 	VkPhysicalDeviceProperties props;
 	vkGetPhysicalDeviceProperties(physical, &props);
 	printf("device: %s\n", props.deviceName);
+	if (present) {
+		if (strncmp(props.deviceName, "Turnip Adreno", 13))
+			fail("expected a Turnip Adreno device");
+#ifdef __APPLE__
+		icd = dlopen("/hakios/lib/libvulkan_freedreno.dylib", RTLD_NOW | RTLD_NOLOAD);
+		if (icd)
+			present_memory = (int (*)(VkDeviceMemory, uint32_t, uint32_t))
+			    dlsym(icd, "hakios_turnip_present");
+#endif
+		if (!present_memory)
+			fail("the XNU Turnip presentation hook is unavailable");
+	}
 
 	vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, NULL);
 	VkQueueFamilyProperties *families = calloc(count, sizeof(*families));
@@ -317,8 +341,6 @@ main(int argc, char **argv)
 	};
 	VkCommandBuffer commands;
 	VK_CHECK(vkAllocateCommandBuffers(device, &command_info, &commands));
-	record_draw(commands, pipeline, image, view, readback);
-
 	VkSubmitInfo submit = {
 		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands
 	};
@@ -326,10 +348,19 @@ main(int argc, char **argv)
 	VkFence fence;
 	void *pixels;
 	VK_CHECK(vkCreateFence(device, &fence_info, NULL, &fence));
-	VK_CHECK(vkQueueSubmit(queue, 1, &submit, fence));
-	VK_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000ull));
 	VK_CHECK(vkMapMemory(device, readback_memory, 0, PIXELS * 4, 0, &pixels));
-	save_triangle(pixels, argv[3]);
+	for (unsigned i = 0; i < (present ? 2u : 1u); i++) {
+		if (i) {
+			VK_CHECK(vkResetCommandPool(device, pool, 0));
+			VK_CHECK(vkResetFences(device, 1, &fence));
+		}
+		record_draw(commands, pipeline, image, view, readback, i != 0);
+		VK_CHECK(vkQueueSubmit(queue, 1, &submit, fence));
+		VK_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000ull));
+		check_triangle(pixels, present ? NULL : argv[3], i != 0);
+		if (present && present_memory(readback_memory, WIDTH, HEIGHT))
+			fail("finished Vulkan buffer could not be presented");
+	}
 	vkUnmapMemory(device, readback_memory);
 
 	vkDestroyFence(device, fence, NULL);
@@ -343,5 +374,9 @@ main(int argc, char **argv)
 	vkFreeMemory(device, image_memory, NULL);
 	vkDestroyDevice(device, NULL);
 	vkDestroyInstance(instance, NULL);
+#ifdef __APPLE__
+	if (icd)
+		dlclose(icd);
+#endif
 	return 0;
 }

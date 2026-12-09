@@ -1,0 +1,522 @@
+diff --git a/meson.build b/meson.build
+index f4505ca..34056e2 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1937,6 +1937,11 @@ else
+   # dependencies (such as vk-runtime) linking to it
+   dep_libdrm = null_dep
+ endif
++if host_machine.system() == 'darwin' and with_freedreno_vk and freedreno_kmds.contains('virtio')
++  idep_hakios_virtgpu = declare_dependency(
++    include_directories : include_directories('src/hakios-virtgpu'),
++  )
++endif
+ if dep_libdrm.found()
+   pre_args += '-DHAVE_LIBDRM'
+   if with_dri_platform == 'drm' and with_dri
+diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
+index b019710..98abff8 100644
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -146,7 +146,13 @@ if freedreno_kmds.contains('virtio')
+     inc_virtio_vdrm,
+   ]
+   tu_link_with += libvdrm
+-  tu_deps += dep_libdrm
++  if host_machine.system() == 'darwin'
++    tu_flags += '-DTU_HAS_HAKIOS'
++    tu_deps += idep_hakios_virtgpu
++    libtu_files += files('vk_sync_hakios.c')
++  else
++    tu_deps += dep_libdrm
++  endif
+ endif
+ 
+ tu_build_id = get_option('tu-build-id')
+@@ -199,6 +205,11 @@ if cpp.get_id() == 'gcc'
+   tu_cpp_args += cpp.get_supported_arguments(['-Wno-misleading-indentation'])
+ endif
+ 
++tu_optional_link_args = []
++if host_machine.system() == 'darwin'
++  # The optional dispatch table entries remain weak imports on Mach-O.
++  tu_optional_link_args = ['-Wl,-undefined,dynamic_lookup', '-Wl,-no_fixup_chains']
++endif
+ libvulkan_freedreno = shared_library(
+   'vulkan_freedreno',
+   [libtu_files, tu_drirc, tu_entrypoints, tu_tracepoints, freedreno_xml_header_files, sha1_h, u_format_pack_h, bvh_spv],
+@@ -226,7 +237,7 @@ libvulkan_freedreno = shared_library(
+   c_args : [no_override_init_args, tu_flags, soong_compat_c_args],
+   cpp_args : [tu_cpp_args, tu_flags, soong_compat_cpp_args],
+   gnu_symbol_visibility : 'hidden',
+-  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id],
++  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id, tu_optional_link_args],
+   link_depends : vulkan_icd_link_depends,
+   install : true,
+ )
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index e8ef940..8da37e5 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -346,7 +346,9 @@ get_device_extensions(const struct tu_physical_device *device,
+       .EXT_legacy_vertex_attributes = true,
+       .EXT_line_rasterization = true,
+       .EXT_load_store_op_none = true,
++#ifndef TU_HAS_HAKIOS
+       .EXT_map_memory_placed = true,
++#endif
+       .EXT_memory_budget = true,
+       .EXT_multi_draw = true,
+       .EXT_multisampled_render_to_single_sampled = true,
+@@ -779,9 +781,11 @@ tu_get_features(struct tu_physical_device *pdevice,
+    features->legacyDithering = true;
+ 
+    /* VK_EXT_map_memory_placed */
++#ifndef TU_HAS_HAKIOS
+    features->memoryMapPlaced = true;
+    features->memoryMapRangePlaced = false;
+    features->memoryUnmapReserve = true;
++#endif
+ 
+    /* VK_EXT_multi_draw */
+    features->multiDraw = true;
+@@ -1758,7 +1762,12 @@ tu_physical_device_init(struct tu_physical_device *device,
+ 
+    device->expose_double_threadsize = info.props.supports_double_threadsize && !instance->drirc.misc.restrict_subgroup_size_64;
+ 
++#ifdef TU_HAS_HAKIOS
++   /* XNU traps EL0 reads of CTR_EL0. The transport maps BOs uncached. */
++   device->level1_dcache_size = 0;
++#else
+    device->level1_dcache_size = util_cache_granularity();
++#endif
+    device->has_cached_non_coherent_memory =
+       device->level1_dcache_size > 0 && !DETECT_ARCH_ARM;
+    device->preferred_uncached_as_cached_index = -1;
+@@ -3174,6 +3183,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+                                  "pthread condattr init");
+       goto fail_timeline_cond;
+    }
++#ifndef TU_HAS_HAKIOS
+    if (pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC) != 0) {
+       pthread_condattr_destroy(&condattr);
+       result = vk_startup_errorf(physical_device->instance,
+@@ -3181,6 +3191,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+                                  "pthread condattr clock setup");
+       goto fail_timeline_cond;
+    }
++#endif
+    if (pthread_cond_init(&device->timeline_cond, &condattr) != 0) {
+       pthread_condattr_destroy(&condattr);
+       result = vk_startup_errorf(physical_device->instance,
+diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
+index ab27798..7c64775 100644
+--- a/src/freedreno/vulkan/tu_knl.cc
++++ b/src/freedreno/vulkan/tu_knl.cc
+@@ -25,6 +25,9 @@
+ #include "tu_device.h"
+ #include "tu_knl.h"
+ #include "tu_queue.h"
++#ifdef TU_HAS_HAKIOS
++#include "virtio_gpu_user.h"
++#endif
+ #include "tu_rmv.h"
+ 
+ VkResult
+@@ -151,6 +154,11 @@ tu_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
+ 
+    TU_RMV(bo_unmap, dev, bo);
+ 
++#ifdef TU_HAS_HAKIOS
++   /* The XNU endpoint owns the mapping until the buffer is closed. */
++   if (reserve)
++      return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
++#else
+    if (reserve) {
+       void *map = mmap(bo->map, bo->size, PROT_NONE,
+                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+@@ -160,6 +168,7 @@ tu_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
+    } else {
+       munmap(bo->map, bo->size);
+    }
++#endif
+ 
+    bo->map = NULL;
+ 
+@@ -336,7 +345,31 @@ tu_queue_submit(struct tu_queue *queue, void *submit,
+ VkResult
+ tu_enumerate_devices(struct vk_instance *vk_instance)
+ {
+-#ifdef TU_HAS_KGSL
++#if defined(TU_HAS_HAKIOS)
++   struct tu_instance *instance = container_of(vk_instance, struct tu_instance, vk);
++   struct tu_physical_device *device = NULL;
++   struct _drmVersion version = {};
++   version.name = (char *)"virtio_gpu";
++   int fd = open(HAKIOS_VGPU_PATH, O_RDWR | O_CLOEXEC);
++   if (fd < 0)
++      return vk_startup_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
++                               "cannot open %s: %m", HAKIOS_VGPU_PATH);
++   VkResult result = tu_knl_drm_virtio_load(instance, fd, &version, &device);
++   close(fd);
++   if (result != VK_SUCCESS)
++      return result;
++   device->local_fd = -1;
++   device->master_fd = -1;
++   device->kgsl_dma_fd = -1;
++   snprintf(device->fd_path, sizeof(device->fd_path), "%s", HAKIOS_VGPU_PATH);
++   result = tu_physical_device_init(device, instance);
++   if (result != VK_SUCCESS) {
++      vk_free(&instance->vk.alloc, device);
++      return result;
++   }
++   list_addtail(&device->vk.link, &vk_instance->physical_devices.list);
++   return VK_SUCCESS;
++#elif defined(TU_HAS_KGSL)
+    struct tu_instance *instance =
+       container_of(vk_instance, struct tu_instance, vk);
+ 
+@@ -375,6 +408,9 @@ tu_physical_device_try_create(struct vk_instance *vk_instance,
+                               struct _drmDevice *drm_device,
+                               struct vk_physical_device **out)
+ {
++#ifdef TU_HAS_HAKIOS
++   return VK_ERROR_INCOMPATIBLE_DRIVER;
++#else
+    struct tu_instance *instance =
+       container_of(vk_instance, struct tu_instance, vk);
+ 
+@@ -490,4 +526,5 @@ out:
+    drmFreeVersion(version);
+ 
+    return result;
++#endif
+ }
+diff --git a/src/freedreno/vulkan/tu_knl_drm.cc b/src/freedreno/vulkan/tu_knl_drm.cc
+index 68715b0..9c14a16 100644
+--- a/src/freedreno/vulkan/tu_knl_drm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm.cc
+@@ -8,7 +8,9 @@
+ 
+ #include <fcntl.h>
+ #include <sys/mman.h>
++#ifndef TU_HAS_HAKIOS
+ #include <xf86drm.h>
++#endif
+ 
+ #include "tu_device.h"
+ #include "tu_queue.h"
+@@ -52,11 +54,15 @@ tu_allocate_userspace_iova(struct tu_device *dev,
+ int
+ tu_drm_export_dmabuf(struct tu_device *dev, struct tu_bo *bo)
+ {
++#ifdef TU_HAS_HAKIOS
++   return -1;
++#else
+    int prime_fd;
+    int ret = drmPrimeHandleToFD(dev->fd, bo->gem_handle,
+                                 DRM_CLOEXEC | DRM_RDWR, &prime_fd);
+ 
+    return ret == 0 ? prime_fd : -1;
++#endif
+ }
+ 
+ void
+diff --git a/src/freedreno/vulkan/tu_knl_drm_virtio.cc b/src/freedreno/vulkan/tu_knl_drm_virtio.cc
+index b8d72db..ff095bf 100644
+--- a/src/freedreno/vulkan/tu_knl_drm_virtio.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_virtio.cc
+@@ -13,13 +13,22 @@
+ #include <fcntl.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
++#ifdef TU_HAS_HAKIOS
++#include "util/libdrm.h"
++#else
+ #include <xf86drm.h>
++#endif
+ 
+ #include "util/hash_table.h"
+ #include "util/libsync.h"
+ #include "util/u_debug.h"
+ #include "util/u_process.h"
+ #include "vk_util.h"
++#ifdef TU_HAS_HAKIOS
++#include "virtio_gpu_user.h"
++extern "C" const struct vk_sync_type vk_sync_hakios_type;
++#define _IOC_SIZE(cmd) IOCPARM_LEN(cmd)
++#endif
+ 
+ #include "tu_cmd_buffer.h"
+ #include "tu_cs.h"
+@@ -87,7 +96,13 @@ virtio_simple_ioctl(struct vdrm_device *vdrm, unsigned cmd, void *_req)
+    struct msm_ccmd_ioctl_simple_rsp *rsp;
+ 
+    req->hdr = MSM_CCMD(IOCTL_SIMPLE, req_len);
++#ifdef TU_HAS_HAKIOS
++   req->cmd = (cmd & 0x3fffffffu) |
++              (cmd & IOC_IN ? 0x40000000u : 0) |
++              (cmd & IOC_OUT ? 0x80000000u : 0);
++#else
+    req->cmd = cmd;
++#endif
+    memcpy(req->payload, _req, _IOC_SIZE(cmd));
+ 
+    rsp = (struct msm_ccmd_ioctl_simple_rsp *)
+@@ -199,6 +214,13 @@ virtio_device_init(struct tu_device *dev)
+ 
+    vdev->vdrm = vdrm_device_connect(fd, VIRTGPU_DRM_CONTEXT_MSM);
+ 
++   if (!vdev->vdrm) {
++      u_vector_finish(&vdev->zombie_vmas_stage_2);
++      vk_free(&instance->vk.alloc, vdev);
++      dev->vdev = NULL;
++      close(fd);
++      return vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
++   }
+    p_atomic_set(&vdev->next_blob_id, 1);
+    vdev->shmem = to_msm_shmem(vdev->vdrm->shmem);
+ 
+@@ -206,8 +228,10 @@ virtio_device_init(struct tu_device *dev)
+ 
+    set_debuginfo(dev);
+ 
++#ifndef TU_HAS_HAKIOS
+    if (fd < 0)
+       dev->vk.sync = vdrm_vpipe_get_sync(vdev->vdrm);
++#endif
+ 
+    return VK_SUCCESS;
+ }
+@@ -882,10 +906,11 @@ static VkResult
+ virtio_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+ {
+    MESA_TRACE_FUNC();
+-   bo->map = vdrm_bo_map(dev->vdev->vdrm, bo->gem_handle, bo->size, placed_addr);
+-   if (bo->map == MAP_FAILED)
++   void *map = vdrm_bo_map(dev->vdev->vdrm, bo->gem_handle, bo->size, placed_addr);
++   if (map == MAP_FAILED)
+       return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
+ 
++   bo->map = map;
+    return VK_SUCCESS;
+ }
+ 
+@@ -912,8 +937,10 @@ virtio_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+    tu_debug_bos_del(dev, bo);
+    tu_dump_bo_del(dev, bo);
+ 
++#ifndef TU_HAS_HAKIOS
+    if (bo->map)
+       munmap(bo->map, bo->size);
++#endif
+ 
+    tu_bo_list_del(dev, bo);
+ 
+@@ -1063,11 +1090,20 @@ virtio_queue_submit(struct tu_queue *queue, void *_submit,
+    unsigned req_len = sizeof(struct msm_ccmd_gem_submit_req) + bos_len + cmd_len;
+    struct msm_ccmd_gem_submit_req *req;
+    uint32_t flags = MSM_PIPE_3D0;
++#ifdef TU_HAS_HAKIOS
++   result = vk_sync_wait_many(&queue->device->vk, wait_count, waits,
++                              (enum vk_sync_wait_flags)0, UINT64_MAX);
++   if (result != VK_SUCCESS)
++      return result;
++   uint32_t cpu_signal_count = signal_count;
++   wait_count = 0;
++   signal_count = 0;
++#endif
+ 
+    /* Allocate without wait timeline semaphores */
+    in_syncobjs = (struct drm_virtgpu_execbuffer_syncobj *) vk_zalloc(
+       &queue->device->vk.alloc,
+-      wait_count * sizeof(*in_syncobjs), 8,
++      MAX2(wait_count, 1) * sizeof(*in_syncobjs), 8,
+       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+ 
+    if (in_syncobjs == NULL) {
+@@ -1078,7 +1114,7 @@ virtio_queue_submit(struct tu_queue *queue, void *_submit,
+    /* Allocate with signal timeline semaphores considered */
+    out_syncobjs = (struct drm_virtgpu_execbuffer_syncobj *) vk_zalloc(
+       &queue->device->vk.alloc,
+-      signal_count * sizeof(*out_syncobjs), 8,
++      MAX2(signal_count, 1) * sizeof(*out_syncobjs), 8,
+       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+ 
+    if (out_syncobjs == NULL) {
+@@ -1086,6 +1122,7 @@ virtio_queue_submit(struct tu_queue *queue, void *_submit,
+       goto fail_out_syncobjs;
+    }
+ 
++#ifndef TU_HAS_HAKIOS
+    for (uint32_t i = 0; i < wait_count; i++) {
+       struct vk_sync *sync = waits[i].sync;
+ 
+@@ -1106,6 +1143,7 @@ virtio_queue_submit(struct tu_queue *queue, void *_submit,
+       };
+    }
+ 
++#endif
+    if (wait_count)
+       flags |= MSM_SUBMIT_SYNCOBJ_IN;
+ 
+@@ -1172,6 +1210,9 @@ virtio_queue_submit(struct tu_queue *queue, void *_submit,
+       goto fail_submit;
+    }
+ 
++#ifdef TU_HAS_HAKIOS
++   result = vk_sync_signal_many(&queue->device->vk, cpu_signal_count, signals);
++#endif
+ #if HAVE_PERFETTO
+    clocks = tu_perfetto_end_submit(queue, queue->device->submit_count,
+                                    start_ts, NULL);
+@@ -1225,8 +1266,6 @@ tu_knl_drm_virtio_load(struct tu_instance *instance,
+    struct virgl_renderer_capset_drm caps;
+    struct vdrm_device *vdrm;
+    VkResult result = VK_SUCCESS;
+-   uint64_t val;
+-
+    /* Debug option to force fallback to venus: */
+    if (debug_get_bool_option("TU_NO_VIRTIO", false))
+       return VK_ERROR_INCOMPATIBLE_DRIVER;
+@@ -1235,12 +1274,15 @@ tu_knl_drm_virtio_load(struct tu_instance *instance,
+     * can't do drm ioctls directly.  But we can assume that the server
+     * side supports syncobjs.
+     */
++#ifndef TU_HAS_HAKIOS
++   uint64_t val;
+    if ((fd >= 0) && (drmGetCap(fd, DRM_CAP_SYNCOBJ, &val) || !val)) {
+       return vk_startup_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+                                "kernel driver for device %s does not support DRM_CAP_SYNC_OBJ",
+                                version->name);
+    }
+ 
++#endif
+    /* Try to connect. If this doesn't work, it's probably because we're running
+     * in a non-Adreno VM. Unless startup debug info is specifically requested,
+     * we should silently exit and let another Vulkan driver try probing instead.
+@@ -1271,11 +1313,15 @@ tu_knl_drm_virtio_load(struct tu_instance *instance,
+    /* If using vtest, vtest provides it's own sync provider.  Otherwise this
+     * returns NULL and we fall back to using the syncobj ioctls directly:
+     */
++#ifdef TU_HAS_HAKIOS
++   struct vk_sync_type syncobj_type = vk_sync_hakios_type;
++#else
+    struct util_sync_provider *sync = vdrm_vpipe_get_sync(vdrm);
+    if (!sync)
+       sync = util_sync_provider_drm(fd);
+    struct vk_sync_type syncobj_type = vk_drm_syncobj_get_type_from_provider(sync);
+    sync->finalize(sync);
++#endif
+ 
+    bool has_raytracing = tu_drm_get_raytracing(vdrm);
+ 
+@@ -1351,7 +1397,11 @@ tu_knl_drm_virtio_load(struct tu_instance *instance,
+ 
+    device->gmem_size = debug_get_num_option("TU_GMEM", device->gmem_size);
+ 
++#ifdef TU_HAS_HAKIOS
++   device->has_cached_coherent_memory = false;
++#else
+    device->has_cached_coherent_memory = caps.u.msm.has_cached_coherent;
++#endif
+ 
+    device->submitqueue_priority_count = caps.u.msm.priorities;
+ 
+@@ -1383,3 +1433,24 @@ fail:
+    vk_free(&instance->vk.alloc, device);
+    return result;
+ }
++
++#ifdef TU_HAS_HAKIOS
++/* Diagnostic scanout for dedicated linear RGBA readback memory after its fence. */
++extern "C" PUBLIC int hakios_turnip_present(VkDeviceMemory memory, uint32_t width, uint32_t height);
++
++int
++hakios_turnip_present(VkDeviceMemory memory, uint32_t width, uint32_t height)
++{
++   VK_FROM_HANDLE(tu_device_memory, mem, memory);
++   if (!mem || !mem->bo)
++      return EINVAL;
++   struct tu_device *dev = container_of(mem->vk.base.device, struct tu_device, vk);
++   struct hakios_vgpu_present present = {
++      .handle = mem->bo->gem_handle,
++      .width = width,
++      .height = height,
++      .format = HAKIOS_VGPU_RGBX,
++   };
++   return ioctl(dev->fd, HAKIOS_VGPU_PRESENT, &present) ? errno : 0;
++}
++#endif
+diff --git a/src/virtio/vdrm/meson.build b/src/virtio/vdrm/meson.build
+index 941e23c..985f539 100644
+--- a/src/virtio/vdrm/meson.build
++++ b/src/virtio/vdrm/meson.build
+@@ -7,24 +7,29 @@ libvdrm_c_args = [no_override_init_args, soong_compat_c_args]
+ if with_amdgpu_virtio
+   libvdrm_c_args += ['-DENABLE_DRM_AMDGPU']
+ endif
++vdrm_backends = ['vdrm_virtgpu.c', 'vdrm_vpipe.c']
++vdrm_deps = [dep_libdrm]
++if host_machine.system() == 'darwin'
++  vdrm_backends = ['vdrm_hakios.c']
++  vdrm_deps = [idep_hakios_virtgpu]
++  libvdrm_c_args += ['-DVDRM_HAKIOS']
++endif
+ libvdrm = static_library(
+   'libvdrm',
+   [
+     'vdrm.c',
+     'vdrm.h',
+-    'vdrm_virtgpu.c',
+-    'vdrm_vpipe.c',
+-  ],
++  ] + vdrm_backends,
+   include_directories : [
+     inc_include,
+     inc_src,
+     inc_virtio,
+     inc_virtio_gpu,
++    include_directories('../../freedreno/common'),
+   ],
+   c_args : libvdrm_c_args,
+   gnu_symbol_visibility: 'hidden',
+-  dependencies: [
+-    dep_libdrm,
++  dependencies: vdrm_deps + [
+     dep_valgrind,
+     idep_mesautil,
+   ],
+diff --git a/src/virtio/vdrm/vdrm.c b/src/virtio/vdrm/vdrm.c
+index d09df9b..63420dc 100644
+--- a/src/virtio/vdrm/vdrm.c
++++ b/src/virtio/vdrm/vdrm.c
+@@ -8,20 +8,28 @@
+ 
+ #include "vdrm.h"
+ 
++#ifdef VDRM_HAKIOS
++struct vdrm_device *vdrm_hakios_connect(int fd, uint32_t context_type);
++#else
+ struct vdrm_device * vdrm_virtgpu_connect(int fd, uint32_t context_type);
+ struct vdrm_device * vdrm_vpipe_connect(uint32_t context_type);
++#endif
+ 
+ struct vdrm_device *
+ vdrm_device_connect(int fd, uint32_t context_type)
+ {
+    struct vdrm_device *vdev;
+ 
++#ifdef VDRM_HAKIOS
++   vdev = vdrm_hakios_connect(fd, context_type);
++#else
+    if (fd >= 0) {
+       vdev = vdrm_virtgpu_connect(fd, context_type);
+    } else {
+       vdev = vdrm_vpipe_connect(context_type);
+    }
+ 
++#endif
+    if (!vdev)
+       return NULL;
+ 

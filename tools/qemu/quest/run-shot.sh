@@ -2,8 +2,9 @@
 # Run the native test on the Quest. The guest emits FRAMEPIX lines in quest.serial
 # after verifying the GPU copy and submitting the scanout and flush requests.
 # RUN_DIR overrides the directory containing the loader, payload and QEMU modules.
-# CAPTURE=1 writes display.ppm. CAPTURE=2 also writes display-2.ppm (test mode 3).
+# CAPTURE=1 writes display.ppm. CAPTURE=2 also writes display-2.ppm on the next flush.
 # USER_TEST=1 waits for both user space GPU probes.
+# VULKAN_TEST=1 attaches RUNTIME_DISK and waits for the live Vulkan probes.
 # Out: quest.serial, quest.err, quest.trace, kgsl.samples.
 set -eu
 cd "${RUN_DIR:-/data/local/tmp/hakios-virgl-hw}"
@@ -26,15 +27,23 @@ case "${CAPTURE:-0}" in
     ;;
   *) echo 'CAPTURE must be 0, 1 or 2.' >&2; exit 1 ;;
 esac
+set --
+if [ "${VULKAN_TEST:-0}" = 1 ]; then
+  set -- -drive "file=${RUNTIME_DISK:?set RUNTIME_DISK},format=raw,if=none,id=runtime,readonly=on" \
+    -device virtio-blk-device,drive=runtime
+fi
 "$base/lib/ld-linux-aarch64.so.1" --library-path "$PWD/lib:$base/lib:$base/turnip/vk" "$base/qemu-system-aarch64" \
   -L "$base/share" -M virt,gic-version=3 -cpu cortex-a710 -smp 1 -m 3G -accel tcg,tb-size=256 \
   -drive "if=pflash,format=raw,readonly=on,file=$base/edk2-aarch64-code.fd" -drive if=pflash,format=raw,file=vars.fd \
   -drive file=fat:rw:esp,format=raw,if=virtio -device virtio-rng-pci -device virtio-gpu-gl-device,drm_native_context=on,blob=on,hostmem=512M -device ramfb \
   -device loader,file=payload.bin,addr=0xF0000000,force-raw=on -display egl-headless,rendernode=/dev/null \
-  -monitor none -serial file:quest.serial -no-reboot -nic none -global virtio-mmio.force-legacy=false \
+  "$@" -monitor none -serial file:quest.serial -no-reboot -nic none -global virtio-mmio.force-legacy=false \
   -trace 'enable=virtio_gpu_cmd_*,file=quest.trace' 2>quest.err &
 qpid=$!
-if [ "${USER_TEST:-0}" = 1 ]; then
+if [ "${VULKAN_TEST:-0}" = 1 ]; then
+  result='Vulkan guest: '
+  success='Vulkan guest: passed'
+elif [ "${USER_TEST:-0}" = 1 ]; then
   result='GPU user transport: '
   success='GPU user transport: passed'
 else

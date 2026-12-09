@@ -3,6 +3,18 @@
 
 int console = 1;
 
+/* Clang can lower a large zero initializer to this even in this static program. */
+void bzero(void *address, size_t size);
+
+void
+bzero(void *address, size_t size)
+{
+	volatile unsigned char *bytes = address;
+
+	while (size-- != 0)
+		*bytes++ = 0;
+}
+
 size_t
 length(const char *s)
 {
