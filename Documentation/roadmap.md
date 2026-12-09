@@ -49,7 +49,7 @@ time. What a whole userland needs:
 | --- | --- |
 | One client; another opener gets `EBUSY` | A GPU context for each process |
 | One submit queue; one fence outstanding; every request waits for its answer | Several jobs in flight, completion by interrupt |
-| 32 buffers of at most 4 MB, in fixed slots | An allocator over the 512 MB host window; a full-screen buffer is larger than 4 MB |
+| Done (2026-12-09): 128 buffers of any size, placed first fit over the 448 MB of the host window past the shared page; a 16 MB buffer verified by the guest Metal test | — |
 | Not connected to `HakiosGPU` (`drivers/iokit/BoardGPU.cpp`), which the Metal driver speaks to | `HakiosGPU` with a virtio backend, so the msm interface works in the VM |
 | No sharing of buffers between processes | Sharing, so an IOSurface drawn by one process can be composited by another |
 | Scanout 0 only, the console by a timed copy | Two eyes' outputs, mode setting, a signal when a frame is shown |

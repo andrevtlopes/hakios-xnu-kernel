@@ -3,10 +3,12 @@
 #define USER_CTX              3u
 #define USER_SHMEM_RESOURCE   32u
 #define USER_BO_BASE          33u
-#define USER_BO_COUNT         32u
+#define USER_BO_COUNT         128u
 #define USER_GPU_PAGE         4096u
-#define USER_BO_SLOT          0x400000ULL
+#define USER_SHMEM_SLOT       0x400000ULL     /* the shared page's room at the start of the user window */
 #define USER_HOSTMEM_BASE     0x4000000ULL
+#define USER_HOSTMEM_END      0x20000000ULL   /* QEMU's hostmem=512M (tools/qemu/quest/run-shot.sh) */
+#define USER_HOSTMEM_ALIGN    0x10000ULL      /* where a buffer may start in it: a 64 KB host page at most */
 
 extern void *hakios_virtgpu_map_user(uint64_t phys, uint32_t size, uint64_t *address);
 extern void hakios_virtgpu_unmap_user(void *mapping);
@@ -15,6 +17,7 @@ extern uint64_t hakios_virtgpu_nc_lo, hakios_virtgpu_nc_hi;
 struct gpu_user_bo {
 	struct native_blob blob;
 	uint32_t size;
+	uint64_t hostmem;     /* its offset in the host window */
 	void *mapping;
 	uint64_t address;
 };
@@ -32,10 +35,28 @@ static struct {
 	struct gpu_user_bo bos[USER_BO_COUNT];
 } gpu_user;
 
+/* The first gap in the host window, past the shared page, that holds SIZE bytes; 0 if none does. The
+ * window is the BOs' alone, each at the offset it was given, so a buffer may be of any size it fits. */
 static uint64_t
-gpu_user_hostmem(uint32_t handle)
+gpu_user_place(uint64_t size)
 {
-	return USER_HOSTMEM_BASE + handle * USER_BO_SLOT;
+	uint64_t at = USER_HOSTMEM_BASE + USER_SHMEM_SLOT;
+
+	size = (size + USER_HOSTMEM_ALIGN - 1) & ~(USER_HOSTMEM_ALIGN - 1);
+	for (;;) {
+		uint64_t next = at;
+
+		for (uint32_t i = 0; i < USER_BO_COUNT; i++) {
+			const struct gpu_user_bo *bo = &gpu_user.bos[i];
+			uint64_t end = bo->hostmem + ((bo->size + USER_HOSTMEM_ALIGN - 1) & ~(USER_HOSTMEM_ALIGN - 1));
+
+			if (bo->blob.created && bo->hostmem < at + size && end > at && end > next)
+				next = end;
+		}
+		if (next == at)
+			return at + size <= USER_HOSTMEM_END ? at : 0;
+		at = next;
+	}
 }
 
 static struct gpu_user_bo *
@@ -57,8 +78,8 @@ gpu_user_start_context(struct gpu_device *d)
 		return false;
 	gpu_user.shared = (struct native_blob){ .resource = USER_SHMEM_RESOURCE };
 	if (native_blob_map_ctx(d, USER_CTX, &gpu_user.shared, 0, NATIVE_SHMEM_SIZE,
-	    gpu_user_hostmem(0))) {
-		gpu_user.shmem = ml_io_map_unmappable(HOSTMEM_BASE + gpu_user_hostmem(0),
+	    USER_HOSTMEM_BASE)) {
+		gpu_user.shmem = ml_io_map_unmappable(HOSTMEM_BASE + USER_HOSTMEM_BASE,
 		    NATIVE_SHMEM_SIZE, VM_WIMG_IO);
 	}
 	if (gpu_user.shmem)
@@ -187,7 +208,8 @@ gpu_user_create(struct gpu_device *d, struct hakios_vgpu_create *args)
 	struct gpu_user_bo *bo;
 	uint32_t i;
 
-	if (!args->size || args->size > USER_BO_SLOT || (args->size & (USER_GPU_PAGE - 1)) ||
+	if (!args->size || args->size > USER_HOSTMEM_END - USER_HOSTMEM_BASE - USER_SHMEM_SLOT ||
+	    (args->size & (USER_GPU_PAGE - 1)) ||
 	    (args->iova && ((args->iova & (USER_GPU_PAGE - 1)) || args->iova < caps->va_start ||
 	    args->iova - caps->va_start > caps->va_size ||
 	    args->size > caps->va_size - (args->iova - caps->va_start))))
@@ -197,18 +219,22 @@ gpu_user_create(struct gpu_device *d, struct hakios_vgpu_create *args)
 			break;
 	if (i == USER_BO_COUNT)
 		return ENOSPC;
+	uint64_t hostmem = gpu_user_place(args->size);
+
+	if (!hostmem)
+		return ENOSPC;
 	bo = &gpu_user.bos[i];
 	bo->blob.resource = USER_BO_BASE + i;
 	const uint32_t words[] = { (uint32_t)args->iova, (uint32_t)(args->iova >> 32),
 	    args->size, 0, args->flags, i + 1 };
 
 	if (!gpu_user_command_locked(d, MSM_CCMD_GEM_NEW, words, 6, NULL, 0) ||
-	    !native_blob_map_ctx(d, USER_CTX, &bo->blob, i + 1, args->size,
-	    gpu_user_hostmem(i + 1))) {
+	    !native_blob_map_ctx(d, USER_CTX, &bo->blob, i + 1, args->size, hostmem)) {
 		gpu_user_drop_bo(d, bo);
 		return EIO;
 	}
 	bo->size = args->size;
+	bo->hostmem = hostmem;
 	args->handle = i + 1;
 	args->resource = bo->blob.resource;
 	return 0;
@@ -327,7 +353,7 @@ gpu_user_ioctl(__unused dev_t dev, u_long request_code, caddr_t data, __unused i
 			break;
 		}
 		if (!bo->mapping)
-			bo->mapping = hakios_virtgpu_map_user(HOSTMEM_BASE + gpu_user_hostmem(args->handle),
+			bo->mapping = hakios_virtgpu_map_user(HOSTMEM_BASE + bo->hostmem,
 			    bo->size, &bo->address);
 		if (!bo->mapping)
 			error = ENOMEM;
@@ -438,8 +464,8 @@ gpu_user_register(struct gpu_device *d)
 		(void)cdevsw_remove(major, &gpu_user_cdevsw);
 		return;
 	}
-	hakios_virtgpu_nc_lo = HOSTMEM_BASE + gpu_user_hostmem(1);
-	hakios_virtgpu_nc_hi = HOSTMEM_BASE + gpu_user_hostmem(USER_BO_COUNT + 1);
+	hakios_virtgpu_nc_lo = HOSTMEM_BASE + USER_HOSTMEM_BASE + USER_SHMEM_SLOT;
+	hakios_virtgpu_nc_hi = HOSTMEM_BASE + USER_HOSTMEM_END;
 	if (!devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "hakios-virtgpu")) {
 		hakios_virtgpu_nc_hi = 0;
 		ml_io_unmap(gpu_user.shmem, NATIVE_SHMEM_SIZE);

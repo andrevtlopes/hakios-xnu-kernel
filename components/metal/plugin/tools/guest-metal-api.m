@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
         }
         printf("metal-api device \"%s\" (%s)\n", device.name.UTF8String, object_getClassName(device));
         id<MTLCommandQueue> queue = [device newCommandQueue];
-        const NSUInteger size = 1 << 20, filled = 4096;
+        const NSUInteger size = 16 << 20, filled = 4096;   // (past the 4 MB a buffer was held to before)
         id<MTLBuffer> from = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
         id<MTLBuffer> to = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
         if (queue == nil || from == nil || to == nil) {

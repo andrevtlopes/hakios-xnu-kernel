@@ -15,8 +15,8 @@
 namespace hakios::metal {
 namespace {
 
-constexpr uint64_t kSlotSize = 4ull << 20;
-constexpr uint32_t kSlots = 32;
+constexpr uint32_t kHandles = 128;            // the kernel's USER_BO_COUNT (virtio_gpu_user.inc)
+constexpr uint64_t kVaAlign = 64ull << 10;     // where a buffer's GPU address may start
 constexpr uint32_t kMsmPipe3D0 = 0x10;
 constexpr uint32_t kSimple = 2, kCpuPrep = 5, kSubmit = 7, kWait = 10;
 
@@ -104,7 +104,7 @@ public:
     }
 
 private:
-    bool valid(uint32_t h) const { return h && h <= kSlots && bos_[h].resource; }
+    bool valid(uint32_t h) const { return h && h <= kHandles && bos_[h].resource; }
 
     int simple(uint32_t ioctlNumber, void* arg, size_t bytes, bool output) {
         if (bytes != ((ioctlNumber >> 16) & 0x3fff)) return EINVAL;
@@ -115,28 +115,34 @@ private:
         if (!e && output) memcpy(arg, c.response + 2, bytes);
         return e;
     }
-    int allocate(MsmGemNew& n) {
-        if (!n.size || n.size > kSlotSize) return EINVAL;
-        // Choose a free VA independently of the handle allocated by the guest.
-        for (uint32_t slot = 0; slot < kSlots; ++slot) {
-            const uint64_t offset = slot * kSlotSize;
-            if (offset > size_ || n.size > size_ - offset) break;
-            const uint64_t va = start_ + offset;
-            bool used = false;
-            for (const auto& bo : bos_) if (bo.resource && bo.iova == va) used = true;
-            if (used) continue;
-            hakios_vgpu_create c{va, uint32_t(n.size), n.flags, 0, 0};
-            int e = invoke(fd_, HAKIOS_VGPU_CREATE, &c);
-            if (e) return e;
-            if (!c.handle || c.handle > kSlots || !c.resource) {
-                invoke(fd_, HAKIOS_VGPU_CLOSE, &c.handle);
-                return EIO;
+    // The first gap in the GPU's address window that holds the buffer, first fit, past every live one it meets
+    uint64_t place(uint64_t size) const {
+        auto rounded = [](uint64_t n) { return (n + kVaAlign - 1) & ~(kVaAlign - 1); };
+        uint64_t at = start_;
+        for (;;) {
+            uint64_t next = at;
+            for (const auto& bo : bos_) {
+                const uint64_t end = bo.iova + rounded(bo.size);
+                if (bo.resource && bo.iova < at + rounded(size) && end > at && end > next) next = end;
             }
-            bos_[c.handle] = c;
-            n.handle = c.handle;
-            return 0;
+            if (next == at) return rounded(size) <= start_ + size_ - at ? at : 0;
+            at = next;
         }
-        return ENOSPC;
+    }
+    int allocate(MsmGemNew& n) {
+        if (!n.size || n.size > UINT32_MAX || n.size > size_) return EINVAL;
+        const uint64_t va = place(n.size);
+        if (!va) return ENOSPC;
+        hakios_vgpu_create c{va, uint32_t(n.size), n.flags, 0, 0};
+        int e = invoke(fd_, HAKIOS_VGPU_CREATE, &c);
+        if (e) return e;
+        if (!c.handle || c.handle > kHandles || !c.resource) {
+            invoke(fd_, HAKIOS_VGPU_CLOSE, &c.handle);
+            return EIO;
+        }
+        bos_[c.handle] = c;
+        n.handle = c.handle;
+        return 0;
     }
     int wait(uint32_t queue, uint32_t fence, int64_t deadline) {
         hakios_vgpu_command c{kWait, 2, 2, 0, {queue, fence}, {}};
@@ -178,7 +184,7 @@ private:
     uint64_t start_, size_;
     uint32_t sequence_ = 0;
     std::mutex mutex_;
-    std::array<hakios_vgpu_create, kSlots + 1> bos_{};
+    std::array<hakios_vgpu_create, kHandles + 1> bos_{};
 };
 } // namespace
 
