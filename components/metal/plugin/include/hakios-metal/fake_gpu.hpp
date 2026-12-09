@@ -350,6 +350,9 @@ private:
     bool execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint64_t base, uint64_t pitch, bool tiled,
                   Ubwc* image);
     uint32_t binQueued_ = 0;   // tiles' streams handed over (CP_SET_BIN_DATA5*) and not yet let go by RM6_BIN_END_OF_DRAWS
+    uint32_t threadControl_ = 0;
+    uint64_t vscAddresses_[3] = {};
+    std::pair<uint64_t, uint32_t> binPreamble_;
     bool binning_ = false;   // between RM6_BIN_VISIBILITY and the first tile: the draws only bin
     // CP_SET_DRAW_STATE's groups: where each one's words are, the modes it runs in, and whether a draw is to run it
     struct DrawGroup {

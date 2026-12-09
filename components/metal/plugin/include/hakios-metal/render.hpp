@@ -628,13 +628,14 @@ bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw
 inline constexpr uint32_t kGmemClearDepthBit = 8, kGmemClearStencilBit = 9;
 void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& plan, const std::vector<std::pair<uint64_t, uint32_t>>& bodies,
                 uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear = 0, const uint32_t (*clearWords)[4] = nullptr,
-                uint64_t vsc = 0, uint32_t resolve = 0);
+                uint64_t vsc = 0, uint32_t resolve = 0, std::pair<uint64_t, uint32_t> binPreamble = {});
 // the visibility streams' memory a binned GMEM pass needs: each pipe's draw stream and its size word, each pipe's
 // primitive stream
 constexpr uint32_t kVscDrawPitch = 0x4000, kVscPrimPitch = 0x20000;
 // (32: a6xx::kNumVscPipes; the size words in a page of their own, so that the primitive streams start page-aligned as
 // fd6's, which are a buffer of their own)
 constexpr uint64_t kVscSizesBytes = 0x1000;
+constexpr uint64_t kVscStateAt = 0x100;      // visibility bits saved for the A7XX bin preamble
 constexpr uint64_t kVscOverflowAt = 0x7f0;   // (in the sizes page: nonzero once a pass's streams overran a pipe's pitch, render::encodeGmem)
 constexpr uint64_t kVscTraceAt = 0x800;   // (in the sizes page, past the 32 pipes' words: gmemBinningTrace's word)
 constexpr uint64_t vscBytes() { return 32ull * (kVscDrawPitch + kVscPrimPitch) + kVscSizesBytes; }

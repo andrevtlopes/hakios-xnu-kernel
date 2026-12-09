@@ -226,6 +226,12 @@ inline constexpr uint32_t LRZ_CACHE_INVALIDATE = 0x28;
 // CP_THREAD_CONTROL (adreno_pm4.xml:639, opcode 0x17): word 0's THREAD field picks the CP thread the following
 // packets run on (1 BR render, 2 BV visibility, 3 both); tu_init_hw opens with BOTH so the static writes land on both
 inline constexpr uint32_t CP_THREAD_CONTROL = 0x17;
+inline constexpr uint32_t CP_CONCURRENT_BIN_DISABLE = 1u << 27;
+inline constexpr uint32_t CP_SET_PSEUDO_REG = 0x56;
+inline constexpr uint32_t DRAW_STRM_ADDRESS = 8;
+inline constexpr uint32_t DRAW_STRM_SIZE_ADDRESS = 9;
+inline constexpr uint32_t PRIM_STRM_ADDRESS = 10;
+inline constexpr uint32_t REG_VSC_UNKNOWN_0D08 = 0x0d08;
 inline constexpr uint32_t CP_SET_THREAD_BR = 1;
 inline constexpr uint32_t CP_SET_THREAD_BV = 2;
 inline constexpr uint32_t CP_SET_THREAD_BOTH = 3;

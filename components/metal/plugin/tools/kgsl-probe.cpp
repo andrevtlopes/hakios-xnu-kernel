@@ -741,10 +741,11 @@ bool zViewsRun(Gpu& gpu, uint32_t L) {
 // one layer and one view first (the depth attachment on the A7XX at all), then two
 bool zViewsStage(Gpu& gpu) { return zViewsRun(gpu, 1) && zViewsRun(gpu, 2); }
 
-bool gmemStage(Gpu& gpu) {
+bool gmemRun(Gpu& gpu, bool binning) {
+    const char* stage = binning ? "binning" : "gmem";
     std::string why;
     auto queue = CommandQueue::make(gpu, &why);
-    if (!queue) return fail("gmem", "no queue: " + why);
+    if (!queue) return fail(stage, "no queue: " + why);
     const uint32_t W = 1920, H = 1080;
     TextureDesc d;
     d.width = W;
@@ -752,7 +753,7 @@ bool gmemStage(Gpu& gpu) {
     d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
     auto tiled = Texture::make(gpu, d, &why);
     auto plain = tiled ? Texture::make(gpu, d, &why) : nullptr;
-    if (!tiled || !plain) return fail("gmem", "no target: " + why);
+    if (!tiled || !plain) return fail(stage, "no target: " + why);
     memset(tiled->contents(), 0xa5, tiled->buffer()->length());
     memset(plain->contents(), 0x5a, plain->buffer()->length());
     const Program program{kernels::tri_color_vs_air, kernels::tri_color_fs_air, Linkage{}, "tri_color"};
@@ -770,17 +771,26 @@ bool gmemStage(Gpu& gpu) {
         draw.viewport = k < 2 ? Viewport{0, 0, double(W), double(H), 0, 1} : Viewport{double(W) / 2, double(H) / 4, double(W) / 3, double(H) / 2, 0, 1};
         auto cb = queue->commandBuffer();
         cb->setGmem(k % 2 == 0);
-        if (!cb->draw(program, pass, draw, Bindings{}, Bindings{})) return fail("gmem", std::string(k % 2 == 0 ? "GMEM" : "sysmem") + " draw refused: " + cb->error());
+        cb->setGmemBinning(binning && k % 2 == 0);
+        if (binning) cb->setGmemOff(CommandBuffer::kGmemWholeArea);
+        if (!cb->draw(program, pass, draw, Bindings{}, Bindings{})) return fail(stage, std::string(k % 2 == 0 ? "GMEM" : "sysmem") + " draw refused: " + cb->error());
+        if (binning && k < 2) {
+            pass.load = LoadAction::kLoad;
+            draw.viewport = Viewport{64, 64, 256, 256, 0, 1};
+            if (!cb->draw(program, pass, draw, Bindings{}, Bindings{})) return fail(stage, "second draw refused: " + cb->error());
+        }
         cb->commit();
         cb->waitUntilCompleted();
         if (cb->status() != CommandBuffer::kCompleted) {
-            return fail("gmem", std::string(k % 2 == 0 ? "GMEM" : "sysmem") + " status " + std::to_string(int(cb->status())) + ": " + cb->error());
+            return fail(stage, std::string(k % 2 == 0 ? "GMEM" : "sysmem") + " status " + std::to_string(int(cb->status())) + ": " + cb->error());
         }
         const auto& c = cb->counts();
         if (k % 2 == 0 && (c.gmemPasses != 1 || c.tiles == 0)) {
-            return fail("gmem", "pass " + std::to_string(k / 2) + " went " + std::to_string(c.gmemPasses) + " GMEM passes of " + std::to_string(c.tiles) + " tiles: " + cb->gmemRefusal());
+            return fail(stage, "pass " + std::to_string(k / 2) + " went " + std::to_string(c.gmemPasses) + " GMEM passes of " + std::to_string(c.tiles) + " tiles: " + cb->gmemRefusal());
         }
-        if (k == 0 && c.tiles != 4) return fail("gmem", "the cleared pass in " + std::to_string(c.tiles) + " tiles, not the 740's 2x2");
+        if (k == 0 && c.tiles != 4) return fail(stage, "the cleared pass used " + std::to_string(c.tiles) + " tiles instead of 4");
+        if (c.binnedPasses != uint32_t(binning && k % 2 == 0)) return fail(stage, "unexpected binned pass count: " + std::to_string(c.binnedPasses));
+        if (binning && !queue->binningOk()) return fail(stage, "visibility stream overflow");
         if (k < 2) ms[k] = cb->gpuNanoseconds() / 1e6;
     }
     uint32_t differ = 0, drawn = 0, firstX = 0, firstY = 0;
@@ -793,19 +803,23 @@ bool gmemStage(Gpu& gpu) {
             if (memcmp(a + 4 * x, b + 4 * x, 4) != 0 && differ++ == 0) firstX = x, firstY = y;
         }
     }
-    writeBmp(*tiled, "/data/local/tmp/hakios-metal/gmem.bmp");   // (the picture the tiles made)
-    if (drawn == 0) return fail("gmem", "the sysmem reference drew nothing");
+    if (!binning) writeBmp(*tiled, "/data/local/tmp/hakios-metal/gmem.bmp");
+    if (drawn == 0) return fail(stage, "the sysmem reference drew nothing");
     if (differ != 0) {
         const uint8_t* a = static_cast<const uint8_t*>(tiled->contents()) + firstY * tiled->bytesPerRow() + 4 * firstX;
         const uint8_t* b = static_cast<const uint8_t*>(plain->contents()) + firstY * plain->bytesPerRow() + 4 * firstX;
         char m[200];
         snprintf(m, sizeof m, "%u of %u pixels differ from sysmem; the first (%u,%u) %02x%02x%02x%02x against %02x%02x%02x%02x", differ, W * H, firstX, firstY,
                  a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
-        return fail("gmem", m);
+        return fail(stage, m);
     }
-    printf("gmem     ok 1920x1080 cleared and drawn in 4 GMEM tiles, then loaded and drawn again: every pixel as sysmem's (%u drawn), %.3f ms in GMEM against %.3f in sysmem\n", drawn, ms[0], ms[1]);
+    printf("%-8s ok 1920x1080 drawn in 4 %sGMEM tiles, then loaded and drawn again: every pixel matches sysmem (%u drawn), %.3f ms in GMEM against %.3f in sysmem\n",
+           stage, binning ? "binned " : "", drawn, ms[0], ms[1]);
     return true;
 }
+
+bool gmemStage(Gpu& gpu) { return gmemRun(gpu, false); }
+bool binningStage(Gpu& gpu) { return gmemRun(gpu, true); }
 
 bool texStage(Gpu& gpu) {
     std::string why;
@@ -894,7 +908,7 @@ int main(int argc, char** argv) {
     }
     Gpu gpu(std::move(t));
     struct Stage { const char* name; bool (*fn)(Gpu&); };
-    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage}, {"views", viewsStage}, {"amp", ampStage}, {"ampfs", ampFsStage}, {"zviews", zViewsStage}, {"gmem", gmemStage}};
+    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage}, {"views", viewsStage}, {"amp", ampStage}, {"ampfs", ampFsStage}, {"zviews", zViewsStage}, {"gmem", gmemStage}, {"binning", binningStage}};
     std::vector<const Stage*> chosen;
     for (int i = 1; i < argc; i++) {
         for (const Stage& s : stages) if (!strcmp(argv[i], s.name)) chosen.push_back(&s);

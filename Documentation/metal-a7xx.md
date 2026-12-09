@@ -53,7 +53,7 @@ A7XX needs writes that the A6XX path never makes. Turnip's `tu_init_hw<A7XX>` (`
   magic registers (`a740_raw_magic_regs`).
 - `VPC_UNKNOWN_CNTL` and `RB_A2D_DEST_BUFFER_ARRAY_PITCH` (`tu_init_hw_rp`); `emit_rb_ccu_cntl<A7XX>` and
   `emit_vpc_attr_buf<A7XX>`.
-- `CP_BV_BR_COUNT_OPS` and a BV preamble (`CP_SET_AMBLE`) for binning. A sysmem pass needs neither.
+- The GMEM binning pass uses serialized BR execution. `CP_SET_AMBLE` installs the tile-resume preamble. Concurrent BV/BR binning would need its own synchronization.
 
 For each driver stage, capture the stream Turnip writes for the same work on the Quest, and compare it with ours.
 
@@ -147,7 +147,12 @@ stores, `CCU_RESOLVE_CLEAN` for the blit cache; then the sysmem CCU and register
 top and bin alignment (`GmemPlan::top/alignW/alignH/maxW/maxH`; the 740's 96 x 32, no power of two). Served: one-sample
 colour attachments, uncompressed, no depth, stencil, resolve or framebuffer fetch.
 
-Next: the binning pass on A7XX; depth, MSAA and fetch in its GMEM; stencil in a layered pass.
+A7XX binning sets the VSC addresses through `CP_SET_PSEUDO_REG`, retains the VSC pitch and limit registers, and
+cleans UCHE before the tile commands consume the visibility streams. The bin preamble restores the VSC state
+after a context switch at a tile boundary. The Quest's `binning` stage compares both a clear pass and a load pass
+in four binned tiles against sysmem at 1920×1080.
+
+Next: depth, MSAA resolve and framebuffer fetch in A7XX GMEM, then stencil in a layered pass.
 
 ## Bring-up
 

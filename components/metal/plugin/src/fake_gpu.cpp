@@ -1495,6 +1495,10 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             fault("a draw of the binning pass without GRAS_BIN_CONTROL and VFD_MODE_CNTL in BINNING_PASS");
             return false;
         }
+        if (isA7xx(chipId_) && ((reg(REG_A6XX_GRAS_BIN_CONTROL) | reg(REG_A6XX_RB_BIN_CONTROL)) & (3u << 22))) {
+            fault("A7XX binning with BUFFERS_LOCATION set");
+            return false;
+        }
         stats_.binnedDraws++;
         return true;
     }
@@ -2315,7 +2319,53 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
         } else {
             switch (h.opcode) {
             case a7xx::CP_THREAD_CONTROL:
+                if (h.count != 1) {
+                    fault("CP_THREAD_CONTROL without a control word");
+                    return false;
+                }
+                threadControl_ = p[0];
                 break;
+            case a7xx::CP_SET_PSEUDO_REG:
+                if (!isA7xx(chipId_) || h.count == 0 || h.count % 3 != 0) {
+                    fault("CP_SET_PSEUDO_REG without A7XX address triples");
+                    return false;
+                }
+                for (uint32_t j = 0; j < h.count; j += 3) {
+                    if (p[j] < a7xx::DRAW_STRM_ADDRESS || p[j] > a7xx::PRIM_STRM_ADDRESS) {
+                        fault("CP_SET_PSEUDO_REG outside A7XX's VSC address range");
+                        return false;
+                    }
+                    vscAddresses_[p[j] - a7xx::DRAW_STRM_ADDRESS] = p[j + 1] | uint64_t(p[j + 2]) << 32;
+                }
+                break;
+            case CP_SET_AMBLE: {
+                if (h.count != 3 || (p[2] & CP_SET_AMBLE_2_TYPE__MASK) != CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE)) {
+                    fault("CP_SET_AMBLE without a bin preamble descriptor");
+                    return false;
+                }
+                const uint64_t addr = p[0] | uint64_t(p[1]) << 32;
+                const uint32_t words = p[2] & CP_SET_AMBLE_2_DWORDS__MASK;
+                if ((words != 0 && at(addr, 4ull * words) == nullptr) || (words == 0 && addr != 0)) {
+                    fault("CP_SET_AMBLE with an invalid bin preamble address");
+                    return false;
+                }
+                binPreamble_ = {addr, words};
+                break;
+            }
+            case CP_MEM_TO_REG: {
+                const uint32_t vscState = REG_A6XX_VSC_STATE_REG(0) | (kNumVscPipes << CP_MEM_TO_REG_0_CNT__SHIFT);
+                if (h.count != 3 || p[0] != vscState) {
+                    fault("CP_MEM_TO_REG without a VSC state restore");
+                    return false;
+                }
+                const auto* src = at(p[1] | uint64_t(p[2]) << 32, 4ull * kNumVscPipes);
+                if (src == nullptr) {
+                    fault("CP_MEM_TO_REG VSC state outside every buffer");
+                    return false;
+                }
+                for (uint32_t j = 0; j < kNumVscPipes; j++) memcpy(&regs_[REG_A6XX_VSC_STATE_REG(j)], src + 4 * j, 4);
+                break;
+            }
             case pm4::kNop:
             case pm4::kWaitForIdle:
             case pm4::kWaitMemWrites:
@@ -2396,6 +2446,10 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                         fault("RM6_BIN_VISIBILITY outside a pass or inside a tile");
                         return false;
                     }
+                    if (isA7xx(chipId_) && threadControl_ != (a7xx::CP_SET_THREAD_BR | a7xx::CP_CONCURRENT_BIN_DISABLE)) {
+                        fault("A7XX binning requires serialized BR execution");
+                        return false;
+                    }
                     binning_ = true;
                     stats_.binningPasses++;
                     for (uint32_t pipe = 0; pipe < kNumVscPipes; pipe++) regs_[REG_A6XX_VSC_STATE_REG(pipe)] = vscVisible_;
@@ -2420,12 +2474,21 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                         return false;
                     }
                     inTile_ = false;
+                    const auto [at, words] = binPreamble_;
+                    if (words != 0) {
+                        // Exercise the resume path after a tile, where hardware may drop the VSC registers.
+                        for (uint32_t pipe = 0; pipe < kNumVscPipes; pipe++) regs_[REG_A6XX_VSC_STATE_REG(pipe)] = 0;
+                        if (!execute(at, words, depth + 1)) return false;
+                    }
                 }
                 break;
             case CP_SET_BIN_DATA5_OFFSET: {
-                // a tile's streams, at offsets from VSC_DRAW_STRM_ADDRESS, VSC_DRAW_STRM_SIZE_ADDRESS and VSC_PRIM_STRM_ADDRESS
-                if (h.count != 4 || !inTile_ || at(reg64(REG_A6XX_VSC_DRAW_STRM_ADDRESS) + p[1], 4) == nullptr ||
-                    at(reg64(REG_A6XX_VSC_DRAW_STRM_SIZE_ADDRESS) + p[2], 4) == nullptr || at(reg64(REG_A6XX_VSC_PRIM_STRM_ADDRESS) + p[3], 4) == nullptr) {
+                const bool a7 = isA7xx(chipId_);
+                const uint64_t draw = a7 ? vscAddresses_[0] : reg64(REG_A6XX_VSC_DRAW_STRM_ADDRESS);
+                const uint64_t size = a7 ? vscAddresses_[1] : reg64(REG_A6XX_VSC_DRAW_STRM_SIZE_ADDRESS);
+                const uint64_t prim = a7 ? vscAddresses_[2] : reg64(REG_A6XX_VSC_PRIM_STRM_ADDRESS);
+                if (h.count != 4 || !inTile_ || at(draw + p[1], 4) == nullptr ||
+                    at(size + p[2], 4) == nullptr || at(prim + p[3], 4) == nullptr) {
                     fault("CP_SET_BIN_DATA5_OFFSET not of 4 words, outside a tile, or its streams outside every buffer");
                     return false;
                 }
@@ -2738,6 +2801,15 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                 }
                 const uint32_t reg = p[0] & CP_REG_TO_MEM_0_REG__MASK;
                 const uint64_t to = p[1] | uint64_t(p[2]) << 32;
+                if (p[0] == (REG_A6XX_VSC_STATE_REG(0) | CP_REG_TO_MEM_0_CNT(kNumVscPipes))) {
+                    uint8_t* d = at(to, 4ull * kNumVscPipes);
+                    if (d == nullptr) {
+                        fault("CP_REG_TO_MEM VSC state outside every buffer");
+                        return false;
+                    }
+                    for (uint32_t j = 0; j < kNumVscPipes; j++) memcpy(d + 4 * j, &regs_[reg + j], 4);
+                    break;
+                }
                 uint8_t* d = at(to, 8);
                 if (reg != 0x0980 || !(p[0] & CP_REG_TO_MEM_0_64B) || d == nullptr || to % 8 != 0) {
                     fault(text("CP_REG_TO_MEM of register %#x to %#llx: the fake serves CP_ALWAYS_ON_COUNTER, 64-bit, into a buffer", reg, to));
@@ -2836,6 +2908,9 @@ void FakeGpu::run(const Job& job) {
     gfxIbosFrom_ = 0;
     gfxIboUnits_ = 0;
     passBegun_ = ccuCntlWritten_ = ccuCntlAfterWfi_ = lastWasWfi_ = inTile_ = binning_ = predicate_ = predicateSet_ = false;
+    threadControl_ = 0;
+    std::fill(std::begin(vscAddresses_), std::end(vscAddresses_), 0);
+    binPreamble_ = {};
     for (DrawGroup& g : groups_) g = DrawGroup{};
     drawsInSubmission_ = drawsWithoutCcuFlush_ = drawsWithoutCacheFlush_ = drawsWithoutDepthFlush_ = 0;
     written_.clear();

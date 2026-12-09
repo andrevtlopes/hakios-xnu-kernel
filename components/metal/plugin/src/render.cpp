@@ -1299,6 +1299,72 @@ void tableStart(uint8_t* tableCpu) {
     memset(tableCpu + kTableHoleAt, 0, 64);
 }
 
+void staticPassRegs(pm4::Stream& stream, uint64_t table, const Options& o, bool binPreamble = false) {
+    const bool a7 = o.gen >= 7;
+    if (a7) {
+        // tu6_init_static_regs<A7XX>'s head: RB_CCU_CNTL's static half, then the chip's magic registers
+        reg(stream, REG_A6XX_RB_CCU_CNTL, a7xx::rbCcuCntlStatic());
+        if (o.magic) {
+            for (const a7xx::MagicReg& m : a7xx::kA740MagicRegs) reg(stream, m.reg, m.value);
+        }
+    }
+    for (const RegWrite& w : kStaticState) {
+        if (a7) {
+            // the A6XX-only writes tu6_init_static_regs skips on A7XX (diff-a7xx.py's "gone" list, as far as
+            // this table has them), and HLSQ_CONTROL_5_REG at its A7XX home with turnip's static value
+            if (w.reg == REG_A6XX_TPL1_UNKNOWN_B605 || w.reg == REG_A6XX_HLSQ_UNKNOWN_BE00 ||
+                w.reg == REG_A6XX_HLSQ_UNKNOWN_BE01 || w.reg == REG_A6XX_HLSQ_SHARED_CONSTS ||
+                w.reg == REG_A6XX_RB_UNKNOWN_88F0 || w.reg == REG_A6XX_PC_RASTER_CNTL ||
+                w.reg == REG_A6XX_VPC_UNKNOWN_9210 || w.reg == REG_A6XX_VPC_UNKNOWN_9211 ||
+                w.reg == REG_A6XX_HLSQ_DBG_ECO_CNTL) {
+                continue;
+            }
+            if (w.reg == REG_A6XX_HLSQ_CONTROL_5_REG) {
+                reg(stream, a7xx::REG_SP_REG_PROG_ID_3, 0xfc);
+                continue;
+            }
+        }
+        reg(stream, w.reg, w.value);
+    }
+    if (a7) {
+        // tu6_init_static_regs<A7XX>'s remaining writes, as far as this chip takes them (the FD740v3 props:
+        // has_gmem_fast_clear, has_lrz_feedback, has_early_preamble; no gmem vpc attr buf on gen2, and the
+        // shading-rate LUT is left out -- no stage here reads a shading rate)
+        reg(stream, 0xae04, 0);        // SP_NC_MODE_CNTL_2
+        reg(stream, 0xae0f, 0x3f);     // SP_PERFCTR_SHADER_MASK: every stage
+        reg(stream, 0xab20, 0);        // SP_GFX_USIZE
+        reg(stream, 0xb182, 0);        // TPL1_PS_ROTATION_CNTL
+        reg(stream, 0x9236, 0);        // VPC_REPLACE_MODE_CNTL (no invert)
+        reg(stream, 0x9300, 0);        // VPC_ROTATION_CNTL
+        reg(stream, 0x9306, 1);        // VPC_SO_OVERRIDE.DISABLE
+        reg(stream, 0xb183, 0);        // TPL1_PS_SWIZZLE_CNTL
+        reg(stream, 0x80af, 0);        // GRAS_SC_SCREEN_SCISSOR_CNTL
+        reg(stream, 0x9602, 0);        // VPC_LB_MODE_CNTL
+        reg(stream, 0x9e72, 0);        // PC_CONTEXT_SWITCH_GFX_PREEMPTION_MODE
+        reg(stream, 0xb309, 0x82);     // TPL1_MODE_CNTL: ISAMMODE_GL (2) | DESTDATATYPEOVERRIDE
+        reg(stream, 0xa007, 0);        // VFD_RENDER_MODE
+        reg(stream, 0x8864, 0);        // RB_ALPHA_TEST_CNTL: alpha test off
+        reg64(stream, 0xb302, table + kTableBorderColorAt);   // TPL1_GFX_BORDER_COLOR_BASE
+        reg64(stream, 0xb180, table + kTableBorderColorAt);   // TPL1_CS_BORDER_COLOR_BASE
+        // the BR-only registers (turnip guards them with a BR conditional; the thread switch is its other way):
+        // the FD740v3's RB_DBG_ECO_CNTL magic value, RB_RBP_CNTL 0, RB_UNKNOWN_8E09 7
+        if (!binPreamble) command1(stream, a7xx::CP_THREAD_CONTROL, a7xx::CP_SET_THREAD_BR);
+        reg(stream, REG_A6XX_RB_DBG_ECO_CNTL, 0x00000001);
+        reg(stream, 0x8e01, 0);        // RB_RBP_CNTL
+        reg(stream, 0x8e09, 0x7);      // RB_UNKNOWN_8E09
+        if (!binPreamble) command1(stream, a7xx::CP_THREAD_CONTROL, a7xx::CP_SET_THREAD_BOTH);
+        // TPL1_BICUBIC_WEIGHTS_TABLE[0..4] (tu6_init_static_regs<A7XX>)
+        regs(stream, 0xb608, {0, 0x3fe05ff4, 0x3fa0ebee, 0x3f5193ed, 0x3f0243f0});
+        reg(stream, 0x9885, 128 * 1024);   // PC_HS_BUFFER_SIZE (TU_TESS<A7XX>::PARAM_SIZE)
+        reg(stream, 0x9886, 8 * 1024);     // PC_TF_BUFFER_SIZE (TU_TESS<A7XX>::FACTOR_SIZE)
+        reg(stream, REG_A6XX_SP_FS_CTRL_REG0, 0);   // no leftover FS early preamble runs (has_early_preamble)
+        reg(stream, a7xx::REG_SP_VS_CONST_CONFIG, hlsqVsCntl(8));   // the zero-instance constlen workaround
+        // tu_init_hw_rp<A7XX>
+        reg(stream, a7xx::REG_VPC_UNKNOWN_CNTL, 0);
+        reg(stream, a7xx::REG_RB_A2D_DEST_BUFFER_ARRAY_PITCH, 0);
+    }
+}
+
 // steps 1 to 3 of a pass: the batch start, the CCU set to sysmem, the pass begin -- what a draw and a Clear without a
 // draw both need before the 2D engine or the 3D pipe writes the target
 void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, const Options& o) {
@@ -1332,68 +1398,7 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
         reg(stream, a7 ? a7xx::REG_SP_UPDATE_CNTL : REG_A6XX_HLSQ_INVALIDATE_CMD,
             a7 ? a7xx::spUpdateCntlAll() : hlsqInvalidateCmdAll());
         stream.waitForIdle();
-        if (a7) {
-            // tu6_init_static_regs<A7XX>'s head: RB_CCU_CNTL's static half, then the chip's magic registers
-            reg(stream, REG_A6XX_RB_CCU_CNTL, a7xx::rbCcuCntlStatic());
-            if (o.magic) {
-                for (const a7xx::MagicReg& m : a7xx::kA740MagicRegs) reg(stream, m.reg, m.value);
-            }
-        }
-        for (const RegWrite& w : kStaticState) {
-            if (a7) {
-                // the A6XX-only writes tu6_init_static_regs skips on A7XX (diff-a7xx.py's "gone" list, as far as
-                // this table has them), and HLSQ_CONTROL_5_REG at its A7XX home with turnip's static value
-                if (w.reg == REG_A6XX_TPL1_UNKNOWN_B605 || w.reg == REG_A6XX_HLSQ_UNKNOWN_BE00 ||
-                    w.reg == REG_A6XX_HLSQ_UNKNOWN_BE01 || w.reg == REG_A6XX_HLSQ_SHARED_CONSTS ||
-                    w.reg == REG_A6XX_RB_UNKNOWN_88F0 || w.reg == REG_A6XX_PC_RASTER_CNTL ||
-                    w.reg == REG_A6XX_VPC_UNKNOWN_9210 || w.reg == REG_A6XX_VPC_UNKNOWN_9211 ||
-                    w.reg == REG_A6XX_HLSQ_DBG_ECO_CNTL) {
-                    continue;
-                }
-                if (w.reg == REG_A6XX_HLSQ_CONTROL_5_REG) {
-                    reg(stream, a7xx::REG_SP_REG_PROG_ID_3, 0xfc);
-                    continue;
-                }
-            }
-            reg(stream, w.reg, w.value);
-        }
-        if (a7) {
-            // tu6_init_static_regs<A7XX>'s remaining writes, as far as this chip takes them (the FD740v3 props:
-            // has_gmem_fast_clear, has_lrz_feedback, has_early_preamble; no gmem vpc attr buf on gen2, and the
-            // shading-rate LUT is left out -- no stage here reads a shading rate)
-            reg(stream, 0xae04, 0);        // SP_NC_MODE_CNTL_2
-            reg(stream, 0xae0f, 0x3f);     // SP_PERFCTR_SHADER_MASK: every stage
-            reg(stream, 0xab20, 0);        // SP_GFX_USIZE
-            reg(stream, 0xb182, 0);        // TPL1_PS_ROTATION_CNTL
-            reg(stream, 0x9236, 0);        // VPC_REPLACE_MODE_CNTL (no invert)
-            reg(stream, 0x9300, 0);        // VPC_ROTATION_CNTL
-            reg(stream, 0x9306, 1);        // VPC_SO_OVERRIDE.DISABLE
-            reg(stream, 0xb183, 0);        // TPL1_PS_SWIZZLE_CNTL
-            reg(stream, 0x80af, 0);        // GRAS_SC_SCREEN_SCISSOR_CNTL
-            reg(stream, 0x9602, 0);        // VPC_LB_MODE_CNTL
-            reg(stream, 0x9e72, 0);        // PC_CONTEXT_SWITCH_GFX_PREEMPTION_MODE
-            reg(stream, 0xb309, 0x82);     // TPL1_MODE_CNTL: ISAMMODE_GL (2) | DESTDATATYPEOVERRIDE
-            reg(stream, 0xa007, 0);        // VFD_RENDER_MODE
-            reg(stream, 0x8864, 0);        // RB_ALPHA_TEST_CNTL: alpha test off
-            reg64(stream, 0xb302, table + kTableBorderColorAt);   // TPL1_GFX_BORDER_COLOR_BASE
-            reg64(stream, 0xb180, table + kTableBorderColorAt);   // TPL1_CS_BORDER_COLOR_BASE
-            // the BR-only registers (turnip guards them with a BR conditional; the thread switch is its other way):
-            // the FD740v3's RB_DBG_ECO_CNTL magic value, RB_RBP_CNTL 0, RB_UNKNOWN_8E09 7
-            command1(stream, a7xx::CP_THREAD_CONTROL, a7xx::CP_SET_THREAD_BR);
-            reg(stream, REG_A6XX_RB_DBG_ECO_CNTL, 0x00000001);
-            reg(stream, 0x8e01, 0);        // RB_RBP_CNTL
-            reg(stream, 0x8e09, 0x7);      // RB_UNKNOWN_8E09
-            command1(stream, a7xx::CP_THREAD_CONTROL, a7xx::CP_SET_THREAD_BOTH);
-            // TPL1_BICUBIC_WEIGHTS_TABLE[0..4] (tu6_init_static_regs<A7XX>)
-            regs(stream, 0xb608, {0, 0x3fe05ff4, 0x3fa0ebee, 0x3f5193ed, 0x3f0243f0});
-            reg(stream, 0x9885, 128 * 1024);   // PC_HS_BUFFER_SIZE (TU_TESS<A7XX>::PARAM_SIZE)
-            reg(stream, 0x9886, 8 * 1024);     // PC_TF_BUFFER_SIZE (TU_TESS<A7XX>::FACTOR_SIZE)
-            reg(stream, REG_A6XX_SP_FS_CTRL_REG0, 0);   // no leftover FS early preamble runs (has_early_preamble)
-            reg(stream, a7xx::REG_SP_VS_CONST_CONFIG, hlsqVsCntl(8));   // the zero-instance constlen workaround
-            // tu_init_hw_rp<A7XX>
-            reg(stream, a7xx::REG_VPC_UNKNOWN_CNTL, 0);
-            reg(stream, a7xx::REG_RB_A2D_DEST_BUFFER_ARRAY_PITCH, 0);
-        }
+        staticPassRegs(stream, table, o);
         {
             uint32_t w[3] = {setDrawState0(0, CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0), 0, 0};
             stream.packet(CP_SET_DRAW_STATE, w, 3);
@@ -2911,9 +2916,30 @@ static void condExec(pm4::Stream& stream, const pm4::Stream& body) {
     }
 }
 
+void a7GmemRegs(pm4::Stream& stream) {
+    reg(stream, a7xx::REG_RB_BUFFER_CNTL, 0);
+    reg(stream, 0x8e06, 0);   // RB_UNKNOWN_8E06
+    reg(stream, 0x8007, 0);   // GRAS_UNKNOWN_8007
+    reg(stream, 0x8110, 2);   // GRAS_UNKNOWN_8110
+    reg(stream, 0x8e09, 4);   // RB_UNKNOWN_8E09
+    reg(stream, a7xx::REG_RB_CLEAR_TARGET, 1);   // CLEAR_MODE_GMEM
+}
+
+void encodeA7BinningPreamble(pm4::Stream& stream, uint64_t table, const Options& o, uint64_t vsc) {
+    stream.waitForIdle();
+    staticPassRegs(stream, table, o, true);
+    stream.waitForIdle();
+    reg(stream, a7xx::REG_RB_CCU_CACHE_CNTL, a7xx::rbCcuCacheCntlGmem());
+    a7GmemRegs(stream);
+    const uint64_t state = vsc + uint64_t(kNumVscPipes) * kVscDrawPitch + kVscStateAt;
+    const uint32_t restore[] = {REG_A6XX_VSC_STATE_REG(0) | (kNumVscPipes << CP_MEM_TO_REG_0_CNT__SHIFT),
+                                uint32_t(state), uint32_t(state >> 32)};
+    stream.packet(CP_MEM_TO_REG, restore, 3);
+}
+
 void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& plan, const std::vector<std::pair<uint64_t, uint32_t>>& bodies,
                 uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear, const uint32_t (*clearWords)[4], uint64_t vsc,
-                uint32_t resolve) {
+                uint32_t resolve, std::pair<uint64_t, uint32_t> binPreamble) {
     const auto [W, H] = windowOf(pass);
     const bool a7 = o.gen >= 7;
     // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
@@ -2930,12 +2956,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         stream.waitForIdle();
         reg(stream, a7xx::REG_RB_CCU_CACHE_CNTL, a7xx::rbCcuCacheCntlGmem());
         command1(stream, CP_SKIP_IB2_ENABLE_GLOBAL, 0);
-        reg(stream, a7xx::REG_RB_BUFFER_CNTL, 0);
-        reg(stream, 0x8e06, 0);   // RB_UNKNOWN_8E06
-        reg(stream, 0x8007, 0);   // GRAS_UNKNOWN_8007
-        reg(stream, 0x8110, 2);   // GRAS_UNKNOWN_8110
-        reg(stream, 0x8e09, 4);   // RB_UNKNOWN_8E09
-        reg(stream, a7xx::REG_RB_CLEAR_TARGET, 1);   // CLEAR_MODE_GMEM
+        a7GmemRegs(stream);
     } else {
         reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlGmem());
     }
@@ -2999,6 +3020,21 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     };
     crumb(0xa);
     if (vsc != 0) {
+        if (a7) {
+            // Serialize visibility and rendering on BR, as Turnip does. BR's tile packets read the
+            // stream addresses from CP pseudo-registers even when it is also producing the streams.
+            command1(stream, a7xx::CP_THREAD_CONTROL, a7xx::CP_SET_THREAD_BR | a7xx::CP_CONCURRENT_BIN_DISABLE);
+            const uint32_t addresses[] = {
+                a7xx::DRAW_STRM_ADDRESS, uint32_t(drawStrm), uint32_t(drawStrm >> 32),
+                a7xx::DRAW_STRM_SIZE_ADDRESS, uint32_t(drawSizes), uint32_t(drawSizes >> 32),
+                a7xx::PRIM_STRM_ADDRESS, uint32_t(primStrm), uint32_t(primStrm >> 32),
+            };
+            stream.packet(a7xx::CP_SET_PSEUDO_REG, addresses, 9);
+            const auto [at, words] = binPreamble;
+            const uint32_t amble[] = {uint32_t(at), uint32_t(at >> 32),
+                                      CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE) | CP_SET_AMBLE_2_DWORDS(words)};
+            stream.packet(CP_SET_AMBLE, amble, 3);
+        }
         // the binning pass (emit_binning_pass): the whole window, RM6_BIN_VISIBILITY, the bins' layout, every draw once
         regs(stream, REG_A6XX_GRAS_SC_WINDOW_SCISSOR_TL, {regXY(plan.x0, plan.y0), regXY(plan.x0 + plan.cols * plan.binW - 1, plan.y0 + plan.rows * plan.binH - 1)});
         command1(stream, CP_SET_MARKER, setMarker0(RM6_BIN_VISIBILITY));
@@ -3008,11 +3044,12 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         reg(stream, REG_A6XX_VFD_MODE_CNTL, A6XX_VFD_MODE_CNTL_RENDER_MODE(BINNING_PASS));
         const uint32_t binning = binControl(BINNING_PASS, BUFFERS_IN_GMEM, o.binControlLrzFeedback ? LRZ_FEEDBACK_EARLY_LRZ_LATE_Z : LRZ_FEEDBACK_NONE,
                                             plan.binW, plan.binH) | (o.binControlLrzFeedback ? 0u : A6XX_GRAS_BIN_CONTROL_FORCE_LRZ_WRITE_DIS);
-        reg(stream, REG_A6XX_GRAS_BIN_CONTROL, binning);
-        reg(stream, REG_A6XX_RB_BIN_CONTROL, binning);
+        const uint32_t binningCtl = binning & ~(a7 ? (3u << 22) : 0u);
+        reg(stream, REG_A6XX_GRAS_BIN_CONTROL, binningCtl);
+        reg(stream, REG_A6XX_RB_BIN_CONTROL, binningCtl);
         reg(stream, REG_A6XX_RB_BIN_CONTROL2, A6XX_RB_BIN_CONTROL2_BINW(plan.binW) | A6XX_RB_BIN_CONTROL2_BINH(plan.binH));
         reg(stream, REG_A6XX_VSC_BIN_SIZE, vscBinSize(plan.binW, plan.binH));
-        reg64(stream, REG_A6XX_VSC_DRAW_STRM_SIZE_ADDRESS, drawSizes);
+        if (!a7) reg64(stream, REG_A6XX_VSC_DRAW_STRM_SIZE_ADDRESS, drawSizes);
         reg(stream, REG_A6XX_VSC_BIN_COUNT, vscBinCount(plan.cols, plan.rows));
         {
             uint32_t pipes[kNumVscPipes] = {};
@@ -3024,10 +3061,16 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
             }
             stream.registers(REG_A6XX_VSC_PIPE_CONFIG_REG, pipes, kNumVscPipes);
         }
-        regs(stream, REG_A6XX_VSC_PRIM_STRM_ADDRESS, {uint32_t(primStrm), uint32_t(primStrm >> 32), kVscPrimPitch, kVscPrimPitch - 64});
-        regs(stream, REG_A6XX_VSC_DRAW_STRM_ADDRESS, {uint32_t(drawStrm), uint32_t(drawStrm >> 32), kVscDrawPitch, kVscDrawPitch - 64});
-        reg(stream, REG_A6XX_PC_POWER_CNTL, kMagicPcPowerCntl);
-        reg(stream, REG_A6XX_VFD_POWER_CNTL, kMagicPcPowerCntl);
+        if (a7) {
+            regs(stream, REG_A6XX_VSC_PRIM_STRM_PITCH, {kVscPrimPitch, kVscPrimPitch - 64});
+            regs(stream, REG_A6XX_VSC_DRAW_STRM_PITCH, {kVscDrawPitch, kVscDrawPitch - 64});
+            reg(stream, a7xx::REG_VSC_UNKNOWN_0D08, 0);
+        } else {
+            regs(stream, REG_A6XX_VSC_PRIM_STRM_ADDRESS, {uint32_t(primStrm), uint32_t(primStrm >> 32), kVscPrimPitch, kVscPrimPitch - 64});
+            regs(stream, REG_A6XX_VSC_DRAW_STRM_ADDRESS, {uint32_t(drawStrm), uint32_t(drawStrm >> 32), kVscDrawPitch, kVscDrawPitch - 64});
+            reg(stream, REG_A6XX_PC_POWER_CNTL, kMagicPcPowerCntl);
+            reg(stream, REG_A6XX_VFD_POWER_CNTL, kMagicPcPowerCntl);
+        }
         event(stream, UNK_2C);
         reg(stream, REG_A6XX_RB_WINDOW_OFFSET, regXY(0, 0));
         reg(stream, REG_A6XX_SP_TP_WINDOW_OFFSET, regXY(0, 0));
@@ -3037,9 +3080,15 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         }
         event(stream, UNK_2D);
         // the VSC wrote through the UCHE and the command processor reads the streams uncached: flushed and waited for
-        stream.waitForIdle();
-        eventTimestamp(stream, CACHE_FLUSH_TS, table + kTableBinFlushAt, kBinFlushValue, false);
-        waitForWord(stream, table + kTableBinFlushAt, kBinFlushValue);
+        if (a7) {
+            const uint32_t clean = a7xx::eventWrite7_0(a7xx::CACHE_CLEAN, false);
+            stream.packet(CP_EVENT_WRITE, &clean, 1);
+            stream.waitForIdle();
+        } else {
+            stream.waitForIdle();
+            eventTimestamp(stream, CACHE_FLUSH_TS, table + kTableBinFlushAt, kBinFlushValue, false);
+            waitForWord(stream, table + kTableBinFlushAt, kBinFlushValue);
+        }
         stream.waitForMe();
         crumb(1);
         // A stream past its pipe's limit is cut short and its tiles would miss draws: the command processor compares each
@@ -3056,6 +3105,12 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                     stream.packet(CP_COND_WRITE5, w, 8);
                 }
             }
+            stream.packet(CP_WAIT_MEM_WRITES, nullptr, 0);
+        }
+        if (a7) {
+            const uint64_t state = drawSizes + kVscStateAt;
+            const uint32_t save[] = {REG_A6XX_VSC_STATE_REG(0) | CP_REG_TO_MEM_0_CNT(kNumVscPipes), uint32_t(state), uint32_t(state >> 32)};
+            stream.packet(CP_REG_TO_MEM, save, 3);
             stream.packet(CP_WAIT_MEM_WRITES, nullptr, 0);
         }
         // (and what the VSC says it wrote: VSC_STATE, VSC_PRIM_STRM_SIZE and VSC_DRAW_STRM_SIZE, 32 pipes each, after the word)
@@ -3217,6 +3272,10 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     ccuFlushFor(stream, o.gen, PC_CCU_RESOLVE_TS, table + kTableBlitFlushAt, kBlitFlushValue);
     stream.waitForIdle();
     if (a7) {
+        if (vsc != 0) {
+            const uint32_t amble[] = {0, 0, CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE)};
+            stream.packet(CP_SET_AMBLE, amble, 3);
+        }
         // back to the sysmem CCU (tu_emit_cache_flush_ccu<A7XX> from GMEM: the caches dropped, nothing to clean) and the
         // sysmem pass's registers this pass moved: every buffer in sysmem, clears in sysmem, RB_UNKNOWN_8E06 the static
         // table's, RB_UNKNOWN_8E09 the BR-only 7 the batch start writes
@@ -4011,7 +4070,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     // encodeInPass). A draw a tile cannot replay ends a GMEM pass and opens a sysmem one of its own.
     std::string gmemWhy;
     // (A7XX, the first step of its GMEM port: single-sample colour attachments alone, none compressed, no depth or stencil,
-    // no resolve, no framebuffer fetch -- what kgsl-probe's gmem stage measures -- and no binning pass)
+    // no resolve or framebuffer fetch)
     auto a7Tileable = [&]() {
         if (options.gen < 7) return true;
         if (program.fs.fbRead) return false;
@@ -4687,7 +4746,7 @@ void CommandBuffer::closePass() {
         // alert left out of most frames while a finger moved on it. Such a pass draws every draw in its few tiles: its
         // draws' USE_VISIBILITY is ignored under CP_SET_VISIBILITY_OVERRIDE 1.
         uint64_t vsc = 0;
-        if ((open_->options.gmemBinning || gmemBinning_) && open_->options.gen < 7 && queue_.binningOk() && plan.x0 == 0 && plan.y0 == 0) {
+        if ((open_->options.gmemBinning || gmemBinning_) && queue_.binningOk() && plan.x0 == 0 && plan.y0 == 0) {
             std::shared_ptr<Buffer> v = queue_.vscBuffer(&why);
             if (v == nullptr) {
                 retirePass();
@@ -4708,8 +4767,22 @@ void CommandBuffer::closePass() {
         // than 2^20 words, which one IB2 ran modulo 2^20)
         std::vector<std::pair<uint64_t, uint32_t>> bodies;
         for (const auto& [first, words] : pm4::ibRuns(w)) bodies.emplace_back(ib.gpuAddress() + 4ull * first, words);
+        std::pair<uint64_t, uint32_t> binPreamble;
+        if (vsc != 0 && tileOptions.gen >= 7) {
+            pm4::Stream preamble;
+            render::encodeA7BinningPreamble(preamble, open_->table, tileOptions, vsc);
+            Piece piecePreamble;
+            const size_t bytes = preamble.size() * sizeof(uint32_t);
+            if (!piece(bytes, &piecePreamble, &why)) {
+                retirePass();
+                fail(std::string("no memory for the GMEM bin preamble: ") + why);
+                return;
+            }
+            std::memcpy(piecePreamble.contents(), preamble.words().data(), bytes);
+            binPreamble = {piecePreamble.gpuAddress(), uint32_t(preamble.size())};
+        }
         render::encodeGmem(tiles, open_->pass, plan, bodies, open_->table, tileOptions, load, store, open_->read != 0,
-                           open_->clears, open_->clearWords, vsc, resolving);
+                           open_->clears, open_->clearWords, vsc, resolving, binPreamble);
         for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
             const Texture* r = i == 0 ? open_->pass.resolve : open_->pass.more[i - 1].resolve;
             if ((resolving >> i) & 1) {
