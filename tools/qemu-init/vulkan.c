@@ -124,6 +124,14 @@ vulkan_boot_test(unsigned mode)
 	error = syscall6(SYS_mkdir, (long)"/mnt/hakios/lib", 0755, 0, 0, 0, 0);
 	if (error)
 		goto failed;
+	if (mode == 6) {
+		char *stereo[] = { "/sbin/launchd", "vkchroot", "/hakios/metal-stereo", NULL };
+		step = "metal-stereo";
+		if (copy_bundle_file("metal-stereo") || run_in_runtime(stereo))
+			goto failed;
+		say("Metal guest: passed\n");
+		return;
+	}
 	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
 		if (copy_bundle_file(files[i])) {
 			step = files[i];
@@ -154,7 +162,7 @@ vulkan_boot_test(unsigned mode)
 	say("Vulkan guest: passed\n");
 	return;
 failed:
-	say("Vulkan guest: failed at ");
+	say(mode == 6 ? "Metal guest: failed at " : "Vulkan guest: failed at ");
 	say(step);
 	if (error) {
 		say(": ");

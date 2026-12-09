@@ -528,6 +528,9 @@ start_with_stack(long *stack)
 					vulkan_boot_test((unsigned)(mode - '0'));
 					break;
 				}
+			} else if (same(args[i], "virtio_gpu_metal_test=1")) {
+				vulkan_boot_test(6);
+				break;
 			} else if (same(args[i], "virtio_gpu_user_test=1")) {
 				int failed = spawn_gpu_probe("gpufill", "present") ||
 				    spawn_gpu_probe("gputriangle", NULL);

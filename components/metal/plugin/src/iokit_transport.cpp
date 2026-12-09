@@ -67,8 +67,7 @@ private:
 std::unique_ptr<Transport> openKernelGpu(std::string* why) {
     io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosGPU"));
     if (s == 0) {
-        *why = "no HakiosGPU service: the kernel has not started the GPU (gpu=1, the firmware in fw-gpu/, the phone)";
-        return nullptr;
+        return openVirtGpu(why);
     }
     io_connect_t c = 0;
     kern_return_t r = IOServiceOpen(s, mach_task_self(), 0, &c);

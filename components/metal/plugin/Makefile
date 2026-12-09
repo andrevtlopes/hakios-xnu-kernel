@@ -90,7 +90,7 @@ test: $(HOSTOUT)/tests $(if $(strip $(MESA)),$(KERNEL_BC))
 KGSLOUT = out/kgsl$(if $(strip $(MESA)),-mesa)
 KGSL = $(filter-out src/c_api.cpp,$(CORE)) src/kgsl_transport.cpp tools/kgsl-probe.cpp
 
-$(KGSLOUT)/kgsl-probe: $(KGSL) Makefile $(wildcard include/hakios-metal/*.hpp) $(wildcard tests/fixtures/*.hpp) \
+$(KGSLOUT)/kgsl-probe: $(KGSL) tools/stereo-pass.hpp Makefile $(wildcard include/hakios-metal/*.hpp) $(wildcard tests/fixtures/*.hpp) \
 		$(if $(strip $(MESA)),$(MESA_BUILD)/src/compiler/air/libair.a)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -static -pthread -o $@ $(KGSL) $(HOSTLIBS)
@@ -128,9 +128,9 @@ IOS_CXXFLAGS += -DHAKIOS_METAL_CACHE_BUILD='"$(IOS_CACHE_BUILD)"'
 endif
 endif
 
-out/ios/libhakios-metal.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp $(wildcard include/hakios-metal/*.hpp)
+out/ios/libhakios-metal.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp src/virtgpu_transport.cpp ../../../include/board/virtio_gpu_user.h $(wildcard include/hakios-metal/*.hpp)
 	@mkdir -p out/ios/obj
-	cd out/ios/obj && for f in $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp; do \
+	cd out/ios/obj && for f in $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp src/virtgpu_transport.cpp; do \
 		$(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include -c ../../../$$f || exit 1; done
 	rm -f $@ && $(IOS_AR) $@ out/ios/obj/*.o
 
@@ -153,3 +153,19 @@ tests/fixtures/%_bc.hpp: out/host/kernels/%.bc tools/bc-header.py
 
 clean:
 	rm -rf out
+
+# Compile the two offline guest fixtures with the Linux ir3_compiler, then link on macOS.
+ifneq ($(filter guest-stereo-fixtures,$(MAKECMDGOALS)),)
+.PHONY: guest-stereo-fixtures
+guest-stereo-fixtures: out/guest-stereo/tri_flat_vs_740.hpp out/guest-stereo/stereo_fs_740.hpp
+out/guest-stereo/%_740.hpp: out/host/kernels/%.bc $(IR3_COMPILER)
+	@mkdir -p $(dir $@)
+	$(IR3_COMPILER) --chip-id 0x43050b00 -o $@ -n $*_740 $< > $(@:.hpp=.listing)
+
+endif
+
+GUEST_STEREO_SRC = $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp src/virtgpu_transport.cpp tools/guest-stereo.cpp
+out/guest-stereo/metal-stereo: $(GUEST_STEREO_SRC) tools/stereo-pass.hpp out/guest-stereo/stereo_fs_740.hpp \
+		out/guest-stereo/tri_flat_vs_740.hpp $(wildcard include/hakios-metal/*.hpp) ../../../include/board/virtio_gpu_user.h
+	xcrun --sdk xros clang++ -target arm64-apple-xros1.0 -O2 -std=c++17 -Iinclude -Iout/guest-stereo \
+		$(GUEST_STEREO_SRC) -framework IOKit -framework CoreFoundation -Wl,-U,_hakios_bench_mark -o $@

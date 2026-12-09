@@ -113,6 +113,8 @@ struct CompiledProgram {
 };
 
 // whether a compiler is in this build
+// The native API exposes a single physical GPU. Select it before compiling on worker threads.
+bool selectCompilerChip(uint32_t chip);
 bool hasCompiler();
 
 // A function constant's value as the pipeline supplies it (MTLFunctionConstantValues): INDEX is the module's

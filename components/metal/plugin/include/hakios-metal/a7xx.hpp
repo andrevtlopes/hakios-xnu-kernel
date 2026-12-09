@@ -16,6 +16,8 @@
 
 namespace hakios::metal::a7xx {
 
+inline constexpr uint32_t kQuest3ChipId = 0x43050b00;
+
 // The generation of a chip id: A7xx ids start with 0x43 (0x43050a01 the A740, 0x43050b00 the Quest 3's, 0x43051401 the
 // A750); the A6xx ones with their major number (0x06030500 the phone's A635)
 constexpr uint32_t generationOf(uint32_t chipId) { return (chipId >> 24) == 0x43 ? 7 : 6; }

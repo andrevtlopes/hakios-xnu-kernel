@@ -52,6 +52,7 @@
 
 #include "hakios-metal/command.hpp"
 #include "hakios-metal/compiler.hpp"
+#include "stereo-pass.hpp"
 #include "hakios-metal/gpu.hpp"
 #include "hakios-metal/pm4.hpp"
 #include "hakios-metal/render.hpp"
@@ -65,6 +66,7 @@
 #include "../tests/fixtures/tri_flat_vs_bc.hpp"
 #include "../tests/fixtures/tri_fb_fs_bc.hpp"
 #include "../tests/fixtures/tri_tex_fs_air.hpp"
+#include "../tests/fixtures/stereo_fs_bc.hpp"
 #include "../tests/fixtures/tri_amp_vs_air.hpp"
 #include "../tests/fixtures/tri_amp_fs_air.hpp"
 
@@ -1054,6 +1056,18 @@ bool mesaFetchStage(Gpu& gpu) {
     return gmemFetchRun(gpu, linked->program, stage);
 }
 
+bool stereoStage(Gpu& gpu) {
+    using namespace kernels;
+    std::string why;
+    std::shared_ptr<CompiledStage> vs = compileStage(tri_flat_vs_bc, tri_flat_vs_bc_size, &why);
+    if (!vs) return fail("stereo", why);
+    std::shared_ptr<CompiledStage> fs = compileStage(stereo_fs_bc, stereo_fs_bc_size, &why);
+    if (!fs) return fail("stereo", why);
+    auto program = linkProgram(vs, fs, PixelFormat::kRGBA8Unorm, &why);
+    if (!program) return fail("stereo", why);
+    return stereoPass(gpu, program->program, why) || fail("stereo", why);
+}
+
 bool texStage(Gpu& gpu) {
     std::string why;
     auto queue = CommandQueue::make(gpu, &why);
@@ -1149,13 +1163,17 @@ int main(int argc, char** argv) {
         return 2;
     }
     Gpu gpu(std::move(t));
+    if (!selectCompilerChip(gpu.chipId())) {
+        fprintf(stderr, "kgsl-probe: unsupported GPU %#x\n", gpu.chipId());
+        return 2;
+    }
     struct Stage { const char* name; bool (*fn)(Gpu&); bool needsCompiler = false; };
     const Stage stages[] = {
         {"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId},
         {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage},
         {"views", viewsStage}, {"amp", ampStage}, {"ampfs", ampFsStage}, {"zviews", zViewsStage},
         {"gmem", gmemStage}, {"binning", binningStage}, {"gmem-z", gmemDepthStage}, {"gmem-fb", gmemFetchStage},
-        {"sviews", stencilViewsStage}, {"mesa-fb", mesaFetchStage, true},
+        {"sviews", stencilViewsStage}, {"mesa-fb", mesaFetchStage, true}, {"stereo", stereoStage, true},
     };
     std::vector<const Stage*> chosen;
     for (int i = 1; i < argc; i++) {

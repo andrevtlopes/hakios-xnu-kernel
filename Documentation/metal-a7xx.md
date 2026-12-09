@@ -178,6 +178,18 @@ The linked probe is `components/metal/plugin/out/kgsl-mesa/kgsl-probe`. Its `mes
 compiles the AIR vertex and fragment shaders at runtime, performs two dependent 4×
 framebuffer fetches across seven tiles, and checks the resolved image.
 
+**Inside the guest.** `src/virtgpu_transport.cpp` speaks the msm native-context protocol over
+`/dev/hakios-virtgpu`. `hakios_metal_open` falls back to it when there is no `HakiosGPU` service. Two details:
+- The wire's pipe is `MSM_PIPE_3D0` (0x10), not the driver's `kPipe3D`. The host refuses any other pipe, and the chip
+  ID then reads as 0.
+- The guest holds one submission at a time, so each submit waits for its own fence.
+
+`tools/guest-stereo.cpp` is a visionOS program that renders the `stereo` pass. It draws two views of an atlas into a
+2-layer array and checks 4096 exact pixels per eye. Its shaders are FD740 fixtures compiled offline
+(`make guest-stereo-fixtures`), because the guest build has no Mesa. It is booted with `virtio_gpu_metal_test=1`
+(`METAL_TEST=1 tools/qemu/quest/run-shot.sh`). On 2026-12-09 it passed in HakiOS on the Quest, as the `stereo` kgsl-probe
+stage does on Android.
+
 ## Bring-up
 
 1. **One table per chip.** Make the chip facts and the moved registers depend on the chip id, keeping the
@@ -190,6 +202,6 @@ framebuffer fetches across seven tiles, and checks the resolved image.
    blits; a compute dispatch (the `fill_id` fixture); one sysmem draw; then the CoreAnimation passes.
 3. **The compiler.** ir3 compiles for the chip it is given. Check that Mesa 25.0.7 knows 0x43050b00 (it was added for
    the Quest 3); if not, compile as the FD740 (0x43050a01) or move to a newer Mesa.
-4. **Inside the VM.** A transport speaking the msm native-context protocol over `/dev/hakios-virtgpu`, the way Turnip
+4. **Inside the VM** (done: `virtgpu_transport.cpp`, above). A transport speaking the msm native-context protocol over `/dev/hakios-virtgpu`, the way Turnip
    in the guest does. Or `HakiosGPU` given a virtio backend ([driver gaps](roadmap.md#xnu-virtio-gpu-driver-gaps)).
    An IOSurface as a GPU buffer (request 0x7e) needs one of the two to import guest memory.

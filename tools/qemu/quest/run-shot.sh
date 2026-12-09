@@ -32,7 +32,7 @@ case "${CAPTURE:-0}" in
   *) echo 'CAPTURE must be 0, 1 or 2.' >&2; exit 1 ;;
 esac
 set --
-if [ "${VULKAN_TEST:-0}" = 1 ]; then
+if [ "${VULKAN_TEST:-0}" = 1 ] || [ "${METAL_TEST:-0}" = 1 ]; then
   set -- -drive "file=${RUNTIME_DISK:?set RUNTIME_DISK},format=raw,if=none,id=runtime,readonly=on" \
     -device virtio-blk-device,drive=runtime
 fi
@@ -44,7 +44,10 @@ fi
   "$@" -monitor none -serial file:quest.serial -no-reboot -nic none -global virtio-mmio.force-legacy=false \
   -trace 'enable=virtio_gpu_cmd_*,file=quest.trace' 2>quest.err &
 qpid=$!
-if [ "${VULKAN_TEST:-0}" = 1 ]; then
+if [ "${METAL_TEST:-0}" = 1 ]; then
+  result='Metal guest: '
+  success='Metal guest: passed'
+elif [ "${VULKAN_TEST:-0}" = 1 ]; then
   result='Vulkan guest: '
   success='Vulkan guest: passed'
 elif [ "${USER_TEST:-0}" = 1 ]; then

@@ -1,6 +1,8 @@
 #include "hakios-metal/compiler.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include "hakios-metal/a7xx.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
@@ -30,7 +32,15 @@
 namespace hakios::metal {
 
 namespace {
+std::atomic<uint32_t> physicalChip{0};
 thread_local std::vector<LinkedFunction> tLinked;   // LinkedScope's
+}
+
+bool selectCompilerChip(uint32_t chip) {
+    if (chip == 0) chip = a6xx::kChipId;
+    if (chip != a6xx::kChipId && chip != a7xx::kQuest3ChipId) return false;
+    uint32_t previous = 0;
+    return physicalChip.compare_exchange_strong(previous, chip) || previous == chip;
 }
 
 LinkedScope::LinkedScope(std::vector<LinkedFunction> functions) : saved_(std::move(tLinked)) { tLinked = std::move(functions); }
@@ -123,10 +133,10 @@ namespace {
 // one thread compiles is what the same compilation alone makes: sweep -j compares them word for word.
 struct ThreadCompiler {
     ir3_compiler* compiler = nullptr;
-    ThreadCompiler() {
+    explicit ThreadCompiler(uint32_t chip) {
         fd_dev_id id{};
         id.gpu_id = 0;
-        id.chip_id = a6xx::kChipId;
+        id.chip_id = chip;
         // A framebuffer fetch (nir_texop_txf_ms_fb) through the FS's own texture table, at the slot after its last
         // texture, as turnip has it (tu_device.cc: -1): the zero default would make it a bindless read of descriptor
         // set 0, which this driver never binds
@@ -135,7 +145,7 @@ struct ThreadCompiler {
         // the GLSL type cache, which ir3 uses for the driver UBOs' types (get_driver_ubo_type: a module's constant table
         // is read through one); a reference for each compiler, given back with it
         glsl_type_singleton_init_or_ref();
-        compiler = ir3_compiler_create(nullptr, &id, fd_dev_info_raw(&id), &options);
+        if (const auto* info = fd_dev_info_raw(&id)) compiler = ir3_compiler_create(nullptr, &id, info, &options);
     }
     ~ThreadCompiler() {
         if (compiler != nullptr) ir3_compiler_destroy(compiler);
@@ -144,8 +154,12 @@ struct ThreadCompiler {
 };
 
 ir3_compiler* theCompiler() {
-    thread_local ThreadCompiler mine;   // (made at a thread's first compilation, gone with the thread)
-    return mine.compiler;
+    if (physicalChip.load() == a7xx::kQuest3ChipId) {
+        thread_local ThreadCompiler quest(a7xx::kQuest3ChipId);
+        return quest.compiler;
+    }
+    thread_local ThreadCompiler phone(a6xx::kChipId);
+    return phone.compiler;
 }
 
 bool refuse(std::string* why, const std::string& text) {
@@ -576,6 +590,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
             for (char ch : l.name) key = (key ^ uint8_t(ch)) * 0x100000001b3ull;
         }
         key ^= size;
+        key ^= physicalChip.load() == a7xx::kQuest3ChipId ? a7xx::kQuest3ChipId : a6xx::kChipId;
         if (translatedAgain(key, t)) {
             phase("air_to_nir (a copy)");
         }
@@ -1512,7 +1527,7 @@ bool hasCompiler() { return theCompiler() != nullptr; }
 
 std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
     if (theCompiler() == nullptr) {
-        refuse(why, "ir3 has no compiler for chip 0x06030500");
+        refuse(why, "ir3 has no compiler for the selected GPU");
         return nullptr;
     }
     Translation t;
@@ -1641,7 +1656,8 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
             h[1] = (h[1] ^ b) * 0x1000193ull + (h[1] >> 29);
         }
     };
-    const uint32_t layout[3] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel)), iboBase};
+    const uint32_t layout[] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel)), iboBase,
+                               physicalChip.load() == a7xx::kQuest3ChipId ? a7xx::kQuest3ChipId : a6xx::kChipId};
     mix(kCacheBuild, strlen(kCacheBuild));
     mix(layout, sizeof(layout));
     mix(bitcode, size);
@@ -1803,7 +1819,7 @@ std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionC
 
 bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t binding, size_t length,
                              std::vector<uint8_t>* mask, std::string* why) {
-    if (theCompiler() == nullptr) return refuse(why, "ir3 has no compiler for chip 0x06030500");
+    if (theCompiler() == nullptr) return refuse(why, "ir3 has no compiler for the selected GPU");
     // the function's NIR as a specialisation starts from (the kept translation of the module), nothing folded
     KnownBuffer none;
     none.binding = binding;
@@ -1916,7 +1932,7 @@ std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t si
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
                                            const KnownBuffer* known, uint32_t fbSamples) {
     if (theCompiler() == nullptr) {
-        refuse(why, "ir3 has no compiler for chip 0x06030500");
+        refuse(why, "ir3 has no compiler for the selected GPU");
         return nullptr;
     }
     if (std::unique_ptr<CompiledStage> s = compileStageCached(bitcode, size, constants, iboBase, known, fbSamples)) return s;

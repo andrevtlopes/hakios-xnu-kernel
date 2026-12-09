@@ -119,6 +119,7 @@ public:
 // HakiosGPU's user client (Darwin only: src/iokit_transport.cpp). nullptr when there is no such service: no gpu=1,
 // no firmware, QEMU, or not the phone.
 std::unique_ptr<Transport> openKernelGpu(std::string* why);
+std::unique_ptr<Transport> openVirtGpu(std::string* why);
 // Qualcomm's kgsl (/dev/kgsl-3d0), Linux and Android only (src/kgsl_transport.cpp): the driver as a plain program on a
 // device with an Adreno, for bringing it up on another GPU without a VM (Documentation/metal-a7xx.md)
 std::unique_ptr<Transport> openKgslGpu(std::string* why);
