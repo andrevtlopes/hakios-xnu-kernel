@@ -1986,6 +1986,8 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 	int error;
 
 	switch (ap->a_command) {
+	case FSIOC_KERNEL_ROOTAUTH:             /* a read-write root: taken as it is (apfs_vnops.c's apfs_vnop_ioctl) */
+		return 0;
 	case RW_APFSIOC_MARK_PURGEABLE:
 		return 0;
 	case SPOTLIGHT_IOC_GET_MOUNT_TIME:

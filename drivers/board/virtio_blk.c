@@ -493,11 +493,17 @@ blk_attach(struct blk_device *d, int slot)
 void
 hakios_virtio_blk_init(void)
 {
+	static bool started;
 	uint32_t enabled = 0;
 	vm_offset_t bus;
 	struct blk_device *d = &blk_dev;
 	int slot;
 
+	/* once: the root lookup starts it early for rd=rvblk0 (hakios_virtio_blk_root), the drivers' turn comes later */
+	if (started) {
+		return;
+	}
+	started = true;
 	if (!PE_parse_boot_argn("virtio_blk", &enabled, sizeof(enabled)) || !enabled) {
 		return;
 	}
@@ -546,6 +552,18 @@ hakios_virtio_blk_init(void)
 		return;
 	}
 	printf("virtio-blk: no block device on the bus\n");
+}
+
+/*
+ * rd=rvblk0: the system volume served by the host (QEMU) is the root, rather than a copy of it held in guest
+ * memory. The root is looked up (IOFindBSDRoot) before the board's drivers start, so this starts the device
+ * itself. The block device's number, or NODEV when there is none.
+ */
+dev_t
+hakios_virtio_blk_root(void)
+{
+	hakios_virtio_blk_init();
+	return blk_ready ? makedev(blk_bmajor, 0) : NODEV;
 }
 
 void

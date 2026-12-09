@@ -9,6 +9,7 @@
 #include <libkern/OSAtomic.h>
 #include <libkern/libkern.h>
 #include <miscfs/apfs/apfs.h>
+#include <sys/fsctl.h>         /* FSIOC_KERNEL_ROOTAUTH */
 #include <sys/attr.h>
 #include <sys/dirent.h>
 #include <sys/errno.h>
@@ -1202,10 +1203,17 @@ apfs_vnop_reclaim(struct vnop_reclaim_args *ap)
  * No ioctl or fsctl means anything here.  ENOTTY is what callers take for "this filesystem
  * does not have that"; the default, ENOTSUP, is not -- the Darwin dyld, probing the root
  * volume for APFS features, gives up on it.
+ *
+ * Except FSIOC_KERNEL_ROOTAUTH: bsd_init asks a root that is not a RAM disk (rd=rvblk0, the system volume
+ * QEMU serves) whether its seal was verified, and panics on an error. Nothing here verifies Apple's seal, as
+ * nothing here checks a signature (AMFI's stand-in, launchd_unsecure_cache): the volume is taken as it is.
  */
 static int
-apfs_vnop_ioctl(__unused struct vnop_ioctl_args *ap)
+apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 {
+	if (ap->a_command == FSIOC_KERNEL_ROOTAUTH) {
+		return 0;
+	}
 	return ENOTTY;
 }
 

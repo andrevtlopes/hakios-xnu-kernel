@@ -2073,9 +2073,27 @@ void
 hakios_apfs_check_init(void)
 {
 	uint32_t mode = 0;
+	uint32_t var_md1 = 0;
 	thread_t th;
 
 	apfs_volume_mount();
+	/*
+	 * var_md1=1 mounts the prepared APFS data volume on /private/var before launchd; md0 holds the system.
+	 * var_dev=mdN names another memory device for it: md0 when the system is not in memory (rd=rvblk0).
+	 */
+	if (PE_parse_boot_argn("var_md1", &var_md1, sizeof(var_md1)) && var_md1 == 1) {
+		char dev[16] = "md1";
+		char from[32];
+		(void)PE_parse_boot_argn("var_dev", dev, sizeof(dev));
+		snprintf(from, sizeof(from), "/dev/%s,rw", dev);
+		int error = kernel_mount("apfs", NULLVP, NULLVP, "/private/var", from,
+		    0, MNT_NOSUID | MNT_NODEV, KERNEL_MOUNT_NOAUTH, vfs_context_kernel());
+		if (error != 0) {
+			printf("apfs: mounting /dev/%s on /private/var failed: %d\n", dev, error);
+		} else {
+			printf("apfs: /dev/%s mounted read-write on /private/var before launchd\n", dev);
+		}
+	}
 
 	if (!PE_parse_boot_argn("apfs_check", &mode, sizeof(mode)) || mode == 0) {
 		return;

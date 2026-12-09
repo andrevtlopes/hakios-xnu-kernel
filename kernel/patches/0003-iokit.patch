@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -564,7 +564,18 @@
+@@ -564,7 +564,18 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
  #endif /* !defined(XNU_TARGET_OS_OSX) */
  
  static uint32_t         gNoIdleFlag = 0;
@@ -21,7 +21,7 @@ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
  static uint32_t         gSwdPanic = 1;
  static uint32_t         gSwdSleepTimeout = 0;
  static uint32_t         gSwdWakeTimeout = 0;
-@@ -1762,6 +1773,13 @@
+@@ -1762,6 +1773,13 @@ IOPMrootDomain::start( IOService * nub )
  #endif /* DEVELOPMENT || DEBUG */
  
  	PE_parse_boot_argn("noidle", &gNoIdleFlag, sizeof(gNoIdleFlag));
@@ -35,7 +35,7 @@ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
  	PE_parse_boot_argn("swd_sleeptimeout", &gSwdSleepTimeout, sizeof(gSwdSleepTimeout));
  	PE_parse_boot_argn("swd_waketimeout", &gSwdWakeTimeout, sizeof(gSwdWakeTimeout));
  	PE_parse_boot_argn("swd_timeout", &gSwdSleepWakeTimeout, sizeof(gSwdSleepWakeTimeout));
-@@ -7809,7 +7827,7 @@
+@@ -7809,7 +7827,7 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
  	// Conditions that prevent idle and demand system sleep.
  
  	do {
@@ -202,7 +202,15 @@ diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -708,7 +708,14 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+@@ -64,6 +64,7 @@ extern "C" {
+ #endif
+ 
+ extern dev_t mdevadd(int devid, uint64_t base, unsigned int size, int phys);
++extern dev_t hakios_virtio_blk_root(void);      /* bsd/dev/board/virtio_blk.c */
+ extern dev_t mdevlookup(int devid);
+ extern void mdevremoveall(void);
+ extern int mdevgetrange(int devid, uint64_t *base, uint64_t *size);
+@@ -708,7 +709,15 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
  	assert(matching);
  	matching->setObject(gIOResourceMatchedKey, gIOBSDKey);
  
@@ -210,7 +218,8 @@ diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
 +	/* rd=mdN, a root on a memory device, needs no file system's driver: no 30-second wait for one */
 +	char rdEarly[kMaxBootVar];
 +	uint64_t bsdWait = 30ULL * kSecondScale;
-+	if (PE_parse_boot_argn("rd", rdEarly, sizeof(rdEarly)) && rdEarly[0] == 'm' && rdEarly[1] == 'd') {
++	if (PE_parse_boot_argn("rd", rdEarly, sizeof(rdEarly)) &&
++	    ((rdEarly[0] == 'm' && rdEarly[1] == 'd') || strcmp(rdEarly, "rvblk0") == 0)) {
 +		bsdWait = kSecondScale / 10;
 +	}
 +
@@ -218,7 +227,7 @@ diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
  		OSSafeReleaseNULL(service);
  	} else {
  		IOLog("!BSD\n");
-@@ -791,6 +798,17 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+@@ -791,6 +800,17 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
  #endif /* __LP64__ */
  				(void)mdevadd(-1, ml_static_ptovirt(ramdParms[0]) >> 12, (unsigned int) (ramdParms[1] >> 12), 0);        /* Initialize it and pass back the device number */
  			}
@@ -236,3 +245,27 @@ diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
  			regEntry->release();                                                            /* Toss the entry */
  		}
  	}
+@@ -799,6 +819,23 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ //	Now check if we are trying to root on a memory device
+ //
+ 
++	/*
++	 * rd=mdN: a memory device; rd=rvblk0: the virtio disk (bsd/dev/board/virtio_blk.c), the host's image served by QEMU, which
++	 * is no IOKit device to be found by its BSD name. Started here: the board's drivers start after the root.
++	 */
++	if (strcmp(rdBootVar, "rvblk0") == 0) {
++		dev_t vblk = hakios_virtio_blk_root();
++		if (vblk == NODEV) {
++			panic("IOFindBSDRoot: rd=rvblk0, but no virtio disk (boot-arg virtio_blk=1, -device virtio-blk-device)");
++		}
++		OSSafeReleaseNULL(matching);
++		*root = vblk;
++		strlcpy(rootName, "rvblk0", rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++
+ 	if ((rdBootVar[0] == 'm') && (rdBootVar[1] == 'd') && (rdBootVar[3] == 0)) {
+ 		dchar = xchar = rdBootVar[2];                                                   /* Get the actual device */
+ 		if ((xchar >= '0') && (xchar <= '9')) {

@@ -10,5 +10,6 @@
 
 void hakios_virtio_blk_init(void);
 bool hakios_virtio_blk_dev(dev_t dev);    /* one of its devices */
+dev_t hakios_virtio_blk_root(void);       /* rd=rvblk0: started now, its block device (NODEV: none) */
 
 #endif /* _SYS_HAKIOS_VIRTIO_BLK_H_ */
