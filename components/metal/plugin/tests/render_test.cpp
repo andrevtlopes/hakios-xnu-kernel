@@ -7522,6 +7522,62 @@ TEST(a_layered_pass_takes_a_depth_array_of_its_layers) {
     }
 }
 
+// GMEM on the 740 (the first step: single-sample colour, no binning pass): a 1920x1080 pass cleared and drawn in the
+// 740's 2x2 bins, then loaded and drawn again, every pixel as the same passes in sysmem give it; the tiles below the
+// 740's colour cache (RB_CCU_CNTL2's GMEM layout), the A7XX tile-begin registers, a resolve group's end after the
+// stores, and the sysmem CCU back after the pass
+TEST(a_pass_on_the_740_is_drawn_in_gmem_as_in_sysmem) {
+    using namespace a6xx;
+    const uint32_t W = 1920, H = 1080;
+    std::vector<uint8_t> pictures[2];
+    for (int gm = 0; gm < 2; gm++) {
+        Rig r(0x43050b00);
+        auto t = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead);
+        memset(t->contents(), gm ? 0xa5 : 0x5a, t->buffer()->length());
+        render::Options o;
+        o.gen = 7;
+        for (int k = 0; k < 2; k++) {
+            RenderPass pass;
+            pass.color0 = t.get();
+            pass.load = k == 0 ? LoadAction::kClear : LoadAction::kLoad;
+            pass.clearColor[1] = 1.0;
+            pass.clearColor[3] = 1.0;
+            Draw d = wholeDraw(3, W, H);
+            if (k == 1) d.viewport = Viewport{double(W) / 2, double(H) / 4, double(W) / 3, double(H) / 2, 0, 1};
+            auto cb = r.queue->commandBuffer();
+            cb->setGmem(gm == 1);
+            CHECK(cb->draw(colorProgram(), pass, d, Bindings{}, Bindings{}, o));
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+            CHECK_EQ(r.fake->stats().faults, 0u);
+            CHECK_EQ(cb->counts().gmemPasses, gm ? 1u : 0u);
+            if (gm == 1 && cb->counts().gmemPasses != 1) std::printf("       sysmem: %s\n", cb->gmemRefusal().c_str());
+            if (gm == 1 && k == 0) CHECK_EQ(cb->counts().tiles, 4u);
+        }
+        const auto* b = static_cast<const uint8_t*>(t->contents());
+        for (uint32_t y = 0; y < H; y++) pictures[gm].insert(pictures[gm].end(), b + y * t->bytesPerRow(), b + y * t->bytesPerRow() + 4 * W);
+    }
+    CHECK(pictures[0] == pictures[1]);
+    // the plan on the 740: below 0x2f4000, bins 96 x 32 aligned
+    {
+        Rig r(0x43050b00);
+        auto t = target(r, W, H, kTextureUsageRenderTarget | kTextureUsageRead);
+        RenderPass pass;
+        pass.color0 = t.get();
+        render::GmemPlan p;
+        CHECK(render::gmemPlan(pass, &p, nullptr, ~0u, false, 7));
+        CHECK_EQ(p.top, 0x2f4000u);
+        CHECK_EQ(p.cols, 2u);
+        CHECK_EQ(p.rows, 2u);
+        CHECK_EQ(p.binW % 96, 0u);
+        CHECK_EQ(p.binH % 32, 0u);
+        CHECK(uint64_t(p.binW) * p.binH * 4 <= 0x2f4000u);
+    }
+    CHECK_EQ(a7xx::rbCcuCacheCntlGmem(), (1u << 2) | (3u << 21) | (0xf4u << 23));
+}
+
 TEST(a_layered_clear_fills_every_layer) {
     Rig r(0x43050b00);
     auto t = arrayTarget(r, 2);

@@ -28,6 +28,9 @@
 //   zviews   a depth array in a layered pass: tri_amp_vs with 2 views (Less, writing) over a 2-layer Depth32Float array
 //            cleared to 1, then tri_color joining the pass at the same z: Less refuses all of it, layer 0 stays red and
 //            layer 1 blue; each layer's depth plane holds as many 0.0 as its layer has pixels drawn
+//   gmem     tiled rendering: a 1920x1080 RGBA8 pass cleared green with tri_color's triangle drawn, once in GMEM (the
+//            clear and the draw in each of the 740's 2x2 bins, loaded nothing, stored) and once in sysmem: the two
+//            pictures byte for byte the same, the first counted as one GMEM pass of 4 tiles
 //   tex      the whole 64x64 quad (six vertices) with tri_tex's FS sampling a 4x4 texture nearest/clamp at tri_color's
 //            varying: every pixel must be one of the 16 texels, and exactly the ten reachable ones must be seen (the FS prefetch and the
 //            texture and sampler state on this GPU)
@@ -232,11 +235,11 @@ const uint8_t* pixelAt(const Texture& t, uint32_t x, uint32_t y) {
     return static_cast<const uint8_t*>(t.contents()) + y * t.bytesPerRow() + x * 4;
 }
 
-// the 64x64 target T as a 24-bit BMP at PATH, for pulling back over adb and looking at (rows bottom-up, BGR)
+// the target T (its width a multiple of 4: BMP rows unpadded) as a 24-bit BMP at PATH, for pulling back over adb and looking at (rows bottom-up, BGR)
 void writeBmp(const Texture& t, const char* path) {
     FILE* f = fopen(path, "wb");
     if (f == nullptr) return;
-    const uint32_t rowBytes = 64 * 3, imageBytes = rowBytes * 64;
+    const uint32_t W = t.width(), H = t.height(), rowBytes = W * 3, imageBytes = rowBytes * H;
     uint8_t header[54] = {};
     header[0] = 'B';
     header[1] = 'M';
@@ -244,7 +247,7 @@ void writeBmp(const Texture& t, const char* path) {
     memcpy(header + 2, &total, 4);
     uint32_t offset = 54;
     memcpy(header + 10, &offset, 4);
-    uint32_t infoSize = 40, width = 64, height = 64;
+    uint32_t infoSize = 40, width = W, height = H;
     uint16_t planes = 1, bpp = 24;
     memcpy(header + 14, &infoSize, 4);
     memcpy(header + 18, &width, 4);
@@ -253,8 +256,8 @@ void writeBmp(const Texture& t, const char* path) {
     memcpy(header + 28, &bpp, 2);
     memcpy(header + 34, &imageBytes, 4);
     fwrite(header, 1, sizeof header, f);
-    for (int y = 63; y >= 0; y--) {
-        for (uint32_t x = 0; x < 64; x++) {
+    for (int y = int(H) - 1; y >= 0; y--) {
+        for (uint32_t x = 0; x < W; x++) {
             const uint8_t* px = pixelAt(t, x, uint32_t(y));
             uint8_t bgr[3] = {px[2], px[1], px[0]};
             fwrite(bgr, 1, 3, f);
@@ -738,6 +741,72 @@ bool zViewsRun(Gpu& gpu, uint32_t L) {
 // one layer and one view first (the depth attachment on the A7XX at all), then two
 bool zViewsStage(Gpu& gpu) { return zViewsRun(gpu, 1) && zViewsRun(gpu, 2); }
 
+bool gmemStage(Gpu& gpu) {
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    if (!queue) return fail("gmem", "no queue: " + why);
+    const uint32_t W = 1920, H = 1080;
+    TextureDesc d;
+    d.width = W;
+    d.height = H;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto tiled = Texture::make(gpu, d, &why);
+    auto plain = tiled ? Texture::make(gpu, d, &why) : nullptr;
+    if (!tiled || !plain) return fail("gmem", "no target: " + why);
+    memset(tiled->contents(), 0xa5, tiled->buffer()->length());
+    memset(plain->contents(), 0x5a, plain->buffer()->length());
+    const Program program{kernels::tri_color_vs_air, kernels::tri_color_fs_air, Linkage{}, "tri_color"};
+    double ms[2] = {};
+    // (k 0 and 1: the Clear and the triangle, in GMEM and in sysmem; 2 and 3: a pass that loads each and draws the triangle
+    // again, smaller and to the right -- what the tiles load must be what the first pass stored)
+    for (int k = 0; k < 4; k++) {
+        RenderPass pass;
+        pass.color0 = k % 2 == 0 ? tiled.get() : plain.get();
+        pass.load = k < 2 ? LoadAction::kClear : LoadAction::kLoad;
+        pass.clearColor[1] = 1.0;
+        pass.clearColor[3] = 1.0;
+        Draw draw;
+        draw.vertexCount = 3;
+        draw.viewport = k < 2 ? Viewport{0, 0, double(W), double(H), 0, 1} : Viewport{double(W) / 2, double(H) / 4, double(W) / 3, double(H) / 2, 0, 1};
+        auto cb = queue->commandBuffer();
+        cb->setGmem(k % 2 == 0);
+        if (!cb->draw(program, pass, draw, Bindings{}, Bindings{})) return fail("gmem", std::string(k % 2 == 0 ? "GMEM" : "sysmem") + " draw refused: " + cb->error());
+        cb->commit();
+        cb->waitUntilCompleted();
+        if (cb->status() != CommandBuffer::kCompleted) {
+            return fail("gmem", std::string(k % 2 == 0 ? "GMEM" : "sysmem") + " status " + std::to_string(int(cb->status())) + ": " + cb->error());
+        }
+        const auto& c = cb->counts();
+        if (k % 2 == 0 && (c.gmemPasses != 1 || c.tiles == 0)) {
+            return fail("gmem", "pass " + std::to_string(k / 2) + " went " + std::to_string(c.gmemPasses) + " GMEM passes of " + std::to_string(c.tiles) + " tiles: " + cb->gmemRefusal());
+        }
+        if (k == 0 && c.tiles != 4) return fail("gmem", "the cleared pass in " + std::to_string(c.tiles) + " tiles, not the 740's 2x2");
+        if (k < 2) ms[k] = cb->gpuNanoseconds() / 1e6;
+    }
+    uint32_t differ = 0, drawn = 0, firstX = 0, firstY = 0;
+    const uint8_t green[4] = {0x00, 0xff, 0x00, 0xff};
+    for (uint32_t y = 0; y < H; y++) {
+        const uint8_t* a = static_cast<const uint8_t*>(tiled->contents()) + y * tiled->bytesPerRow();
+        const uint8_t* b = static_cast<const uint8_t*>(plain->contents()) + y * plain->bytesPerRow();
+        for (uint32_t x = 0; x < W; x++) {
+            if (memcmp(b + 4 * x, green, 4) != 0) drawn++;
+            if (memcmp(a + 4 * x, b + 4 * x, 4) != 0 && differ++ == 0) firstX = x, firstY = y;
+        }
+    }
+    writeBmp(*tiled, "/data/local/tmp/hakios-metal/gmem.bmp");   // (the picture the tiles made)
+    if (drawn == 0) return fail("gmem", "the sysmem reference drew nothing");
+    if (differ != 0) {
+        const uint8_t* a = static_cast<const uint8_t*>(tiled->contents()) + firstY * tiled->bytesPerRow() + 4 * firstX;
+        const uint8_t* b = static_cast<const uint8_t*>(plain->contents()) + firstY * plain->bytesPerRow() + 4 * firstX;
+        char m[200];
+        snprintf(m, sizeof m, "%u of %u pixels differ from sysmem; the first (%u,%u) %02x%02x%02x%02x against %02x%02x%02x%02x", differ, W * H, firstX, firstY,
+                 a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+        return fail("gmem", m);
+    }
+    printf("gmem     ok 1920x1080 cleared and drawn in 4 GMEM tiles, then loaded and drawn again: every pixel as sysmem's (%u drawn), %.3f ms in GMEM against %.3f in sysmem\n", drawn, ms[0], ms[1]);
+    return true;
+}
+
 bool texStage(Gpu& gpu) {
     std::string why;
     auto queue = CommandQueue::make(gpu, &why);
@@ -825,7 +894,7 @@ int main(int argc, char** argv) {
     }
     Gpu gpu(std::move(t));
     struct Stage { const char* name; bool (*fn)(Gpu&); };
-    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage}, {"views", viewsStage}, {"amp", ampStage}, {"ampfs", ampFsStage}, {"zviews", zViewsStage}};
+    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage}, {"views", viewsStage}, {"amp", ampStage}, {"ampfs", ampFsStage}, {"zviews", zViewsStage}, {"gmem", gmemStage}};
     std::vector<const Stage*> chosen;
     for (int i = 1; i < argc; i++) {
         for (const Stage& s : stages) if (!strcmp(argv[i], s.name)) chosen.push_back(&s);

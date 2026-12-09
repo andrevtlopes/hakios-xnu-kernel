@@ -221,7 +221,7 @@ public:
     static constexpr uint64_t kChipId = 0x06030500;      // dt qcom,chipid: an A635-family part, "Adreno 7c+ Gen 3" to Mesa
     // the chip this fake is: the A635 by default; a test sets the Quest 3's 0x43050b00 to run an A7XX stream
     // (a7xx.hpp's generationOf then picks the A7XX spellings in the checks below)
-    void setChipId(uint32_t chipId) { chipId_ = chipId; }
+    void setChipId(uint32_t chipId);   // (an A7XX part's GMEM is the 740's 3 MiB: a7xx::kGmemBytes)
     uint32_t chipId() const { return chipId_; }
     static constexpr uint64_t kSpeedBin = 0x75;          // the phone's fuse value above the chip id, as the probe read it
                                                          // (0x7506030500 on 28 October); Mesa's named row for this part

@@ -172,6 +172,20 @@ constexpr uint32_t rbCcuCacheCntlSysmem() {
     return ((colorOffset >> 12) & 0x1ffu) << 23;   // COLOR_OFFSET bits 23..31 (shr 12); depth offset 0, sizes FULL
 }
 
+// GMEM on the FD740v3: 3 MiB (kgsl's GMEM size), the colour cache in GMEM mode cut to an eighth (a7xx_base's
+// gmem_ccu_color_cache_fraction EIGHTH) at GMEM's end -- turnip's ccu_offset_gmem, no VPC attribute buffer on a7xx_gen2 --
+// and the bins below it; RB_CCU_CACHE_CNTL (RB_CCU_CNTL2) then: COLOR_OFFSET_HI bit 2, COLOR_CACHE_SIZE EIGHTH (3)
+// at 21..22, COLOR_OFFSET's low 21 bits at 23..31 (shr 12), the depth cache FULL at 0 (emit_rb_ccu_cntl<A7XX>, gmem)
+inline constexpr uint32_t kGmemBytes = 3u * 1024 * 1024;
+inline constexpr uint32_t kGmemCcuColorOffset = kGmemBytes - k740NumCcu * k740SysmemPerCcuColorBytes / 8;
+static_assert(kGmemCcuColorOffset == 0x2f4000, "turnip's ccu_offset_gmem for the FD740v3");
+constexpr uint32_t rbCcuCacheCntlGmem() {
+    return ((kGmemCcuColorOffset >> 21) << 2) | (3u << 21) | (((kGmemCcuColorOffset & 0x1fffffu) >> 12) << 23);
+}
+// the bins (freedreno_devices.py FD740v3: tile_align_w 96, tile_align_h 32; A7XX tile_max_w/h 1728)
+inline constexpr uint32_t kTileAlignW = 96, kTileAlignH = 32;
+inline constexpr uint32_t kTileMaxW = 1728, kTileMaxH = 1728;
+
 // SP_UPDATE_CNTL as tu_init_hw writes it on A7XX: every stage state and both UAV kinds, eight bindless bases each
 // (CS_BINDLESS bits 9..16, GFX_BINDLESS bits 17..24; A6XX's shared-const bits do not exist here)
 constexpr uint32_t spUpdateCntlAll() { return 0xffu | (0xffu << 9) | (0xffu << 17); }
@@ -202,6 +216,8 @@ constexpr uint32_t psInitialTexLoadCmd(uint32_t src, uint32_t sampId, uint32_t t
 inline constexpr uint32_t CCU_INVALIDATE_DEPTH = 0x18;
 inline constexpr uint32_t CCU_INVALIDATE_COLOR = 0x19;
 inline constexpr uint32_t CCU_RESOLVE_CLEAN = 0x1a;
+inline constexpr uint32_t CCU_END_RESOLVE_GROUP = 31;   // adreno_pm4.xml, A7XX: a resolve group's end (tu_emit_resolve_group)
+inline constexpr uint32_t kRbCcuDbgEcoCntl = 0x02080000;   // RB_UNKNOWN_8E06 / RB_CCU_DBG_ECO_CNTL, the FD740v3's static value
 inline constexpr uint32_t CCU_CLEAN_DEPTH = 0x20;
 inline constexpr uint32_t CCU_CLEAN_COLOR = 0x21;
 inline constexpr uint32_t LRZ_CACHE_FLUSH = 0x26;

@@ -172,6 +172,19 @@ bool allZero(const uint32_t* d, uint32_t n) {
 }
 }  // namespace
 
+// the CCU's colour cache in GMEM: COLOR_OFFSET (bits 23..31, shr 12) and COLOR_OFFSET_HI (bit 21 of the offset) -- the
+// HI bit at 9 in A6XX's RB_CCU_CNTL, at 2 in A7XX's RB_CCU_CNTL2 (a6xx.xml)
+static uint32_t ccuColorOffset(uint32_t v, uint32_t chipId) {
+    using namespace a6xx;
+    const uint32_t hi = isA7xx(chipId) ? (v >> 2) & 1u : fieldOf(v, A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI__SHIFT);
+    return fieldOf(v, A6XX_RB_CCU_CNTL_COLOR_OFFSET__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET__SHIFT) << A6XX_RB_CCU_CNTL_COLOR_OFFSET__SCALE | hi << 21;
+}
+
+void FakeGpu::setChipId(uint32_t chipId) {
+    chipId_ = chipId;
+    gmem_.assign(isA7xx(chipId) ? a7xx::kGmemBytes : a6xx::kGmemBytes, 0);
+}
+
 FakeGpu::FakeGpu(bool async, uint32_t delayUs, bool recovers) : async_(async), recovers_(recovers), delayUs_(delayUs) {
     if (async_) {
         thread_ = std::thread([this] { worker(); });
@@ -596,9 +609,7 @@ bool FakeGpu::check2d(const uint32_t* d, const char* what, uint32_t i, bool samp
             fault(who + ": GMEM's layout (TILE6_2) outside a tile");
             return false;
         }
-        const uint32_t ccu = reg(REG_A6XX_RB_CCU_CNTL);
-        const uint64_t cache = uint64_t(fieldOf(ccu, A6XX_RB_CCU_CNTL_COLOR_OFFSET__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET__SHIFT)) << A6XX_RB_CCU_CNTL_COLOR_OFFSET__SCALE |
-                               uint64_t(fieldOf(ccu, A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI__SHIFT)) << 21;
+        const uint64_t cache = ccuColorOffset(reg(isA7xx(chipId_) ? a7xx::REG_RB_CCU_CACHE_CNTL : REG_A6XX_RB_CCU_CNTL), chipId_);
         if (pitch != uint64_t(binW) * bpp || base + uint64_t(binW) * binH * bpp > cache ||
             fieldOf(d[2], A6XX_TEX_CONST_2_TYPE__MASK, A6XX_TEX_CONST_2_TYPE__SHIFT) != A6XX_TEX_2D ||
             fieldOf(d[5], A6XX_TEX_CONST_5_DEPTH__MASK, A6XX_TEX_CONST_5_DEPTH__SHIFT) != 1) {
@@ -1249,7 +1260,10 @@ bool FakeGpu::tileState(uint32_t* binW, uint32_t* binH, uint32_t win[4]) {
     const uint32_t g = reg(REG_A6XX_GRAS_BIN_CONTROL), r = reg(REG_A6XX_RB_BIN_CONTROL), r2 = reg(REG_A6XX_RB_BIN_CONTROL2);
     *binW = fieldOf(g, A6XX_GRAS_BIN_CONTROL_BINW__MASK, A6XX_GRAS_BIN_CONTROL_BINW__SHIFT) << A6XX_GRAS_BIN_CONTROL_BINW__SCALE;
     *binH = fieldOf(g, A6XX_GRAS_BIN_CONTROL_BINH__MASK, A6XX_GRAS_BIN_CONTROL_BINH__SHIFT) << A6XX_GRAS_BIN_CONTROL_BINH__SCALE;
-    if (g != r || fieldOf(g, A6XX_GRAS_BIN_CONTROL_BUFFERS_LOCATION__MASK, A6XX_GRAS_BIN_CONTROL_BUFFERS_LOCATION__SHIFT) != BUFFERS_IN_GMEM || *binW == 0 ||
+    // (A7XX has no BUFFERS_LOCATION: its bits 22..23 clear there, RB_BUFFER_CNTL 0 says GMEM instead)
+    const uint32_t location = fieldOf(g, A6XX_GRAS_BIN_CONTROL_BUFFERS_LOCATION__MASK, A6XX_GRAS_BIN_CONTROL_BUFFERS_LOCATION__SHIFT);
+    const bool inGmem = isA7xx(chipId_) ? location == 0 && reg(a7xx::REG_RB_BUFFER_CNTL) == 0 : location == BUFFERS_IN_GMEM;
+    if (g != r || !inGmem || *binW == 0 ||
         *binH == 0 || r2 != (A6XX_RB_BIN_CONTROL2_BINW(*binW) | A6XX_RB_BIN_CONTROL2_BINH(*binH))) {
         fault(text("GRAS_BIN_CONTROL %#llx, RB_BIN_CONTROL %#llx, RB_BIN_CONTROL2 %#llx in a tile: the same bin in all three, in GMEM", g, r, r2));
         return false;
@@ -1260,9 +1274,10 @@ bool FakeGpu::tileState(uint32_t* binW, uint32_t* binH, uint32_t win[4]) {
     win[2] = br & 0x3fff;
     win[3] = br >> 16 & 0x3fff;
     bool offsets = true;
-    for (uint32_t o : {REG_A6XX_RB_WINDOW_OFFSET, REG_A6XX_RB_WINDOW_OFFSET2, REG_A6XX_SP_WINDOW_OFFSET, REG_A6XX_SP_TP_WINDOW_OFFSET}) {
+    for (uint32_t o : {REG_A6XX_RB_WINDOW_OFFSET, REG_A6XX_RB_WINDOW_OFFSET2, REG_A6XX_SP_TP_WINDOW_OFFSET}) {
         offsets = offsets && reg(o) == tl;
     }
+    if (!isA7xx(chipId_)) offsets = offsets && reg(REG_A6XX_SP_WINDOW_OFFSET) == tl;   // (A7XX's is at 0xab21, below)
     if (isA7xx(chipId_)) {
         offsets = offsets && reg(a7xx::REG_SP_WINDOW_OFFSET) == tl && reg(a7xx::REG_TPL1_A2D_WINDOW_OFFSET) == tl;
     }
@@ -2116,8 +2131,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
                                fieldOf(ccu, A6XX_RB_CCU_CNTL_DEPTH_OFFSET__MASK, A6XX_RB_CCU_CNTL_DEPTH_OFFSET__SHIFT) == 0;
         if (inTile_) {
             // the colour cache above every target's bin, and the bins of the targets the stage writes apart
-            const uint32_t at = fieldOf(ccu, A6XX_RB_CCU_CNTL_COLOR_OFFSET__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET__SHIFT) << A6XX_RB_CCU_CNTL_COLOR_OFFSET__SCALE |
-                                fieldOf(ccu, A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI__SHIFT) << 21;
+            const uint32_t at = ccuColorOffset(ccu, chipId_);
             if (!ccuCntlWritten_ || !ccuCntlAfterWfi_) {
                 fault(text("RB_CCU_CNTL (%#llx) in a tile: not written after a WFI", ccu));
                 return false;
@@ -2892,7 +2906,7 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
         // the kernel's table (bsd/dev/hakios.adreno.c, hakios_gpu_parameter), number for number
         switch (p->param) {
         case kParamGpuId: p->value = 0; return 0;                   // "none, the chip ID says it"
-        case kParamGmemSize: p->value = kGmemBytes; return 0;
+        case kParamGmemSize: p->value = gmem_.size(); return 0;
         case kParamChipId: p->value = chipId_ | kSpeedBin << 32; return 0;
         case kParamMaxFreq: p->value = kMaxFrequencyHz; return 0;
         case kParamTimestamp: p->value = uint64_t(nowNs()); return 0;

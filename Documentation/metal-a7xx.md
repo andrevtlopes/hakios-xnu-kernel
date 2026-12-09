@@ -78,6 +78,7 @@ The driver runs on the Quest 3 as a plain Android program, through `src/kgsl_tra
 | amp | `tri_amp_vs` reads `[[amplification_id]]` (red for view 0, blue otherwise), 2 views into 2 layers; then 1 view | layer 0's triangle red and layer 1's blue; with 1 view red (view 0); 0.32 ms on the GPU |
 | ampfs | `tri_color_vs` with `tri_amp_fs`, which reads `[[amplification_id]]` (the VS's colours for view 0, blue otherwise), 2 views into 2 layers; then 1 view | as many pixels in each layer, layer 1's all blue, layer 0's the VS's colours; with 1 view the colours (view 0); 0.36 ms on the GPU |
 | zviews | a Depth32Float 2D array in the pass (Less, writing): `tri_amp_vs` then `tri_color` at the same z; 1 layer and 1 view, then 2 and 2 | the whole triangle (2016 pixels) a layer in the first draw's colour, the second refused everywhere; each depth plane 2016 at 0.0, the rest 1.0; 0.33 ms on the GPU |
+| gmem | a 1920x1080 RGBA8 pass cleared green with `tri_color`'s triangle, then a pass that loads it and draws a smaller one, in GMEM and in sysmem (`gmem.bmp`) | 4 tiles (2x2 bins of 960 x 544); every pixel as sysmem's; 0.90 ms against 0.88 |
 
 The A7xx compute stream is computerator's A7XX path (`include/hakios-metal/a7xx.hpp`, `compute::Options::gen`): the
 moved registers, `SP_CS_WGE_CNTL` and `SP_CS_WIE_CNTL_0/1` in place of the HLSQ pair, `SP_CS_NDRANGE_7`, the A7XX cache
@@ -137,7 +138,16 @@ Depth on A7XX: `RB_DEPTH_BUFFER_INFO` gained `TILEMODE` (bits 5-6) and `RB_STENC
 cleared depth kept 120 of its 2016 pixels. A layered pass takes a single-sample depth 2D array of at least its layers
 (`RB_DEPTH_BUFFER_ARRAY_PITCH` its layer, the Clear filling each); a stencil or resolve beside it is still refused.
 
-Next: GMEM on A7XX; stencil in a layered pass.
+GMEM on A7XX, first step (no binning pass: every tile replays every draw): `encodeGmem` with the A7XX spellings --
+`RB_CCU_CNTL2` in its GMEM layout (the colour cache an eighth, 48 KiB, at 0x2f4000 below GMEM's 3 MiB; the bins below
+it), `tu7_emit_tile_render_begin_regs` (`RB_BUFFER_CNTL` 0, 8E06 0, 8007 0, 8110 2, 8E09 4, clears aimed at GMEM),
+`BUFFERS_LOCATION` left out of the bin controls, `SP_WINDOW_OFFSET` at 0xab21 and the A2D window offset per tile,
+`RB_BLIT_INFO.BUFFER_ID` on each event blit and `CCU_END_RESOLVE_GROUP` after the loads and clears and after the
+stores, `CCU_RESOLVE_CLEAN` for the blit cache; then the sysmem CCU and registers back. The plan takes the chip's GMEM
+top and bin alignment (`GmemPlan::top/alignW/alignH/maxW/maxH`; the 740's 96 x 32, no power of two). Served: one-sample
+colour attachments, uncompressed, no depth, stencil, resolve or framebuffer fetch.
+
+Next: the binning pass on A7XX; depth, MSAA and fetch in its GMEM; stencil in a layered pass.
 
 ## Bring-up
 

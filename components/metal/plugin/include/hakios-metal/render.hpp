@@ -569,6 +569,11 @@ struct GmemPlan {
     // kGmemSquareBins; Maps' 133 bins of 128 x 96) -- Maps' pass 11.31 against 11.28 ms, the window server's 8.15 against
     // 8.58, the Control Center 58.4 against 58.2 frames a second: Maps' draws reach most bins of either shape
     bool square = false;
+    // the chip's GMEM (gmemPlan's GEN): the top of what the bins may use -- the CCU's colour cache above it in GMEM
+    // mode -- and the bins' alignment and largest size (freedreno_devices.py tile_align_w/h, tile_max_w/h). A6XX's
+    // are a6xx.hpp's (the 7c3's 512 KiB); the 740's 3 MiB below a colour cache of 6 x 64 KiB / 8 (a7xx.hpp), bins
+    // 96 x 32 aligned -- 96 is no power of two -- up to 1728 x 1728
+    uint32_t top = 491520, alignW = 32, alignH = 16, maxW = 1024, maxH = 1008;   // (a6xx.hpp's, static_assert in render.cpp)
     uint32_t tiles() const { return cols * rows; }
 };
 // whether PASS can be drawn in GMEM and how: its colour attachments the window's size, linear, 4 or 8 bytes a pixel, of
@@ -583,7 +588,7 @@ struct GmemPlan {
 // three, the first screen's bin was a quarter of GMEM and the bins 32 rows tall, 56 of them, where a third and 48 rows
 // do -- 38. False with *why otherwise (the pass then runs in sysmem, as before).
 // SQUARE: the bins' shape (GmemPlan::square).
-bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t likely = ~0u, bool square = false);
+bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t likely = ~0u, bool square = false, uint32_t gen = 6);
 // the attachments a draw of PROGRAM writes or reads in PASS (drawnAttachments and its framebuffer fetches), as a mask
 uint32_t gmemNeeds(const Program& program, const RenderPass& pass);
 // PLAN's bins over the render area AREA (X0 Y0 X1 Y1 inclusive, inside the window): turnip's tiling of a render area
