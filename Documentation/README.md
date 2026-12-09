@@ -11,6 +11,7 @@
 | [qemu.md](qemu.md) | The kernel in QEMU: booted as a phone boots it, its own root and shell; the network, a second disk, sound, input, processes, threads; what `make qemu` holds. |
 | [roadmap.md](roadmap.md) | The master plan: spatial visionOS on the Quest 3, its phases and status, the virtio-gpu driver gaps, device identity, Metal and OpenXR. |
 | [spatial-feasibility.md](spatial-feasibility.md) | Phase 7: where visionOS gets its eye images and head pose (wakeboardd and the R1 coprocessor), and where to feed the Quest's pose instead. |
+| [metal-a7xx.md](metal-a7xx.md) | Phase 8: what the Metal driver must change for the Quest 3's Adreno 740 (A7xx), from `tools/diff-a7xx.py`, and how to bring it up there. |
 | [whats-new.ru.md](whats-new.ru.md) | In Russian: what changed in the last days, in a page, each with its document. |
 | [phone-test.ru.md](phone-test.ru.md) | In Russian: a day with the phone -- the runs in order, what each must say, Bluetooth step by step, what to send back. |
 | [quickstart.ru.md](quickstart.ru.md) | In Russian: from a clean Ubuntu to one image for your own phone, booted with one command; a phone in its own repository; the commands of everyday work. |

@@ -1,0 +1,74 @@
+# The Metal driver on the Quest 3's Adreno 740 (the A7xx generation)
+
+Phase 8, item 1 of the [roadmap](roadmap.md). The Metal driver (`components/metal/plugin`, [metal-plugin.md](metal-plugin.md))
+writes the A6xx generation's registers and packets for one chip, the phone's Adreno 642L (chip id 0x06030500), and
+refuses any other (`hakios_metal_chip_known`). This page lists what the Quest 3's GPU takes differently, and how to bring
+the driver up on it.
+
+## The chip
+
+Mesa's `freedreno_devices.py` (26.2.8) has an entry for the Quest 3 of its own: chip id **0x43050b00**, "FD740v3",
+A7XX gen 2, with `num_ccu = 6` (the 642L has 2), tiles aligned to 96x32 and at most 2016x2032, 32 VSC pipes, 32 KB of
+compute shared memory, wave granularity 2 and `fibers_per_sp = 128 * 2 * 16` (both as on the 642L), and its own magic
+registers. Every number in the `this chip` part of `a6xx.hpp` has to be read again from that entry.
+
+## Registers, fields, events and packets
+
+`components/metal/plugin/tools/diff-a7xx.py` reads every constant of `a6xx.hpp` and compares it with Mesa's register
+database, which marks each register, field and value with the generations it applies to. Mesa renamed many registers
+after 25.0.7 (the version `a6xx.hpp` follows), so it matches registers by offset and fields by their bits:
+
+```sh
+python3 -I components/metal/plugin/tools/diff-a7xx.py build/quest/turnip/src/src/freedreno/registers/adreno
+```
+
+Against Mesa 26.2.8, of the 332 registers the driver writes:
+
+| Result | Count | What |
+| --- | --- | --- |
+| same | 271 | the register and every field the driver sets are at the same place on A7XX |
+| moved | 34 | the compute and constant registers `HLSQ_*` became `SP_*` at new offsets (`HLSQ_CS_NDRANGE_*` 0xb990 → `SP_CS_NDRANGE_*` 0xa9d4, `HLSQ_*_CNTL` → `SP_*_CONST_CONFIG`, `HLSQ_INVALIDATE_CMD` → `SP_UPDATE_CNTL` 0xab1f); the 2D engine's source registers moved to `TPL1_A2D_SRC_TEXTURE_*` (0xb4c0 → 0xb2c0); `SP_CS_IBO` → `SP_CS_UAV_BASE`; `PC_POLYGON_MODE` → `PC_DGEN_RAST_CNTL`; `SP_WINDOW_OFFSET` 0xb4d1 → 0xab21 |
+| redefined | 8 | same offset, other fields: `RB_CCU_CNTL` (A7XX splits it in two; the cache offsets and sizes are no longer in it), `RB_RENDER_CNTL`, `GRAS_LRZ_CNTL`, `SP_FS_PREFETCH_CMD`, `SP_CS_CNTL_1` (the thread size bits moved), `RB_MRT_BUF_INFO`, `RB_DEPTH_BUFFER_INFO`, `RB_STENCIL_INFO` (these three only gain fields) |
+| gone | 17 | A6XX only: the `*_UNKNOWN_*` magic writes, `PC_POWER_CNTL`, `VFD_POWER_CNTL`, `HLSQ_SHARED_CONSTS`, `HLSQ_CS_CNTL_0`, `HLSQ_CS_CTRL_REG1`, `HLSQ_DBG_ECO_CNTL`, `PC_RASTER_CNTL`. A7XX has no register of that name: check each in Turnip, which skips the write or makes another |
+| fields | 2 | `BUFFERS_LOCATION` of `GRAS_BIN_CONTROL` and `RB_BIN_CONTROL` is not on A7XX |
+
+Events and packets:
+- **`CP_EVENT_WRITE` (0x46) is `CP_EVENT_WRITE7` on A7XX.** There is no TIMESTAMP bit (bit 30). A write to memory is
+  `WRITE_ENABLED` with a `WRITE_SRC` (a 32- or 64-bit value from the packet, or a timestamp) and `WRITE_DST`. Every
+  fence and every end of a dispatch or a draw in the driver uses the old form.
+- **`CP_WAIT_MEM_GTE` (0x14) is `CP_WAIT_TIMESTAMP`.** Word 0 is no longer reserved: it says what to compare
+  (`WAIT_VALUE_SRC`) and where (`WAIT_DST`).
+- **Event numbers mean other things.** 49, the driver's `CACHE_INVALIDATE`, is `CACHE_CLEAN` on A7XX. The `PC_CCU_*_TS`
+  events lose their timestamps (`CCU_FLUSH_COLOR`, `CCU_INVALIDATE_COLOR`...). 26 is `CCU_RESOLVE_CLEAN`.
+- The other packets the driver uses (`CP_LOAD_STATE6*`, `CP_EXEC_CS`, `CP_DRAW_INDX_OFFSET`, `CP_SET_DRAW_STATE`,
+  `CP_MEMCPY`, `CP_MEM_WRITE`...) and the texture and sampler descriptors are the same.
+
+## What the report cannot see
+
+A7XX needs writes that the A6XX path never makes. Turnip's `tu_init_hw<A7XX>` (`tu_cmd_buffer.cc`) is the reference:
+- `CP_THREAD_CONTROL`: the command processor has two pipes, BR (render) and BV (visibility). Init runs on both.
+- Separate invalidations of the color, depth and LRZ caches before `CACHE_INVALIDATE`, then a WFI.
+- `SP_UPDATE_CNTL` with eight bindless bits (0xff, not 0x1f).
+- `tu6_init_static_regs<A7XX>`: about 50 register writes, among them the second half of `RB_CCU_CNTL` and the chip's
+  magic registers (`a740_raw_magic_regs`).
+- `VPC_UNKNOWN_CNTL` and `RB_A2D_DEST_BUFFER_ARRAY_PITCH` (`tu_init_hw_rp`); `emit_rb_ccu_cntl<A7XX>` and
+  `emit_vpc_attr_buf<A7XX>`.
+- `CP_BV_BR_COUNT_OPS` and a BV preamble (`CP_SET_AMBLE`) for binning. A sysmem pass needs neither.
+
+For each driver stage, capture the stream Turnip writes for the same work on the Quest, and compare it with ours.
+
+## Bring-up
+
+1. **One table per chip.** Make the chip facts and the moved registers depend on the chip id, keeping the
+   0x06030500 path unchanged and checked as it is now (`check-a6xx.py`, `make test`). The fake GPU learns the A7XX
+   packets (`CP_EVENT_WRITE7`, `CP_WAIT_TIMESTAMP`).
+2. **Run the driver on the Quest without the VM.** The driver reaches the GPU through `Transport` (`gpu.hpp`): four
+   calls carrying Linux msm requests. A transport onto `/dev/kgsl-3d0` is the same mapping the virglrenderer kgsl
+   backend makes (`tools/qemu/quest/virgl-kgsl.patch`). With it, the driver core and a small probe run as an ordinary
+   program on the Quest. Each attempt then takes seconds, against a guest boot under TCG. Go stage by stage: fences and
+   blits; a compute dispatch (the `fill_id` fixture); one sysmem draw; then the CoreAnimation passes.
+3. **The compiler.** ir3 compiles for the chip it is given. Check that Mesa 25.0.7 knows 0x43050b00 (it was added for
+   the Quest 3); if not, compile as the FD740 (0x43050a01) or move to a newer Mesa.
+4. **Inside the VM.** A transport speaking the msm native-context protocol over `/dev/hakios-virtgpu`, the way Turnip
+   in the guest does. Or `HakiosGPU` given a virtio backend ([driver gaps](roadmap.md#xnu-virtio-gpu-driver-gaps)).
+   An IOSurface as a GPU buffer (request 0x7e) needs one of the two to import guest memory.

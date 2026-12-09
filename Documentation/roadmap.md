@@ -32,7 +32,7 @@ because it needs no Apple graphics stack.
 | 5 | Device identity: report a Vision Pro, not an iPhone | in progress, see [Identity](#device-identity) |
 | 6 | Make the boot a usable system (crashes, disk, ABI drift, RAM) | open, see [System health](#system-health) |
 | 7 | Spatial feasibility: what visionOS needs to render stereo and to know the head's pose | read from the libraries, not yet run; see [spatial-feasibility.md](spatial-feasibility.md) |
-| 8 | Metal: the Adreno driver on the Quest's GPU generation | open, see [Metal](#metal) |
+| 8 | Metal: the Adreno driver on the Quest's GPU generation | the 7xx differences listed ([metal-a7xx.md](metal-a7xx.md)); see [Metal](#metal) |
 | 9 | OpenXR presentation and input | open, see [OpenXR](#openxr-and-spatial-output) |
 | 10 | Performance | open, measured by Vulkan milestone 4 |
 
@@ -107,7 +107,8 @@ frames a second. For the Quest it needs:
 
 1. **The 7xx generation.** The driver programs the 6xx registers directly (about 690 references to them) and refuses any
    other chip (`hakios_metal_chip_known`). The 740 needs its register and command-stream differences ported; Mesa's Turnip,
-   which already runs on the 740 in the guest, is the reference. The alternative is Metal over Vulkan (as UniXNU's
+   which already runs on the 740 in the guest, is the reference. What differs, register by register, and the bring-up plan:
+   [metal-a7xx.md](metal-a7xx.md). The alternative is Metal over Vulkan (as UniXNU's
    AdrenoMetal does), faster to start and with a translation layer to pay for. The first choice keeps the CoreAnimation
    work already done.
 2. **A virtio transport.** The driver talks to the GPU through `iokit_transport.cpp` and `HakiosGPU`; the virtio backend
