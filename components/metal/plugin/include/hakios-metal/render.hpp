@@ -142,6 +142,7 @@ struct Linkage {
     uint32_t psReplMode[8];   // VPC_VARYING_PS_REPL_MODE[i]: zeros (no point sprites); written as fd6 writes them, all eight
     uint32_t mrtComponents;   // SP_FS_RENDER_COMPONENTS / RB_RENDER_COMPONENTS: 0xf per colour output written
     uint32_t psizeLoc = 0xff; // VPC_VS_PACK.PSIZELOC: the VS's [[point_size]], linked after the position (0xff: none written)
+    uint32_t viewIdLoc = 0xff;   // VPC_CNTL_0.VIEWIDLOC: an FS's [[amplification_id]] input, which the VPC fills (0xff: unread)
 };
 
 // --- the vertex descriptor (MTLVertexDescriptor), in Metal's own numbers -------------------------------------------------

@@ -27,6 +27,7 @@
 #include "fixtures/tri_cflat_fs_air.hpp"
 #include "fixtures/tri_tex_fs_air.hpp"
 #include "fixtures/tri_amp_vs_air.hpp"
+#include "fixtures/tri_amp_fs_air.hpp"
 #include "fixtures/tri_null_fs_air.hpp"
 #include "fixtures/tri_mrt_fs_air.hpp"
 #include "fixtures/tri_fb_fs_air.hpp"
@@ -7512,4 +7513,47 @@ TEST(a_vs_reading_its_view_gets_the_view_register_and_multiview_even_for_one_vie
     CHECK(e.ok);
     CHECK_EQ((e.reg(REG_A6XX_VFD_CONTROL_1) & A6XX_VFD_CONTROL_1_REGID4VIEWID__MASK) >> A6XX_VFD_CONTROL_1_REGID4VIEWID__SHIFT, kRegidNone);
     CHECK_EQ(e.reg(REG_A6XX_PC_MULTIVIEW_CNTL), 0u);
+}
+
+// [[amplification_id]] in the FS (tri_amp_fs): a flat VARYING_SLOT_VIEW_INDEX input the link places, with no VS
+// register, at VPC_CNTL_0.VIEWIDLOC beside the ordinary varying -- and multiview on, as for a VS that reads its view
+TEST(an_fs_reading_its_view_gets_viewidloc_and_multiview) {
+    using namespace a6xx;
+    const Program amp{kernels::tri_color_vs_air, kernels::tri_amp_fs_air, Linkage{}, "tri_amp_fs"};
+    CHECK(amp.vs.viewIdRegid == kRegidNone);
+    Linkage l{};
+    std::string why;
+    CHECK(render::link(amp.vs, amp.fs, &l, &why));
+    CHECK_EQ(l.viewIdLoc, 4u);                          // after the colour's four locations
+    CHECK_EQ(l.varmask[0], 0x1fu);                      // the colour's and the view's locations; the position's taken back
+    CHECK_EQ((l.interpMode[0] >> 8) & 3u, 1u);          // INTERP_FLAT at location 4
+    CHECK_EQ(l.positionLoc, 5u);
+    for (uint32_t views : {1u, 2u}) {
+        Rig r(0x43050b00);
+        auto t = arrayTarget(r, 2);
+        RenderPass pass;
+        pass.color0 = t.get();
+        pass.layers = 2;
+        Draw d = wholeDraw();
+        d.views = views;
+        render::Options o;
+        o.gen = 7;
+        Encoded e(r, amp, pass, d, o);
+        CHECK(e.ok);
+        if (!e.ok) std::printf("       %s\n", e.error.c_str());
+        CHECK_EQ((e.reg(REG_A6XX_VPC_CNTL_0) & A6XX_VPC_CNTL_0_VIEWIDLOC__MASK) >> A6XX_VPC_CNTL_0_VIEWIDLOC__SHIFT, 4u);
+        const uint32_t stereo = A6XX_PC_MULTIVIEW_CNTL_ENABLE | A6XX_PC_MULTIVIEW_CNTL_DISABLEMULTIPOS | (views << A6XX_PC_MULTIVIEW_CNTL_VIEWS__SHIFT);
+        CHECK_EQ(e.reg(REG_A6XX_PC_MULTIVIEW_CNTL), stereo);
+        CHECK_EQ(e.reg(a7xx::REG_VPC_STEREO_RENDERING_CNTL), stereo);
+    }
+    // an FS that does not read it: VIEWIDLOC none
+    Rig r(0x43050b00);
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    render::Options o;
+    o.gen = 7;
+    Encoded e(r, colorProgram(), pass, wholeDraw(), o);
+    CHECK(e.ok);
+    CHECK_EQ((e.reg(REG_A6XX_VPC_CNTL_0) & A6XX_VPC_CNTL_0_VIEWIDLOC__MASK) >> A6XX_VPC_CNTL_0_VIEWIDLOC__SHIFT, kLocNone);
 }

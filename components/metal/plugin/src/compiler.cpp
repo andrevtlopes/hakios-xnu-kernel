@@ -902,6 +902,22 @@ bool lowerPointCoord(nir_builder* b, nir_intrinsic_instr* intr, void*) {
     return true;
 }
 
+// [[amplification_id]] read by an FS: as turnip has it (nir_lower_sysvals_to_varyings with view_index, tu_shader.cc:95-98),
+// a flat VARYING_SLOT_VIEW_INDEX input that the VPC fills at VPC_CNTL_0.VIEWIDLOC (src/link.cpp); ir3's FS has no
+// sysval for it. The front end emits the intrinsic itself, hence a pass of its own, as for [[point_coord]].
+bool lowerFsViewIndex(nir_builder* b, nir_intrinsic_instr* intr, void*) {
+    if (intr->intrinsic != nir_intrinsic_load_view_index) return false;
+    nir_variable* vi = nir_find_variable_with_location(b->shader, nir_var_shader_in, VARYING_SLOT_VIEW_INDEX);
+    if (vi == nullptr) {
+        vi = nir_create_variable_with_location(b->shader, nir_var_shader_in, VARYING_SLOT_VIEW_INDEX, glsl_uint_type());
+        vi->data.interpolation = INTERP_MODE_FLAT;
+    }
+    b->cursor = nir_before_instr(&intr->instr);
+    nir_def_rewrite_uses(&intr->def, nir_load_var(b, vi));
+    nir_instr_remove(&intr->instr);
+    return true;
+}
+
 // uclz (count leading zeros) has no ir3 translation: ir3 reports "Unhandled ALU op: uclz" and ends the process --
 // Resident Evil 4's CubemapFilterCS, from AIR's air.clz. As 31 - ufind_msb(x), which ir3 has: ufind_msb of 0 is -1, so
 // zero gives 32 with no select. A narrower operand is counted in 32 bits and the difference taken off; a 64-bit one
@@ -1088,6 +1104,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
     // front end emits the intrinsic itself, hence lowerPointCoord); the link gives that input its replacement.
     if (nir->info.stage == MESA_SHADER_FRAGMENT) {
         nir_shader_intrinsics_pass(nir, lowerPointCoord, nir_metadata_control_flow, nullptr);
+        nir_shader_intrinsics_pass(nir, lowerFsViewIndex, nir_metadata_control_flow, nullptr);
     }
     if (order == PassOrder::kCompute) {
         nir_lower_io(nir, nir_variable_mode(nir_var_shader_in | nir_var_shader_out), ir3_glsl_type_size,

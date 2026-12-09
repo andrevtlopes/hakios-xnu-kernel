@@ -33,6 +33,7 @@ constexpr uint8_t kVaryingSlotPos = 0;
 constexpr uint8_t kVaryingSlotVar0 = 32;
 constexpr uint8_t kVaryingSlotPsiz = 12;   // gl_varying_slot's VARYING_SLOT_PSIZ: a VS's [[point_size]]
 constexpr uint8_t kVaryingSlotPntc = 25;   // [[point_coord]] (compiler.cpp lowers it to this input), filled by the VPC
+constexpr uint8_t kVaryingSlotViewIndex = 30;   // an FS's [[amplification_id]] (compiler.cpp lowers it to this input), filled by the VPC
 // the VPC's locations: VPC_VAR_DISABLE's 4 x 32 bits (Linkage::varmask) and VPC_VARYING_INTERP_MODE's / PS_REPL_MODE's 8 x
 // 16 (Linkage::interpMode, psReplMode) -- what the stride, the position and the point size must fit in too
 constexpr uint32_t kMaxLocations = 128;
@@ -124,6 +125,20 @@ bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why) {
                 if (c < 2) l.psReplMode[loc / 16] |= repl[c] << ((loc % 16) * 2);
                 else l.interpMode[loc / 16] |= interp[c - 2] << ((loc % 16) * 2);
                 loc++;
+            }
+            continue;
+        }
+        if (in.slot == kVaryingSlotViewIndex) {
+            // no VS register: the VPC writes the view at VPC_CNTL_0.VIEWIDLOC (ir3_link_shaders' viewid_loc, turnip's
+            // ir3_find_input_loc(fs, VARYING_SLOT_VIEW_INDEX)); flat, as nir_lower_sysvals_to_varyings makes it
+            if (!linkAdd(l, in.slot, a6xx::kRegidNone, in.compmask, in.inloc)) {
+                return refuse(why, "the link holds " + std::to_string(kMaxStageOutputs) + " entries and the fragment stage reads more varyings than that");
+            }
+            l.viewIdLoc = in.inloc;
+            for (uint32_t c = 0; c < lastBit(in.compmask); c++) {
+                if (((in.compmask >> c) & 1) == 0) continue;
+                uint32_t loc = in.inloc + c;
+                l.interpMode[loc / 16] |= kInterpFlat << ((loc % 16) * 2);
             }
             continue;
         }

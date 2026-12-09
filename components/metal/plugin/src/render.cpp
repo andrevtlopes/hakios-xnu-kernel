@@ -422,6 +422,18 @@ const VertexFormatInfo* vertexFormatInfo(VertexFormat f) {
 
 // What the vertex fetch registers get: decode entry n per [[attribute(n)]] up to the highest one the VS reads (holes
 // zero, as turnip writes them), fetch entry b per Metal buffer index used.
+// an FS that reads its [[amplification_id]]: the VARYING_SLOT_VIEW_INDEX input compiler.cpp lowers it to, which the
+// link places at VPC_CNTL_0.VIEWIDLOC (src/link.cpp); read here from the stage, since the link is not recomputed
+// when the static state is cached
+bool fsReadsView(const Stage& fs) {
+    constexpr uint8_t kVaryingSlotViewIndex = 30;
+    for (uint32_t i = 0; i < fs.numInputs; i++) {
+        const StageInput& in = fs.inputs[i];
+        if (in.slot == kVaryingSlotViewIndex && in.bary && in.compmask != 0 && in.inloc < fs.totalIn) return true;
+    }
+    return false;
+}
+
 struct VertexFetch {
     uint32_t count = 0;            // VFD_CONTROL_0.FETCH_CNT = DECODE_CNT (turnip writes both as the attribute count)
     uint32_t decode[kMaxVertexAttributes] = {};
@@ -2168,7 +2180,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // tu6_emit_vs writes them for a view mask of VIEWS bits; the A7XX VPC copy and the view masks beside them
         // (a VS that reads its view with one view: multiview on for that one view, since with it off the view register
         // holds no 0 -- the Quest's 740 left the VS a non-zero view there; turnip instead compiles the read to 0)
-        const bool multiview = draw.views > 1 || vs.viewIdRegid != kRegidNone;
+        // (an FS that reads its view likewise: the VPC fills VIEWIDLOC from the multiview view)
+        const bool multiview = draw.views > 1 || vs.viewIdRegid != kRegidNone || fsReadsView(fs);
         const uint32_t stereo = multiview ? A6XX_PC_MULTIVIEW_CNTL_ENABLE | A6XX_PC_MULTIVIEW_CNTL_DISABLEMULTIPOS |
                                                      ((draw.views << A6XX_PC_MULTIVIEW_CNTL_VIEWS__SHIFT) & A6XX_PC_MULTIVIEW_CNTL_VIEWS__MASK)
                                                : 0u;
@@ -2303,7 +2316,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         uint32_t disable[kVpcVarDisableRegs];
         for (uint32_t i = 0; i < kVpcVarDisableRegs; i++) disable[i] = vpcVarDisable(link.varmask[i]);
         sFsInputs.registers(regVpcVarDisable(0), disable, kVpcVarDisableRegs);
-        reg(sFsInputs, REG_A6XX_VPC_CNTL_0, vpcCntl0(fs.totalIn, kLocNone, fs.totalIn != 0, kLocNone));
+        reg(sFsInputs, REG_A6XX_VPC_CNTL_0, vpcCntl0(fs.totalIn, kLocNone, fs.totalIn != 0, link.viewIdLoc));
     }
     // 14. the FS's outputs (tu6_emit_fs_outputs, tu_shader.cc:1816-1898; fd6 emit_fs_outputs :1114-1184 and
     // build_prog_fb_rast, fd6_emit.cc:302-350): SP_FS_OUTPUT_CNTL0 with no depth/sample-mask/stencil register, MRT 1 in
@@ -2827,8 +2840,8 @@ bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw
         }
     }
     if (draw.visibilityMode != 0) return refuse(why, "a visibility result: the tiles would count each sample once a tile");
-    if (pass.layers != 1 || draw.views != 1 || program.vs.viewIdRegid != kRegidNone) {
-        return refuse(why, "a layered pass, an amplified draw or a VS reading its view: multiview in the tiles is not measured");
+    if (pass.layers != 1 || draw.views != 1 || program.vs.viewIdRegid != kRegidNone || fsReadsView(program.fs)) {
+        return refuse(why, "a layered pass, an amplified draw or a stage reading its view: multiview in the tiles is not measured");
     }
     for (const Bindings* b : {&vsBindings, &fsBindings}) {
         for (const Texture* t : b->textures) {
