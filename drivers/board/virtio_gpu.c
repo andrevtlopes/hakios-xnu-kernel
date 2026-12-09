@@ -84,6 +84,7 @@ extern struct vc_info vinfo;            /* the loader's framebuffer, as the text
 #define CONTEXT_TYPE_MSM                1       /* virgl_renderer_capset_drm.context_type */
 
 /* RESOURCE_CREATE_BLOB */
+#define BLOB_MEM_GUEST                  1       /* the guest's own pages, nothing on the host's side */
 #define BLOB_MEM_HOST3D                 2       /* the host allocates the backing store */
 #define BLOB_MEM_HOST3D_GUEST           3       /* the guest supplies the backing pages */
 #define BLOB_FLAG_USE_MAPPABLE          0x0001
@@ -297,26 +298,41 @@ cmd_name(uint32_t type)
 	}
 }
 
+/* where a request goes on past d->request: physical runs the device reads after it, in order */
+struct gpu_tail {
+	uint64_t phys;
+	uint32_t length;
+};
+#define GPU_TAIL_MAX            (QUEUE_SIZE - 2)
+
 /*
- * One request: `len` bytes already in d->request, answered into d->response (`answer` bytes at most). Returns the
- * answer's type, 0 if none came. The device lock held.
+ * One request: `len` bytes already in d->request, then the `tails` runs of TAIL, answered into d->response (`answer`
+ * bytes at most). Returns the answer's type, 0 if none came. The device lock held.
  */
 static uint32_t
-gpu_command(struct gpu_device *d, size_t len, size_t answer)
+gpu_command_tail(struct gpu_device *d, size_t len, const struct gpu_tail *tail, unsigned tails, size_t answer)
 {
 	struct gpu_hdr *hdr = (struct gpu_hdr *)d->request;
 	struct gpu_hdr *resp = (struct gpu_hdr *)d->response;
 	uint64_t deadline;
 
+	if (tails > GPU_TAIL_MAX)
+		return 0;
 	bzero(d->response, answer);
 	d->desc[0].addr = d->page_phys + OFFSET_REQUEST;
 	d->desc[0].len = (uint32_t)len;
 	d->desc[0].flags = DESC_F_NEXT;
 	d->desc[0].next = 1;
-	d->desc[1].addr = d->page_phys + OFFSET_RESPONSE;
-	d->desc[1].len = (uint32_t)answer;
-	d->desc[1].flags = DESC_F_WRITE;
-	d->desc[1].next = 0;
+	for (unsigned i = 0; i < tails; i++) {
+		d->desc[1 + i].addr = tail[i].phys;
+		d->desc[1 + i].len = tail[i].length;
+		d->desc[1 + i].flags = DESC_F_NEXT;
+		d->desc[1 + i].next = (uint16_t)(2 + i);
+	}
+	d->desc[1 + tails].addr = d->page_phys + OFFSET_RESPONSE;
+	d->desc[1 + tails].len = (uint32_t)answer;
+	d->desc[1 + tails].flags = DESC_F_WRITE;
+	d->desc[1 + tails].next = 0;
 
 	d->avail->flags = AVAIL_F_NO_INTERRUPT;
 	d->avail->ring[d->avail->idx % QUEUE_SIZE] = 0;
@@ -346,6 +362,13 @@ gpu_command(struct gpu_device *d, size_t len, size_t answer)
 		printf("virtio-gpu: %s refused: 0x%x\n", cmd_name(hdr->type), resp->type);
 	}
 	return resp->type;
+}
+
+/* One request: `len` bytes already in d->request (gpu_command_tail with no tail). */
+static uint32_t
+gpu_command(struct gpu_device *d, size_t len, size_t answer)
+{
+	return gpu_command_tail(d, len, NULL, 0, answer);
 }
 
 static void *

@@ -2264,3 +2264,42 @@ hakios_virtgpu_unmap_user(void *mapping)
 {
 	static_cast<IOMemoryMap *>(mapping)->release();
 }
+
+/* The calling process's pages [ADDRESS, ADDRESS + SIZE), wired until hakios_virtgpu_unwire_user: an import's
+ * (virtio_gpu_user.inc, HAKIOS_VGPU_IMPORT). The device the host's GPU is behind reads them by their physical
+ * addresses, so they must neither move nor go while it holds them. */
+extern "C" void *hakios_virtgpu_wire_user(uint64_t address, uint64_t size);
+extern "C" uint64_t hakios_virtgpu_wired_run(void *wired, uint64_t offset, uint64_t *length);
+extern "C" void hakios_virtgpu_unwire_user(void *wired);
+
+void *
+hakios_virtgpu_wire_user(uint64_t address, uint64_t size)
+{
+	IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(address, size,
+	    kIODirectionInOut, current_task());
+
+	if (memory && memory->prepare(kIODirectionInOut) != kIOReturnSuccess)
+		OSSafeReleaseNULL(memory);
+	return memory;
+}
+
+/* the physical address at OFFSET into the wired pages and *LENGTH, how far they go on contiguously; 0 past the end */
+uint64_t
+hakios_virtgpu_wired_run(void *wired, uint64_t offset, uint64_t *length)
+{
+	IOByteCount run = 0;
+	addr64_t phys = static_cast<IOMemoryDescriptor *>(wired)->getPhysicalSegment(offset, &run,
+	    kIOMemoryMapperNone);
+
+	*length = phys ? run : 0;
+	return phys;
+}
+
+void
+hakios_virtgpu_unwire_user(void *wired)
+{
+	IOMemoryDescriptor *memory = static_cast<IOMemoryDescriptor *>(wired);
+
+	memory->complete(kIODirectionInOut);
+	memory->release();
+}

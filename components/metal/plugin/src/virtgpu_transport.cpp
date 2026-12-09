@@ -1,10 +1,15 @@
 // HakiOS's single-client MSM native context over virtio-gpu. The guest ioctl owns
 // blob mappings and accepts one outstanding submission (virtio_gpu_user.inc).
+// An IOSurface (kHakiosSurface) is the surface's own pages in this process, imported
+// in place (HAKIOS_VGPU_IMPORT): the GPU draws into the memory everyone else maps.
 #include "hakios-metal/gpu.hpp"
 #include "../../../../include/board/virtio_gpu_user.h"
 
+#include <IOSurface/IOSurfaceRef.h>
+
 #include <array>
 #include <cerrno>
+#include <map>
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
@@ -17,6 +22,7 @@ namespace {
 
 constexpr uint32_t kHandles = 128;            // the kernel's USER_BO_COUNT (virtio_gpu_user.inc)
 constexpr uint64_t kVaAlign = 64ull << 10;     // where a buffer's GPU address may start
+constexpr uint64_t kPage = 16ull << 10;        // the guest's page: an import is whole ones
 constexpr uint32_t kMsmPipe3D0 = 0x10;
 constexpr uint32_t kSimple = 2, kCpuPrep = 5, kSubmit = 7, kWait = 10;
 
@@ -42,7 +48,11 @@ int command(int fd, hakios_vgpu_command& c) {
 class VirtGpu final : public Transport {
 public:
     VirtGpu(int fd, uint64_t start, uint64_t size) : fd_(fd), start_(start), size_(size) {}
-    ~VirtGpu() override { close(fd_); }
+    ~VirtGpu() override {
+        close(fd_);   // (the kernel lets go of every import with the file)
+        for (auto& surface : surfaces_)
+            if (surface.ref) CFRelease(surface.ref);
+    }
 
     int64_t nowNs() override {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -84,7 +94,14 @@ public:
             auto handle = static_cast<DrmGemClose*>(arg)->handle;
             if (!valid(handle)) return ENOENT;
             int e = invoke(fd_, HAKIOS_VGPU_CLOSE, &handle);
-            if (!e) bos_[handle] = {};
+            if (!e) {
+                bos_[handle] = {};
+                if (surfaces_[handle].ref) {
+                    byId_.erase(surfaces_[handle].id);
+                    CFRelease(surfaces_[handle].ref);
+                }
+                surfaces_[handle] = {};
+            }
             return e;
         }
         case kGemSubmit: return submit(*static_cast<MsmGemSubmit*>(arg));
@@ -99,6 +116,9 @@ public:
             return command(fd_, c);
         }
         case kGemCpuFini: return 0;
+        case kHakiosSurface:
+            if (bytes != sizeof(HakiosSurface)) return EINVAL;
+            return surface(*static_cast<HakiosSurface*>(arg));
         default: return ENOTSUP;
         }
     }
@@ -144,6 +164,63 @@ private:
         n.handle = c.handle;
         return 0;
     }
+    // IOSurface S.SURFACE: described, and unless S.HANDLE is kHakiosDescribe, its pages imported at an address of the
+    // window's (the same handle again while it is open, as the phone's kernel answers). The surface is held while the
+    // buffer is. Two planes are served as the phone's kernel lays them out: the chroma right after the luma, at the
+    // luma's pitch; another layout is ENOTSUP.
+    int surface(HakiosSurface& s) {
+        IOSurfaceRef ref = IOSurfaceLookup(s.surface);
+        if (!ref) return ENOENT;
+        auto* base = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(ref));
+        const size_t planes = IOSurfaceGetPlaneCount(ref);
+        const uint32_t height = uint32_t(IOSurfaceGetHeight(ref));
+        const uint32_t rowBytes = uint32_t(planes ? IOSurfaceGetBytesPerRowOfPlane(ref, 0) : IOSurfaceGetBytesPerRow(ref));
+        auto* pixels = planes ? static_cast<uint8_t*>(IOSurfaceGetBaseAddressOfPlane(ref, 0)) : base;
+        const uint64_t size = (uint64_t(IOSurfaceGetAllocSize(ref)) + kPage - 1) & ~(kPage - 1);
+        if (!base || (uintptr_t(base) & (kPage - 1)) || pixels < base || planes > 2 || !size || size > UINT32_MAX ||
+            (planes == 2 && (IOSurfaceGetBaseAddressOfPlane(ref, 1) != pixels + uint64_t(rowBytes) * height ||
+                             IOSurfaceGetBytesPerRowOfPlane(ref, 1) != rowBytes))) {
+            CFRelease(ref);
+            return ENOTSUP;
+        }
+        s.size = size;
+        s.offset = uint32_t(pixels - base);
+        s.rowBytes = rowBytes;
+        s.width = uint32_t(IOSurfaceGetWidth(ref));
+        s.height = height;
+        s.pixelFormat = IOSurfaceGetPixelFormat(ref);
+        s.planes = planes ? uint32_t(planes) : 1;
+        if (s.handle == kHakiosDescribe) {
+            CFRelease(ref);
+            return 0;
+        }
+        auto open = byId_.find(s.surface);
+        if (open != byId_.end()) {
+            CFRelease(ref);
+            s.handle = open->second;
+            return 0;
+        }
+        const uint64_t va = place(size);
+        if (!va) {
+            CFRelease(ref);
+            return ENOSPC;
+        }
+        hakios_vgpu_import in{uint64_t(uintptr_t(base)), va, uint32_t(size), 0, 0, 0};
+        int e = invoke(fd_, HAKIOS_VGPU_IMPORT, &in);
+        if (!e && (!in.handle || in.handle > kHandles || !in.resource)) {
+            invoke(fd_, HAKIOS_VGPU_CLOSE, &in.handle);
+            e = EIO;
+        }
+        if (e) {
+            CFRelease(ref);
+            return e;
+        }
+        bos_[in.handle] = hakios_vgpu_create{va, uint32_t(size), 0, in.handle, in.resource};
+        surfaces_[in.handle] = {ref, s.surface};
+        byId_[s.surface] = in.handle;
+        s.handle = in.handle;
+        return 0;
+    }
     int wait(uint32_t queue, uint32_t fence, int64_t deadline) {
         hakios_vgpu_command c{kWait, 2, 2, 0, {queue, fence}, {}};
         for (;;) {
@@ -185,6 +262,12 @@ private:
     uint32_t sequence_ = 0;
     std::mutex mutex_;
     std::array<hakios_vgpu_create, kHandles + 1> bos_{};
+    struct Surface {
+        IOSurfaceRef ref;
+        uint32_t id;
+    };
+    std::array<Surface, kHandles + 1> surfaces_{};   // an imported surface's, by handle
+    std::map<uint32_t, uint32_t> byId_;              // an open surface's handle, by its ID
 };
 } // namespace
 

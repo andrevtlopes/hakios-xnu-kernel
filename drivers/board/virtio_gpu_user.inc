@@ -12,14 +12,18 @@
 
 extern void *hakios_virtgpu_map_user(uint64_t phys, uint32_t size, uint64_t *address);
 extern void hakios_virtgpu_unmap_user(void *mapping);
+extern void *hakios_virtgpu_wire_user(uint64_t address, uint64_t size);
+extern uint64_t hakios_virtgpu_wired_run(void *wired, uint64_t offset, uint64_t *length);
+extern void hakios_virtgpu_unwire_user(void *wired);
 extern uint64_t hakios_virtgpu_nc_lo, hakios_virtgpu_nc_hi;
 
 struct gpu_user_bo {
 	struct native_blob blob;
 	uint32_t size;
-	uint64_t hostmem;     /* its offset in the host window */
+	uint64_t hostmem;     /* its offset in the host window (none for an import) */
 	void *mapping;
 	uint64_t address;
+	void *wired;          /* an import (HAKIOS_VGPU_IMPORT): the process's pages, held for the GPU */
 };
 
 static struct {
@@ -50,7 +54,7 @@ gpu_user_place(uint64_t size)
 			const struct gpu_user_bo *bo = &gpu_user.bos[i];
 			uint64_t end = bo->hostmem + ((bo->size + USER_HOSTMEM_ALIGN - 1) & ~(USER_HOSTMEM_ALIGN - 1));
 
-			if (bo->blob.created && bo->hostmem < at + size && end > at && end > next)
+			if (bo->blob.created && !bo->wired && bo->hostmem < at + size && end > at && end > next)
 				next = end;
 		}
 		if (next == at)
@@ -142,7 +146,13 @@ gpu_user_drop_bo(struct gpu_device *d, struct gpu_user_bo *bo)
 {
 	if (bo->mapping)
 		hakios_virtgpu_unmap_user(bo->mapping);
+	/* (an import's resource goes first: the host lets go of the pages before they are unwired) */
 	native_release_blob_ctx(d, USER_CTX, &bo->blob, false);
+	if (bo->wired) {
+		if (gpu_ready)
+			hakios_virtgpu_unwire_user(bo->wired);
+		/* else the host may still hold the pages: they stay wired, the descriptor leaked */
+	}
 	*bo = (struct gpu_user_bo){ 0 };
 }
 
@@ -238,6 +248,106 @@ gpu_user_create(struct gpu_device *d, struct hakios_vgpu_create *args)
 	args->handle = i + 1;
 	args->resource = bo->blob.resource;
 	return 0;
+}
+
+/*
+ * A buffer over the caller's own pages (an IOSurface's, in the process that has it mapped): wired, given to the host
+ * as a blob of guest memory (a run per physically contiguous stretch), attached to the context and put at the GPU
+ * address asked for. The host imports the pages in place (virgl-kgsl.patch: object_import_guest): what the GPU
+ * writes is in this memory, with nothing copied either way.
+ */
+static int
+gpu_user_import(struct gpu_device *d, struct hakios_vgpu_import *args)
+{
+	const struct gpu_capset_drm *caps = &gpu_user.caps;
+	const size_t head = offsetof(struct gpu_create_blob, entries[0]);
+	struct gpu_tail tail[GPU_TAIL_MAX];
+	struct gpu_create_blob *blob;
+	struct gpu_user_bo *bo;
+	vm_offset_t runs = 0;
+	vm_size_t runs_size = 0;
+	uint32_t i, count = 0, tails = 0;
+	uint64_t length;
+	int error = EIO;
+
+	if (!args->size || (args->size & (USER_GPU_PAGE - 1)) || (args->address & (USER_GPU_PAGE - 1)) ||
+	    args->flags || !args->iova || (args->iova & (USER_GPU_PAGE - 1)) || args->iova < caps->va_start ||
+	    args->iova - caps->va_start > caps->va_size || args->size > caps->va_size - (args->iova - caps->va_start))
+		return EINVAL;
+	if (gpu_user.pending_fence)
+		return EBUSY;
+	for (i = 0; i < USER_BO_COUNT; i++)
+		if (!gpu_user.bos[i].blob.created)
+			break;
+	if (i == USER_BO_COUNT)
+		return ENOSPC;
+	bo = &gpu_user.bos[i];
+	bo->wired = hakios_virtgpu_wire_user(args->address, args->size);
+	if (!bo->wired)
+		return EFAULT;
+
+	/* the runs: counted, then written where the request's tail reads them from */
+	for (uint64_t at = 0; at < args->size; at += length, count++)
+		if (!hakios_virtgpu_wired_run(bo->wired, at, &length) || !length)
+			goto fail;
+	runs_size = round_page((vm_size_t)count * sizeof(blob->entries[0]));
+	if (count > 16384 || kmem_alloc(kernel_map, &runs, runs_size, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		runs = 0;
+		error = ENOMEM;
+		goto fail;
+	}
+	typeof(&blob->entries[0]) entry = (void *)runs;
+	for (uint64_t at = 0; at < args->size; at += length, entry++) {
+		entry->addr = hakios_virtgpu_wired_run(bo->wired, at, &length);
+		if (length > args->size - at)
+			length = args->size - at;
+		entry->length = (uint32_t)length;
+	}
+	for (vm_offset_t at = 0; at < count * sizeof(blob->entries[0]); at += PAGE_SIZE, tails++) {
+		if (tails == GPU_TAIL_MAX) {
+			error = E2BIG;
+			goto fail;
+		}
+		tail[tails].phys = kvtophys(runs + at);
+		tail[tails].length = (uint32_t)(count * sizeof(blob->entries[0]) - at < PAGE_SIZE ?
+		    count * sizeof(blob->entries[0]) - at : PAGE_SIZE);
+	}
+
+	blob = request(d, CMD_RESOURCE_CREATE_BLOB, head);
+	blob->hdr.ctx_id = USER_CTX;
+	blob->resource_id = USER_BO_BASE + i;
+	blob->blob_mem = BLOB_MEM_GUEST;
+	blob->nr_entries = count;
+	blob->size = args->size;
+	if (gpu_command_tail(d, head, tail, tails, sizeof(struct gpu_hdr)) != RESP_OK_NODATA)
+		goto fail;
+	bo->blob.resource = USER_BO_BASE + i;
+	bo->blob.created = true;
+
+	/* (the host answers SET_IOVA with nothing: a refusal shows only as its asynchronous error count rising) */
+	const uint32_t attach[] = { bo->blob.resource, 0 };
+	const uint32_t set_iova[] = { (uint32_t)args->iova, (uint32_t)(args->iova >> 32), bo->blob.resource, 0 };
+	volatile uint32_t *shared = (volatile uint32_t *)gpu_user.shmem;
+	uint32_t async_before = shared[2];
+	if (!gpu_test_command(d, CMD_CTX_ATTACH_RESOURCE, USER_CTX, attach, sizeof(attach)) ||
+	    !gpu_user_command_locked(d, 4 /* MSM_CCMD_GEM_SET_IOVA */, set_iova, 4, NULL, 0))
+		goto fail;
+	__builtin_arm_dmb(0xb);
+	if (shared[2] != async_before)
+		goto fail;
+	kmem_free(kernel_map, runs, runs_size);
+	bo->size = args->size;
+	bo->address = args->address;
+	args->handle = i + 1;
+	args->resource = bo->blob.resource;
+	return 0;
+
+fail:
+	if (runs)
+		kmem_free(kernel_map, runs, runs_size);
+	gpu_user_drop_bo(d, bo);
+	return error;
 }
 
 static int
@@ -352,15 +462,18 @@ gpu_user_ioctl(__unused dev_t dev, u_long request_code, caddr_t data, __unused i
 			error = ENOENT;
 			break;
 		}
-		if (!bo->mapping)
+		if (!bo->mapping && !bo->wired)
 			bo->mapping = hakios_virtgpu_map_user(HOSTMEM_BASE + bo->hostmem,
 			    bo->size, &bo->address);
-		if (!bo->mapping)
+		if (!bo->mapping && !bo->wired)
 			error = ENOMEM;
 		else
 			args->address = bo->address;
 		break;
 	}
+	case HAKIOS_VGPU_IMPORT:
+		error = gpu_user_import(d, (void *)data);
+		break;
 	case HAKIOS_VGPU_COMMAND:
 		error = gpu_user_execute(d, (void *)data);
 		break;

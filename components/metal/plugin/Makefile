@@ -168,4 +168,4 @@ GUEST_STEREO_SRC = $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp src/virtgpu_
 out/guest-stereo/metal-stereo: $(GUEST_STEREO_SRC) tools/stereo-pass.hpp out/guest-stereo/stereo_fs_740.hpp \
 		out/guest-stereo/tri_flat_vs_740.hpp $(wildcard include/hakios-metal/*.hpp) ../../../include/board/virtio_gpu_user.h
 	xcrun --sdk xros clang++ -target arm64-apple-xros1.0 -O2 -std=c++17 -Iinclude -Iout/guest-stereo \
-		$(GUEST_STEREO_SRC) -framework IOKit -framework CoreFoundation -Wl,-U,_hakios_bench_mark -o $@
+		$(GUEST_STEREO_SRC) -framework IOKit -framework CoreFoundation -framework IOSurface -Wl,-U,_hakios_bench_mark -o $@

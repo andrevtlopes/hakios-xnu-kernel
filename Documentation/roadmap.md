@@ -94,6 +94,13 @@ It needs no new protocol message:
 - The surface's pages are scattered in guest memory, so either it is imported a run at a time and stitched
   together in a VBO window (shown to work in Phase 0), or a surface the GPU uses is allocated contiguous.
 
+**Done (2026-12-09):**
+- The guest kernel has a new request, `HAKIOS_VGPU_IMPORT`.
+- The kgsl backend imports each contiguous run of the surface's pages by address and binds the runs side by side in
+  the VBO window.
+- In the guest on the Quest, Metal rendered into a 512×512 IOSurface in place. The guest CPU copied out of it at
+  1215 MB/s ([metal-a7xx.md](metal-a7xx.md), "IOSurfaces in the guest").
+
 ## Host backend
 
 QEMU asks virglrenderer for a DRM native context. Debian's build has no DRM renderers, so the Quest runs our virglrenderer

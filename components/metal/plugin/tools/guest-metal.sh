@@ -42,7 +42,7 @@ xcrun --sdk xros clang -target $TARGET -O1 -bundle -framework Foundation -framew
 	${MESA_LIBS[@]+"${MESA_LIBS[@]}"} -lc++ "${undefined[@]}"
 ldid -S "$O/HakiosMetal.bundle/HakiosMetal"
 plutil -convert binary1 -o "$O/HakiosMetal.bundle/Info.plist" plugin/HakiosMetal.plist
-xcrun --sdk xros clang -target $TARGET -O1 -framework Foundation -framework Metal -framework IOKit -lobjc \
+xcrun --sdk xros clang -target $TARGET -O1 -framework Foundation -framework Metal -framework IOKit -framework IOSurface -lobjc \
 	-o "$O/metal-api" tools/guest-metal-api.m
 ldid -S "$O/metal-api"
 xcrun -sdk xros metal -c tools/guest-metal-api.metal -o "$O/metal-api.air"

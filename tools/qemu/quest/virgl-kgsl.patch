@@ -129,10 +129,10 @@ index 3eb33e9..303661c 100644
  
 diff --git a/src/drm/kgsl/kgsl_renderer.c b/src/drm/kgsl/kgsl_renderer.c
 new file mode 100644
-index 0000000..a002c2e
+index 0000000..a72c230
 --- /dev/null
 +++ b/src/drm/kgsl/kgsl_renderer.c
-@@ -0,0 +1,1089 @@
+@@ -0,0 +1,1209 @@
 +/*
 + * Copyright 2026 HakiOS
 + * SPDX-License-Identifier: MIT
@@ -154,6 +154,9 @@ index 0000000..a002c2e
 + *  - Memory. Every buffer is a dma-buf from /dev/dma_heap/system imported into kgsl (GPUOBJ_IMPORT), so
 + *    that a blob can be handed to the VMM or a vtest client as a dma-buf fd and mapped there. The import
 + *    asks for I/O coherence: the buffers are cached on the CPU, and the GPU snoops.
++ *    A resource of the guest's own memory (VIRTIO_GPU_BLOB_MEM_GUEST) attached to a context is imported in
++ *    place instead (KGSL_USER_MEM_TYPE_ADDR, the same coherence), one kgsl object per contiguous run, bound side
++ *    by side into the window: the guest's IOSurfaces stay in its RAM and the GPU reads and writes them there.
 + *
 + *  - Fences. msm lets the guest number its submissions (MSM_SUBMIT_FENCE_SN_IN); kgsl numbers them
 + *    itself (timestamps, per draw context). Each queue remembers which timestamp each recent guest fence
@@ -177,6 +180,7 @@ index 0000000..a002c2e
 +#include <sys/ioctl.h>
 +#include <sys/mman.h>
 +#include <sys/types.h>
++#include <sys/uio.h>
 +#include <linux/dma-heap.h>
 +
 +#include "virgl_context.h"
@@ -229,8 +233,16 @@ index 0000000..a002c2e
 +   } recent[KGSL_RECENT];
 +};
 +
++/* a run of guest pages, imported by its address in this process (KGSL_USER_MEM_TYPE_ADDR) */
++struct kgsl_piece {
++   uint32_t id;
++   uint64_t offset, length;     /* in the object */
++};
++
 +struct kgsl_object {
-+   struct drm_object base;      /* base.handle: the kgsl id */
++   struct drm_object base;      /* base.handle: the kgsl id (of the first piece, for guest memory) */
++   struct kgsl_piece *pieces;   /* guest memory: one kgsl object per run of pages; NULL otherwise */
++   unsigned nr_pieces;
 +   uint32_t flags;              /* MSM_BO_* */
 +   uint64_t iova;               /* 0: not bound into the window */
 +   int dmabuf_fd;
@@ -314,6 +326,8 @@ index 0000000..a002c2e
 +window_bind(struct kgsl_context *kctx, struct kgsl_object *obj, uint64_t iova, unsigned op)
 +{
 +   uint64_t length = ALIGN_POT(obj->base.size, KGSL_PAGE);
++   if (obj->pieces)
++      length = obj->pieces[obj->nr_pieces - 1].offset + obj->pieces[obj->nr_pieces - 1].length;
 +
 +   if ((iova & (KGSL_PAGE - 1)) || iova < kgsl.va_start ||
 +       iova - kgsl.va_start > kgsl.va_size || length > kgsl.va_size - (iova - kgsl.va_start)) {
@@ -321,20 +335,39 @@ index 0000000..a002c2e
 +      return -EINVAL;
 +   }
 +
-+   struct kgsl_gpumem_bind_range range = {
++   struct kgsl_gpumem_bind_range one = {
 +      .child_offset = 0,
 +      .target_offset = iova - kgsl.va_start,
 +      .length = length,
 +      .child_id = obj->base.handle,
 +      .op = op,
 +   };
++   struct kgsl_gpumem_bind_range *ranges = &one;
++   unsigned nr_ranges = 1;
++   if (obj->pieces) {
++      /* guest memory: each run of pages at its place, so the GPU sees the object in one piece */
++      ranges = calloc(obj->nr_pieces, sizeof(*ranges));
++      if (!ranges)
++         return -ENOMEM;
++      for (unsigned i = 0; i < obj->nr_pieces; i++)
++         ranges[i] = (struct kgsl_gpumem_bind_range){
++            .child_offset = 0,
++            .target_offset = iova - kgsl.va_start + obj->pieces[i].offset,
++            .length = obj->pieces[i].length,
++            .child_id = obj->pieces[i].id,
++            .op = op,
++         };
++      nr_ranges = obj->nr_pieces;
++   }
 +   struct kgsl_gpumem_bind_ranges req = {
-+      .ranges = (uint64_t)(uintptr_t)&range,
-+      .ranges_nents = 1,
-+      .ranges_size = sizeof(range),
++      .ranges = (uint64_t)(uintptr_t)ranges,
++      .ranges_nents = nr_ranges,
++      .ranges_size = sizeof(*ranges),
 +      .id = kctx->window_id,
 +   };
 +   int ret = kgsl_ioctl(kctx->base.fd, IOCTL_KGSL_GPUMEM_BIND_RANGES, &req);
++   if (ranges != &one)
++      free(ranges);
 +   if (ret)
 +      drm_err("%s at 0x%" PRIx64 " failed: %s", op == KGSL_GPUMEM_RANGE_OP_BIND ? "bind" : "unbind",
 +              iova, strerror(-ret));
@@ -501,7 +534,13 @@ index 0000000..a002c2e
 +      object_set_iova(kctx, obj, 0);
 +   if (obj->map)
 +      munmap(obj->map, obj->base.size);
-+   gpuobj_free(dctx->fd, obj->base.handle);
++   if (obj->pieces) {
++      for (unsigned i = 0; i < obj->nr_pieces; i++)
++         gpuobj_free(dctx->fd, obj->pieces[i].id);
++      free(obj->pieces);
++   } else {
++      gpuobj_free(dctx->fd, obj->base.handle);
++   }
 +   if (obj->dmabuf_fd >= 0)
 +      close(obj->dmabuf_fd);
 +   free(obj);
@@ -537,6 +576,75 @@ index 0000000..a002c2e
 +   obj->flags = msm_flags;
 +   obj->dmabuf_fd = dmabuf_fd;
 +   return obj;
++}
++
++/*
++ * A kgsl object over a guest's own memory (a VIRTIO_GPU_BLOB_MEM_GUEST resource): the guest pages are in this
++ * process's address space, where the VMM mapped the guest's RAM, and kgsl takes them by their address. Each run of
++ * pages that is contiguous here becomes one kgsl object; the runs are bound side by side into the window when the
++ * guest gives the object its address. The memory is the guest's: cached on the CPU, snooped by the GPU (the same
++ * coherence as the dma-heap buffers), and the guest reads and writes it in place -- nothing is copied.
++ */
++static struct kgsl_object *
++object_import_guest(struct kgsl_context *kctx, const struct iovec *iov, int iov_count)
++{
++   struct kgsl_object *obj = calloc(1, sizeof(*obj));
++   struct kgsl_piece *pieces = calloc(iov_count, sizeof(*pieces));
++   if (!obj || !pieces) {
++      free(obj);
++      free(pieces);
++      return NULL;
++   }
++   const uint64_t flags =
++      KGSL_MEMFLAGS_IOCOHERENT | ((uint64_t)KGSL_CACHEMODE_WRITEBACK << KGSL_CACHEMODE_SHIFT);
++
++   unsigned n = 0;
++   uint64_t offset = 0;
++   for (int i = 0; i < iov_count; ) {
++      uintptr_t base = (uintptr_t)iov[i].iov_base;
++      uint64_t length = iov[i].iov_len;
++      /* (the runs the VMM gives are guest-physically contiguous; neighbours may be contiguous here too) */
++      for (i++; i < iov_count && (uintptr_t)iov[i].iov_base == base + length; i++)
++         length += iov[i].iov_len;
++      if ((base & (KGSL_PAGE - 1)) || ((length & (KGSL_PAGE - 1)) && i < iov_count)) {
++         drm_err("guest memory run 0x%" PRIxPTR "+0x%" PRIx64 " is not whole pages", base, length);
++         goto fail;
++      }
++      length = ALIGN_POT(length, KGSL_PAGE);
++
++      struct kgsl_gpuobj_import_useraddr useraddr = { .virtaddr = base };
++      struct kgsl_gpuobj_import req = {
++         .priv = (uint64_t)(uintptr_t)&useraddr,
++         .priv_len = length,
++         .flags = flags,
++         .type = KGSL_USER_MEM_TYPE_ADDR,
++      };
++      int ret = kgsl_ioctl(kctx->base.fd, IOCTL_KGSL_GPUOBJ_IMPORT, &req);
++      if (ret) {
++         drm_err("GPUOBJ_IMPORT of guest memory 0x%" PRIxPTR "+0x%" PRIx64 " failed: %s", base, length,
++                 strerror(-ret));
++         goto fail;
++      }
++      pieces[n++] = (struct kgsl_piece){ .id = req.id, .offset = offset, .length = length };
++      offset += length;
++   }
++   if (!n)
++      goto fail;
++
++   obj->base.handle = pieces[0].id;
++   obj->base.size = offset;
++   obj->pieces = pieces;
++   obj->nr_pieces = n;
++   obj->dmabuf_fd = -1;
++   drm_dbg("guest memory: 0x%" PRIx64 " bytes in %u piece(s)", offset, n);
++   return obj;
++
++fail:
++   for (unsigned j = 0; j < n; j++)
++      gpuobj_free(kctx->base.fd, pieces[j].id);
++   free(pieces);
++   free(obj);
++   return NULL;
 +}
 +
 +static void
@@ -577,8 +685,16 @@ index 0000000..a002c2e
 +   int fd;
 +   enum virgl_resource_fd_type fd_type = virgl_resource_export_fd(res, &fd);
 +   if (fd_type != VIRGL_RESOURCE_FD_DMABUF) {
-+      if (fd_type != VIRGL_RESOURCE_FD_INVALID)
++      if (fd_type != VIRGL_RESOURCE_FD_INVALID) {
 +         close(fd);
++         return;
++      }
++      /* the guest's own memory (an IOSurface, say): imported in place, given an iova by SET_IOVA */
++      if (res->pipe_resource || !res->iov || res->iov_count <= 0)
++         return;
++      struct kgsl_object *obj = object_import_guest(kctx, res->iov, res->iov_count);
++      if (obj)
++         drm_context_object_set_res_id(dctx, &obj->base, res->res_id);
 +      return;
 +   }
 +
@@ -1027,6 +1143,10 @@ index 0000000..a002c2e
 +{
 +   if (obj->map)
 +      return 0;
++   if (obj->dmabuf_fd < 0) {
++      drm_err("guest memory is the guest's to write");
++      return -EINVAL;
++   }
 +
 +   void *map = mmap(NULL, obj->base.size, PROT_READ | PROT_WRITE, MAP_SHARED, obj->dmabuf_fd, 0);
 +   if (map == MAP_FAILED) {

@@ -224,6 +224,28 @@ compiled by Xcode's Metal compiler into a `.metallib`, as an app ships them. In 
 
 The test prints the image as `metal-api row` lines on the console, from which the picture can be rebuilt.
 
+**IOSurfaces in the guest.** A surface stays in guest RAM, and the GPU reads and writes it there
+([roadmap](roadmap.md#iosurfaces-in-the-vm-measured-decided-2026-12-09)):
+- `virtgpu_transport.cpp` serves request 0x7e by looking the surface up in the process (`IOSurfaceLookup`).
+- It hands the surface's pages to the kernel with `HAKIOS_VGPU_IMPORT` (`virtio_gpu_user.inc`).
+- The kernel wires the pages and sends them as a `VIRTIO_GPU_BLOB_MEM_GUEST` blob. The list of runs follows the
+  request in extra descriptors, so a surface may have up to 16384 runs. The kernel then attaches the blob to the
+  context and sets its GPU address.
+- On the host, `kgsl_renderer_attach_resource` imports each contiguous run by address (`object_import_guest`) and binds
+  the runs side by side at that address.
+- Nothing is copied in either direction.
+
+In the guest on 2026-12-09, a 512×512 'BGRA' surface was filled by the CPU, then used as a render target with load
+action Load (`newTextureWithDescriptor:iosurface:plane:`). The triangle drawn over it was read back through
+`IOSurfaceGetBaseAddress`:
+- 178,094 of 262,144 pixels kept the CPU's fill. The other 84,050 are the triangle (83,886 by its area) plus its
+  edges.
+- Its three corners had the right colours.
+- The guest CPU copied out of the surface at 1215 MB/s, against 329 MB/s out of a buffer in the host window.
+
+Two-plane surfaces are served when the chroma follows the luma at the luma's pitch, the layout the phone's kernel
+gives.
+
 ## Bring-up
 
 1. **One table per chip.** Make the chip facts and the moved registers depend on the chip id, keeping the
@@ -238,4 +260,5 @@ The test prints the image as `metal-api row` lines on the console, from which th
    the Quest 3); if not, compile as the FD740 (0x43050a01) or move to a newer Mesa.
 4. **Inside the VM** (done: `virtgpu_transport.cpp`, above). A transport speaking the msm native-context protocol over `/dev/hakios-virtgpu`, the way Turnip
    in the guest does. Or `HakiosGPU` given a virtio backend ([driver gaps](roadmap.md#xnu-virtio-gpu-driver-gaps)).
-   An IOSurface as a GPU buffer (request 0x7e) needs one of the two to import guest memory.
+   An IOSurface as a GPU buffer (request 0x7e) is the guest's own pages, imported in place (done: "IOSurfaces in the
+   guest", above).

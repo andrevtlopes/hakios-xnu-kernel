@@ -1,10 +1,12 @@
 // A visionOS program for the HakiOS guest that uses Metal only through its public API: the device comes from
 // MTLCreateSystemDefaultDevice(), which loads /System/Library/Extensions/HakiosMetal.bundle because the kernel's
 // accelerator service names it (boot-arg metal=1; metal_all=1 shows it to a process other than the window server).
-// A blit copies and fills shared buffers on the GPU, and the CPU checks every byte.
+// A blit copies and fills shared buffers on the GPU, and the CPU checks every byte. Then shaders, and a triangle drawn
+// into an IOSurface: the surface's own pages, which the host's GPU reads and writes in place.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOKit/IOKitLib.h>
+#import <IOSurface/IOSurfaceRef.h>
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <string.h>
@@ -125,6 +127,98 @@ static int shaders(id<MTLDevice> device, id<MTLCommandQueue> queue, const char* 
     return 0;
 }
 
+// A 512 x 512 'BGRA' IOSurface as a render target (newTextureWithDescriptor:iosurface:plane:). The CPU fills it with
+// one colour through the surface's own mapping; the pass loads what is there and draws the triangle over it; the CPU
+// reads the result from the same mapping. The fill must survive outside the triangle (the GPU read the surface's
+// memory) and the triangle must be in it (the GPU wrote there). Then the CPU's speed over the surface's memory:
+// guest RAM, cached, which is why surfaces live there (Documentation/roadmap.md, "IOSurfaces in the VM").
+static int surfaces(id<MTLDevice> device, id<MTLCommandQueue> queue, const char* path) {
+    NSError* error = nil;
+    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&error];
+    if (library == nil) return failed("newLibraryWithURL", error);
+    const NSUInteger side = 512;
+    const uint32_t fill = 0xff336699u;   // B 0x99, G 0x66, R 0x33, A 0xff
+    NSDictionary* props = @{(id)kIOSurfaceWidth: @(side), (id)kIOSurfaceHeight: @(side), (id)kIOSurfaceBytesPerElement: @4,
+                            (id)kIOSurfaceBytesPerRow: @(side * 4), (id)kIOSurfacePixelFormat: @(0x42475241)};
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (surface == NULL) return failed("IOSurfaceCreate of a 512 x 512 'BGRA' surface", nil);
+    const size_t row = IOSurfaceGetBytesPerRow(surface) / 4;
+    IOSurfaceLock(surface, 0, NULL);
+    uint32_t* px = IOSurfaceGetBaseAddress(surface);
+    for (NSUInteger y = 0; y < side; y++)
+        for (NSUInteger x = 0; x < side; x++) px[y * row + x] = fill;
+    IOSurfaceUnlock(surface, 0, NULL);
+
+    MTLRenderPipelineDescriptor* rd = [MTLRenderPipelineDescriptor new];
+    rd.vertexFunction = [library newFunctionWithName:@"triangle_vs"];
+    rd.fragmentFunction = [library newFunctionWithName:@"triangle_fs"];
+    rd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:rd error:&error];
+    if (pipeline == nil) return failed("render pipeline (BGRA8Unorm)", error);
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:side height:side mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> target = [device newTextureWithDescriptor:td iosurface:surface plane:0];
+    if (target == nil) return failed("newTextureWithDescriptor:iosurface:plane:", nil);
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    const float positions[] = {0, 0.8f, -0.8f, -0.8f, 0.8f, -0.8f};
+    const float colours[] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> render = [cb renderCommandEncoderWithDescriptor:pass];
+    [render setRenderPipelineState:pipeline];
+    [render setVertexBytes:positions length:sizeof(positions) atIndex:0];
+    [render setVertexBytes:colours length:sizeof(colours) atIndex:1];
+    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [render endEncoding];
+    if (waited(cb, "render into the IOSurface")) return 1;
+
+    IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL);
+    NSUInteger kept = 0, drawn = 0;
+    for (NSUInteger y = 0; y < side; y++)
+        for (NSUInteger x = 0; x < side; x++) kept += px[y * row + x] == fill;
+    // (BGRA in memory: byte 2 is red, 1 green, 0 blue)
+    struct { unsigned x, y, channel; const char* name; } at[] = {{256, 80, 2, "red, near the top"},
+        {90, 440, 1, "green, near the bottom left"}, {422, 440, 0, "blue, near the bottom right"}};
+    int bad = 0;
+    const uint32_t corner = px[2 * row + 2];
+    if (corner != fill) {
+        fprintf(stderr, "Metal guest: the surface's corner is %#x, the CPU's fill %#x: the pass did not load the surface\n", corner, fill);
+        bad = 1;
+    }
+    for (unsigned i = 0; i < 3 && !bad; i++) {
+        const uint8_t* p = (const uint8_t*)&px[at[i].y * row + at[i].x];
+        unsigned mine = p[at[i].channel], other = p[(at[i].channel + 1) % 3] + p[(at[i].channel + 2) % 3];
+        if (mine < 160 || other > 120 || p[3] != 255) {
+            fprintf(stderr, "Metal guest: surface pixel (%u,%u) B%u G%u R%u A%u is not %s\n", at[i].x, at[i].y, p[0], p[1], p[2], p[3], at[i].name);
+            bad = 1;
+        }
+        drawn++;
+    }
+    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+    if (bad) return 1;
+    printf("metal-api iosurface ok: IOSurface %u (%zu bytes) drawn into in place: %lu of %lu pixels kept the CPU's fill, "
+           "the triangle's %lu corners read back through IOSurfaceGetBaseAddress\n", IOSurfaceGetID(surface),
+           IOSurfaceGetAllocSize(surface), (unsigned long)kept, (unsigned long)(side * side), (unsigned long)drawn);
+
+    // the CPU over the surface's memory, as CoreGraphics and the window server use it
+    const size_t bytes = side * side * 4;
+    void* own = malloc(bytes);
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    for (int r = 0; r < 16; r++) memcpy(own, px, bytes);
+    CFAbsoluteTime t1 = CFAbsoluteTimeGetCurrent();
+    for (int r = 0; r < 16; r++) memcpy(px, own, bytes);
+    CFAbsoluteTime t2 = CFAbsoluteTimeGetCurrent();
+    printf("metal-api cpu IOSurface memory           copy out %5.0f MB/s, copy in %5.0f MB/s\n",
+           16 * bytes / 1e6 / (t1 - t0), 16 * bytes / 1e6 / (t2 - t1));
+    free(own);
+    target = nil;
+    CFRelease(surface);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         sayDiscovery();
@@ -195,6 +289,7 @@ int main(int argc, char** argv) {
         printf("metal-api blit ok: %lu bytes copied and %lu filled through MTLBlitCommandEncoder, every byte checked\n",
                (unsigned long)(size - filled), (unsigned long)filled);
         if (argc < 2) return 0;
-        return shaders(device, queue, argv[1]);
+        if (shaders(device, queue, argv[1])) return 1;
+        return surfaces(device, queue, argv[1]);
     }
 }

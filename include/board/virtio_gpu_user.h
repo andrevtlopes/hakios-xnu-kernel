@@ -63,6 +63,17 @@ struct hakios_vgpu_display {
 	uint32_t refresh_millihz;
 };
 
+/* A buffer over this process's own memory (an IOSurface's pages, say): ADDRESS and SIZE whole pages, wired for as
+ * long as the buffer lives; the GPU reads and writes them in place at IOVA. HAKIOS_VGPU_MAP answers ADDRESS. */
+struct hakios_vgpu_import {
+	uint64_t address;
+	uint64_t iova;
+	uint32_t size;
+	uint32_t flags;
+	uint32_t handle;
+	uint32_t resource;
+};
+
 #define HAKIOS_VGPU_BGRX 2u
 #define HAKIOS_VGPU_RGBX 134u
 
@@ -79,5 +90,6 @@ struct hakios_vgpu_display {
 /* Release scanout if this handle is still on display. */
 #define HAKIOS_VGPU_UNPRESENT HAKIOS_VGPU_IOCTL(6, uint32_t)
 #define HAKIOS_VGPU_DISPLAY HAKIOS_VGPU_IOCTL(7, struct hakios_vgpu_display)
+#define HAKIOS_VGPU_IMPORT  HAKIOS_VGPU_IOCTL(8, struct hakios_vgpu_import)
 
 #endif
