@@ -28,7 +28,7 @@ because it needs no Apple graphics stack.
 | 1 | The full visionOS boot (Apple launchd, root on a virtio disk) fits and runs on the Quest | done |
 | 2 | XNU virtio-gpu driver: native-context transport, buffers, submit, fence, scanout | done as a one-client probe; see [Driver gaps](#xnu-virtio-gpu-driver-gaps) |
 | 3 | Vulkan through Turnip in the guest, standard WSI | in progress, tracked in [quest-vulkan-plan.md](quest-vulkan-plan.md) |
-| 4 | Host side: QEMU with our virglrenderer and its kgsl backend | working; its source is outside the repository, see [Host backend](#host-backend) |
+| 4 | Host side: QEMU with our virglrenderer and its kgsl backend | working; built by `mk-virgl.sh`, see [Host backend](#host-backend) |
 | 5 | Device identity: report a Vision Pro, not an iPhone | in progress, see [Identity](#device-identity) |
 | 6 | Make the boot a usable system (crashes, disk, ABI drift, RAM) | open, see [System health](#system-health) |
 | 7 | Spatial feasibility: what visionOS needs to render stereo and to know the head's pose | open, **do this before phase 8** |
@@ -58,9 +58,17 @@ time. What a whole userland needs:
 
 QEMU asks virglrenderer for a DRM native context. Debian's build has no DRM renderers, so the Quest runs our virglrenderer
 1.3.0 with a new `src/drm/kgsl` backend (about 950 lines) that speaks the msm protocol on kgsl. It is the only thing
-serving the guest's GPU commands, and every Turnip result so far ran on it. It lives in `build/quest/virgl/` (gitignored,
-a local git repository). To do: turn it into a patch under `tools/qemu/quest/`, as `turnip-kgsl.patch` was, so a fresh
-clone can rebuild it.
+serving the guest's GPU commands, and every Turnip result so far ran on it.
+
+It is `tools/qemu/quest/virgl-kgsl.patch`, on upstream tag 1.3.0, built by `tools/qemu/quest/mk-virgl.sh [--push]`
+(Debian sid in a container, as Turnip is). The patch is the work tree of `build/quest/virgl/virglrenderer-1.3.0` at its
+commit `3f8e1f0`, with Debian 1.3.0-1's two readpixels fixes, so the library matches the Quest's Debian QEMU. Checked
+from a fresh clone: it builds, and the library has the kgsl backend in it. The library on the Quest was built from that
+tree before its last commit (the kgsl probe for a file descriptor that is not a DRM device); a `--push` brings it up to
+date.
+
+Unverified in the backend: `WAITTIMESTAMP_CTXTID` with timeout 0 as a poll; coherency of imported IOCOHERENT dma-bufs;
+whether Turnip accepts `gpu_id` 0 and `max_freq` 0; submits with no command buffer.
 
 ## Device identity
 

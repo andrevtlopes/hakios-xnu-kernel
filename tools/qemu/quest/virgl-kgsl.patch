@@ -1,0 +1,4361 @@
+diff --git a/config.h.meson b/config.h.meson
+index 55497ff..1657254 100644
+--- a/config.h.meson
++++ b/config.h.meson
+@@ -44,6 +44,7 @@
+ #mesondefine ENABLE_DRM_ASAHI
+ #mesondefine ENABLE_DRM_PANFROST
+ #mesondefine ENABLE_DRM_I915
++#mesondefine ENABLE_DRM_KGSL
+ #mesondefine ENABLE_LIBDRM
+ #mesondefine ENABLE_RENDER_SERVER
+ #mesondefine ENABLE_RENDER_SERVER_WORKER_PROCESS
+diff --git a/meson.build b/meson.build
+index 69c1bb8..ed74c7f 100644
+--- a/meson.build
++++ b/meson.build
+@@ -109,6 +109,12 @@ if with_drm_msm
+   conf_data.set('ENABLE_DRM_MSM', 1)
+ endif
+ 
++# the msm native context on Qualcomm's kgsl (/dev/kgsl-3d0): src/drm/kgsl
++with_drm_kgsl = drm_renderers.contains('kgsl')
++if with_drm_kgsl
++  conf_data.set('ENABLE_DRM_KGSL', 1)
++endif
++
+ with_drm_amdgpu = drm_renderers.contains('amdgpu-experimental')
+ if with_drm_amdgpu
+   conf_data.set('ENABLE_DRM_AMDGPU', 1)
+@@ -456,6 +462,7 @@ summary({'c_args': (' ').join(get_option('c_args')),
+         'drm-i915': with_drm_i915,
+         'drm-panfrost': with_drm_panfrost,
+         'drm-msm': with_drm_msm,
++        'drm-kgsl': with_drm_kgsl,
+         'render server worker': with_render_server ? with_render_server_worker : 'none',
+         'video': with_video,
+         'tests': with_tests,
+diff --git a/meson_options.txt b/meson_options.txt
+index e7e67d9..96feb85 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -80,6 +80,7 @@ option(
+     'panfrost-experimental',
+     'asahi',
+     'msm',
++    'kgsl',
+     'i915-experimental',
+   ],
+   description : 'List of drm native-context renderers to build'
+diff --git a/src/drm/drm_renderer.c b/src/drm/drm_renderer.c
+index 3eb33e9..303661c 100644
+--- a/src/drm/drm_renderer.c
++++ b/src/drm/drm_renderer.c
+@@ -22,6 +22,14 @@
+ #  include "msm/msm_renderer.h"
+ #endif
+ 
++#ifdef ENABLE_DRM_KGSL
++#  include <fcntl.h>
++#  include "kgsl/kgsl_renderer.h"
++#  define KGSL_DEVICE_PATH "/dev/kgsl-3d0"
++/* /dev/kgsl-3d0 serves the msm protocol (kgsl/kgsl_renderer.c): the guest sees an msm device */
++static bool kgsl_active;
++#endif
++
+ #ifdef ENABLE_DRM_AMDGPU
+ #  include "amdgpu/amdgpu_renderer.h"
+ #endif
+@@ -91,6 +99,44 @@ static const struct backend {
+ int
+ drm_renderer_init(int drm_fd)
+ {
++#ifdef ENABLE_DRM_KGSL
++   bool try_kgsl = drm_fd == -1;
++
++   if (!try_kgsl) {
++      /* A VMM may hand us an fd that is not a DRM device at all (QEMU's
++       * rendernode=/dev/null): kgsl is the only backend that needs no
++       * DRM fd, so probe it whenever the passed fd is not one. */
++      drmVersionPtr ver = drmGetVersion(drm_fd);
++
++      if (!ver)
++         try_kgsl = true;
++      else
++         drmFreeVersion(ver);
++   }
++   if (try_kgsl) {
++      int fd = open(KGSL_DEVICE_PATH, O_RDWR | O_CLOEXEC);
++
++      if (fd >= 0) {
++         memset(&capset, 0, sizeof(capset));
++         /* (the msm uabi the guest may assume: 1.12 has everything msm_renderer.c relies on) */
++         capset.version_major = 1;
++         capset.version_minor = 12;
++         capset.context_type = VIRTGPU_DRM_CONTEXT_MSM;
++
++         int ret = kgsl_renderer_probe(fd, &capset);
++         close(fd);
++         if (!ret) {
++            kgsl_active = true;
++            return 0;
++         }
++         drm_err("kgsl probe of %s failed: %s", KGSL_DEVICE_PATH, strerror(-ret));
++         memset(&capset, 0, sizeof(capset));
++      } else {
++         drm_err("open %s: %s", KGSL_DEVICE_PATH, strerror(errno));
++      }
++   }
++#endif
++
+    for (unsigned i = 0; i < ARRAY_SIZE(backends); i++) {
+       const struct backend *b = &backends[i];
+       int fd;
+@@ -167,6 +213,15 @@ drm_renderer_capset(void *_c)
+ struct virgl_context *
+ drm_renderer_create(size_t debug_len, const char *debug_name, int drm_fd)
+ {
++#ifdef ENABLE_DRM_KGSL
++   if (kgsl_active) {
++      /* (the passed drm_fd, if any, is not a kgsl fd: open our own) */
++      int fd = open(KGSL_DEVICE_PATH, O_RDWR | O_CLOEXEC);
++
++      return fd >= 0 ? kgsl_renderer_create(fd, debug_len, debug_name) : NULL;
++   }
++#endif
++
+    for (unsigned i = 0; i < ARRAY_SIZE(backends); i++) {
+       const struct backend *b = &backends[i];
+ 
+diff --git a/src/drm/kgsl/kgsl_renderer.c b/src/drm/kgsl/kgsl_renderer.c
+new file mode 100644
+index 0000000..a002c2e
+--- /dev/null
++++ b/src/drm/kgsl/kgsl_renderer.c
+@@ -0,0 +1,1089 @@
++/*
++ * Copyright 2026 HakiOS
++ * SPDX-License-Identifier: MIT
++ *
++ * The msm native context (msm/msm_proto.h) served by Qualcomm's kgsl rather than the upstream msm DRM
++ * driver: for hosts that have /dev/kgsl-3d0 and no msm render node -- Android, and Meta's Quest 3 among
++ * them. The guest sees an msm device and speaks the msm protocol unchanged (Mesa's freedreno and Turnip
++ * virtio backends, or a guest kernel that does the same); each request is carried out with kgsl's ioctls.
++ *
++ * What differs, and how it is bridged:
++ *
++ *  - Addresses. In the msm protocol the guest chooses every buffer's GPU address (iova) inside the range
++ *    the capset gives (va_start, va_size). kgsl chooses addresses itself. So each context reserves one
++ *    virtual buffer object (KGSL_MEMFLAGS_VBO) as that range, and a buffer is bound into it at
++ *    iova - va_start (IOCTL_KGSL_GPUMEM_BIND_RANGES). kgsl puts a process's first VBO at the same place
++ *    every time, and the capset's va_start is where the probe found it; a context whose window lands
++ *    elsewhere (a second context alive at the same time, in the same process) is refused.
++ *
++ *  - Memory. Every buffer is a dma-buf from /dev/dma_heap/system imported into kgsl (GPUOBJ_IMPORT), so
++ *    that a blob can be handed to the VMM or a vtest client as a dma-buf fd and mapped there. The import
++ *    asks for I/O coherence: the buffers are cached on the CPU, and the GPU snoops.
++ *
++ *  - Fences. msm lets the guest number its submissions (MSM_SUBMIT_FENCE_SN_IN); kgsl numbers them
++ *    itself (timestamps, per draw context). Each queue remembers which timestamp each recent guest fence
++ *    became. A sync_file for the timeline comes from IOCTL_KGSL_TIMESTAMP_EVENT.
++ *
++ *  - Submissions. A command buffer is named by the window's id and its address in the window; kgsl needs
++ *    no list of the buffers a submission uses, since everything bound into the window stays resident.
++ *
++ * Meta's kgsl refuses the legacy GPUMEM_* allocation calls (EACCES); only GPUOBJ_* are used here.
++ */
++
++#include "config.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <sys/types.h>
++#include <linux/dma-heap.h>
++
++#include "virgl_context.h"
++#include "virgl_util.h"
++#include "virglrenderer.h"
++
++#include "util/hash_table.h"
++#include "util/macros.h"
++#include "util/os_file.h"
++#include "util/u_atomic.h"
++
++#include "drm_context.h"
++#include "drm_fence.h"
++#include "drm_hw.h"
++#include "drm_util.h"
++
++#include "msm_drm.h"
++#include "../msm/msm_proto.h"
++
++#ifndef __user
++#define __user
++#endif
++#include "msm_kgsl.h"
++
++#include "kgsl_renderer.h"
++
++#define KGSL_DEVICE             "/dev/kgsl-3d0"
++#define KGSL_HEAP               "/dev/dma_heap/system"
++#define KGSL_PAGE               4096ull
++#define KGSL_WINDOW_DEFAULT     (16ull << 30)   /* KGSL_VA_SIZE overrides */
++#define KGSL_RECENT             256             /* guest fences remembered per queue */
++
++/* What the probe found; the same for every context. */
++static struct {
++   uint64_t va_start, va_size;
++   uint32_t chip_id, gmem_size, highest_bank_bit, ubwc_swizzle, macrotile_mode, raytracing;
++   uint64_t gmem_base, uche_trap_base;
++} kgsl;
++
++static const unsigned nr_timelines = 1; /* one priority: kgsl's default */
++
++struct kgsl_queue {
++   uint32_t id;                 /* the kgsl draw context: also the guest's submitqueue id */
++   uint32_t prio;
++   bool submitted;
++   uint32_t last_fence;         /* the guest's numbering */
++   uint32_t last_ts;            /* kgsl's */
++   struct {
++      uint32_t fence, ts;
++   } recent[KGSL_RECENT];
++};
++
++struct kgsl_object {
++   struct drm_object base;      /* base.handle: the kgsl id */
++   uint32_t flags;              /* MSM_BO_* */
++   uint64_t iova;               /* 0: not bound into the window */
++   int dmabuf_fd;
++   uint8_t *map;
++   bool exported   : 1;
++   bool exportable : 1;
++   uint32_t busy_queue;         /* the last submission that named it: queue and timestamp (0: none) */
++   uint32_t busy_ts;
++};
++DEFINE_CAST(drm_object, kgsl_object)
++
++struct kgsl_context {
++   struct drm_context base;
++   struct msm_shmem *shmem;
++   int heap_fd;
++   uint32_t window_id;
++   struct hash_table *queues;   /* by id */
++   struct drm_timeline timelines[];
++};
++DEFINE_CAST(drm_context, kgsl_context)
++
++#define valid_payload_len(req) ((req)->len <= ((req)->hdr.len - sizeof(*(req))))
++
++static int
++kgsl_ioctl(int fd, unsigned long request, void *arg)
++{
++   int ret;
++
++   do {
++      ret = ioctl(fd, request, arg);
++   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
++
++   return ret ? -errno : 0;
++}
++
++static int
++kgsl_prop(int fd, unsigned type, void *value, size_t size)
++{
++   struct kgsl_device_getproperty req = {
++      .type = type,
++      .value = value,
++      .sizebytes = size,
++   };
++
++   return kgsl_ioctl(fd, IOCTL_KGSL_DEVICE_GETPROPERTY, &req);
++}
++
++static int
++window_new(int fd, uint64_t size, uint32_t *id, uint64_t *gpuaddr)
++{
++   struct kgsl_gpuobj_alloc alloc = {
++      .size = size,
++      .flags = KGSL_MEMFLAGS_VBO,
++   };
++   int ret = kgsl_ioctl(fd, IOCTL_KGSL_GPUOBJ_ALLOC, &alloc);
++   if (ret)
++      return ret;
++
++   struct kgsl_gpuobj_info info = { .id = alloc.id };
++   ret = kgsl_ioctl(fd, IOCTL_KGSL_GPUOBJ_INFO, &info);
++   if (ret) {
++      struct kgsl_gpuobj_free free_req = { .id = alloc.id };
++      kgsl_ioctl(fd, IOCTL_KGSL_GPUOBJ_FREE, &free_req);
++      return ret;
++   }
++
++   *id = alloc.id;
++   *gpuaddr = info.gpuaddr;
++   return 0;
++}
++
++static void
++gpuobj_free(int fd, uint32_t id)
++{
++   struct kgsl_gpuobj_free req = { .id = id };
++   kgsl_ioctl(fd, IOCTL_KGSL_GPUOBJ_FREE, &req);
++}
++
++/* bind (or unbind) an object at a guest address */
++static int
++window_bind(struct kgsl_context *kctx, struct kgsl_object *obj, uint64_t iova, unsigned op)
++{
++   uint64_t length = ALIGN_POT(obj->base.size, KGSL_PAGE);
++
++   if ((iova & (KGSL_PAGE - 1)) || iova < kgsl.va_start ||
++       iova - kgsl.va_start > kgsl.va_size || length > kgsl.va_size - (iova - kgsl.va_start)) {
++      drm_err("iova 0x%" PRIx64 " (+0x%" PRIx64 ") is outside the window", iova, length);
++      return -EINVAL;
++   }
++
++   struct kgsl_gpumem_bind_range range = {
++      .child_offset = 0,
++      .target_offset = iova - kgsl.va_start,
++      .length = length,
++      .child_id = obj->base.handle,
++      .op = op,
++   };
++   struct kgsl_gpumem_bind_ranges req = {
++      .ranges = (uint64_t)(uintptr_t)&range,
++      .ranges_nents = 1,
++      .ranges_size = sizeof(range),
++      .id = kctx->window_id,
++   };
++   int ret = kgsl_ioctl(kctx->base.fd, IOCTL_KGSL_GPUMEM_BIND_RANGES, &req);
++   if (ret)
++      drm_err("%s at 0x%" PRIx64 " failed: %s", op == KGSL_GPUMEM_RANGE_OP_BIND ? "bind" : "unbind",
++              iova, strerror(-ret));
++   return ret;
++}
++
++static int
++object_set_iova(struct kgsl_context *kctx, struct kgsl_object *obj, uint64_t iova)
++{
++   if (obj->iova) {
++      window_bind(kctx, obj, obj->iova, KGSL_GPUMEM_RANGE_OP_UNBIND);
++      obj->iova = 0;
++   }
++   if (!iova)
++      return 0;
++
++   int ret = window_bind(kctx, obj, iova, KGSL_GPUMEM_RANGE_OP_BIND);
++   if (!ret)
++      obj->iova = iova;
++   return ret;
++}
++
++/* has kgsl retired this timestamp on this draw context? (a wait that does not wait) */
++static bool
++retired(int fd, uint32_t queue, uint32_t ts)
++{
++   struct kgsl_device_waittimestamp_ctxtid req = {
++      .context_id = queue,
++      .timestamp = ts,
++      .timeout = 0,
++   };
++
++   return !queue || !ts || !kgsl_ioctl(fd, IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, &req);
++}
++
++static uint64_t
++gpu_ticks(int fd)
++{
++   struct kgsl_perfcounter_read_group group = {
++      .groupid = KGSL_PERFCOUNTER_GROUP_ALWAYSON,
++      .countable = 0,
++   };
++   struct kgsl_perfcounter_read req = {
++      .reads = &group,
++      .count = 1,
++   };
++
++   if (kgsl_ioctl(fd, IOCTL_KGSL_PERFCOUNTER_READ, &req))
++      return 0;
++   return group.value;
++}
++
++static struct kgsl_queue *
++queue_lookup(struct kgsl_context *kctx, uint32_t id)
++{
++   const struct hash_entry *entry = hash_table_search(kctx->queues, id);
++   return entry ? entry->data : NULL;
++}
++
++static struct kgsl_object *
++object_from_res_id(struct kgsl_context *kctx, uint32_t res_id)
++{
++   struct drm_object *dobj = drm_context_get_object_from_res_id(&kctx->base, res_id);
++   return dobj ? to_kgsl_object(dobj) : NULL;
++}
++
++/* The answers of MSM_PARAM_*, as a msm kernel would give them */
++static int
++get_param(struct kgsl_context *kctx, uint32_t param, uint64_t *value)
++{
++   switch (param) {
++   case MSM_PARAM_GPU_ID:           *value = 0; return 0;  /* the chip ID says it */
++   case MSM_PARAM_GMEM_SIZE:        *value = kgsl.gmem_size; return 0;
++   case MSM_PARAM_CHIP_ID:          *value = kgsl.chip_id; return 0;
++   case MSM_PARAM_MAX_FREQ:         *value = 0; return 0;
++   case MSM_PARAM_TIMESTAMP:        *value = kctx ? gpu_ticks(kctx->base.fd) : 0; return 0;
++   case MSM_PARAM_GMEM_BASE:        *value = kgsl.gmem_base; return 0;
++   case MSM_PARAM_PRIORITIES:       *value = nr_timelines; return 0;
++   case MSM_PARAM_PP_PGTABLE:       *value = 0; return 0;
++   case MSM_PARAM_FAULTS:           *value = 0; return 0;
++   case MSM_PARAM_SUSPENDS:         *value = 0; return 0;
++   case MSM_PARAM_VA_START:         *value = kgsl.va_start; return 0;
++   case MSM_PARAM_VA_SIZE:          *value = kgsl.va_size; return 0;
++   case MSM_PARAM_HIGHEST_BANK_BIT: *value = kgsl.highest_bank_bit; return 0;
++   case MSM_PARAM_RAYTRACING:       *value = kgsl.raytracing; return 0;
++   case MSM_PARAM_UBWC_SWIZZLE:     *value = kgsl.ubwc_swizzle; return 0;
++   case MSM_PARAM_MACROTILE_MODE:   *value = kgsl.macrotile_mode; return 0;
++   case MSM_PARAM_UCHE_TRAP_BASE:   *value = kgsl.uche_trap_base; return 0;
++   default:
++      return -EINVAL;
++   }
++}
++
++int
++kgsl_renderer_probe(int fd, struct virgl_renderer_capset_drm *capset)
++{
++   struct kgsl_devinfo info = { 0 };
++   uint32_t ubwc = 0;
++   int ret;
++
++   ret = kgsl_prop(fd, KGSL_PROP_DEVICE_INFO, &info, sizeof(info));
++   if (ret) {
++      drm_err("no device info: %s", strerror(-ret));
++      return ret;
++   }
++   kgsl.chip_id = info.chip_id;
++   kgsl.gmem_size = info.gmem_sizebytes;
++   if (kgsl_prop(fd, KGSL_PROP_UCHE_GMEM_VADDR, &kgsl.gmem_base, sizeof(kgsl.gmem_base)))
++      kgsl.gmem_base = 0;
++   if (kgsl_prop(fd, KGSL_PROP_HIGHEST_BANK_BIT, &kgsl.highest_bank_bit, sizeof(kgsl.highest_bank_bit)))
++      kgsl.highest_bank_bit = 0;
++   if (kgsl_prop(fd, KGSL_PROP_UCHE_TRAP_BASE, &kgsl.uche_trap_base, sizeof(kgsl.uche_trap_base)))
++      kgsl.uche_trap_base = 0x1fffffffff000ull;
++   if (kgsl_prop(fd, KGSL_PROP_IS_RAYTRACING_ENABLED, &kgsl.raytracing, sizeof(kgsl.raytracing)))
++      kgsl.raytracing = 0;
++   /* (as Turnip's kgsl backend derives them: kgsl does not say) */
++   kgsl_prop(fd, KGSL_PROP_UBWC_MODE, &ubwc, sizeof(ubwc));
++   kgsl.ubwc_swizzle = ubwc == KGSL_UBWC_1_0 ? 0x7 : 0x6;
++   kgsl.macrotile_mode = ubwc >= KGSL_UBWC_4_0 ? 1 : 0;   /* FDL_MACROTILE_8_CHANNEL : _4_CHANNEL */
++
++   /* The window: where kgsl puts a process's first VBO is where every context's will be */
++   const char *size_env = getenv("KGSL_VA_SIZE");
++   kgsl.va_size = size_env ? strtoull(size_env, NULL, 0) : KGSL_WINDOW_DEFAULT;
++   uint32_t id;
++   ret = window_new(fd, kgsl.va_size, &id, &kgsl.va_start);
++   if (ret) {
++      drm_err("no GPU address window of 0x%" PRIx64 " bytes: %s", kgsl.va_size, strerror(-ret));
++      return ret;
++   }
++   gpuobj_free(fd, id);
++
++   capset->wire_format_version = 2;
++   capset->u.msm.priorities = nr_timelines;
++   capset->u.msm.va_start = kgsl.va_start;
++   capset->u.msm.va_size = kgsl.va_size;
++   capset->u.msm.gpu_id = 0;
++   capset->u.msm.gmem_size = kgsl.gmem_size;
++   capset->u.msm.gmem_base = kgsl.gmem_base;
++   capset->u.msm.chip_id = kgsl.chip_id;
++   capset->u.msm.max_freq = 0;
++   capset->u.msm.highest_bank_bit = kgsl.highest_bank_bit;
++   capset->u.msm.ubwc_swizzle = kgsl.ubwc_swizzle;
++   capset->u.msm.macrotile_mode = kgsl.macrotile_mode;
++   capset->u.msm.uche_trap_base = kgsl.uche_trap_base;
++   capset->u.msm.has_cached_coherent = 1;
++   /* (bools added after the protocol's first version: 1 is true, ~0 false; see msm_renderer.c) */
++   capset->u.msm.has_raytracing = kgsl.raytracing ? VIRTGPU_CAP_BOOL_TRUE : VIRTGPU_CAP_BOOL_FALSE;
++   capset->u.msm.has_preemption = VIRTGPU_CAP_BOOL_FALSE;
++
++   drm_log("kgsl: chip_id 0x%08x, gmem %u bytes at 0x%" PRIx64 ", window 0x%" PRIx64 "+0x%" PRIx64
++           ", ubwc %u, highest bank bit %u, raytracing %u",
++           kgsl.chip_id, kgsl.gmem_size, kgsl.gmem_base, kgsl.va_start, kgsl.va_size, ubwc,
++           kgsl.highest_bank_bit, kgsl.raytracing);
++   return 0;
++}
++
++static void
++kgsl_renderer_free_object(struct drm_context *dctx, struct drm_object *dobj)
++{
++   struct kgsl_context *kctx = to_kgsl_context(dctx);
++   struct kgsl_object *obj = to_kgsl_object(dobj);
++
++   if (obj->iova)
++      object_set_iova(kctx, obj, 0);
++   if (obj->map)
++      munmap(obj->map, obj->base.size);
++   gpuobj_free(dctx->fd, obj->base.handle);
++   if (obj->dmabuf_fd >= 0)
++      close(obj->dmabuf_fd);
++   free(obj);
++}
++
++/* a kgsl object over a dma-buf (the fd is the object's from now on) */
++static struct kgsl_object *
++object_import(struct kgsl_context *kctx, int dmabuf_fd, uint64_t size, uint32_t msm_flags)
++{
++   struct kgsl_gpuobj_import_dma_buf import_dmabuf = { .fd = dmabuf_fd };
++   struct kgsl_gpuobj_import req = {
++      .priv = (uint64_t)(uintptr_t)&import_dmabuf,
++      .priv_len = sizeof(import_dmabuf),
++      .flags = KGSL_MEMFLAGS_IOCOHERENT | ((uint64_t)KGSL_CACHEMODE_WRITEBACK << KGSL_CACHEMODE_SHIFT),
++      .type = KGSL_USER_MEM_TYPE_DMABUF,
++   };
++   if (msm_flags & MSM_BO_GPU_READONLY)
++      req.flags |= KGSL_MEMFLAGS_GPUREADONLY;
++
++   int ret = kgsl_ioctl(kctx->base.fd, IOCTL_KGSL_GPUOBJ_IMPORT, &req);
++   if (ret) {
++      drm_err("GPUOBJ_IMPORT failed: %s", strerror(-ret));
++      return NULL;
++   }
++
++   struct kgsl_object *obj = calloc(1, sizeof(*obj));
++   if (!obj) {
++      gpuobj_free(kctx->base.fd, req.id);
++      return NULL;
++   }
++   obj->base.handle = req.id;
++   obj->base.size = size;
++   obj->flags = msm_flags;
++   obj->dmabuf_fd = dmabuf_fd;
++   return obj;
++}
++
++static void
++kgsl_renderer_destroy(struct virgl_context *vctx)
++{
++   struct drm_context *dctx = to_drm_context(vctx);
++   struct kgsl_context *kctx = to_kgsl_context(dctx);
++
++   for (unsigned i = 0; i < nr_timelines; i++)
++      drm_timeline_fini(&kctx->timelines[i]);
++
++   hash_table_foreach (kctx->queues, entry) {
++      struct kgsl_queue *queue = entry->data;
++      struct kgsl_drawctxt_destroy req = { .drawctxt_id = queue->id };
++      kgsl_ioctl(dctx->fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &req);
++      free(queue);
++   }
++   _mesa_hash_table_destroy(kctx->queues, NULL);
++
++   /* the objects are unbound and freed here; the window goes with the fd */
++   drm_context_deinit(dctx);
++
++   if (kctx->heap_fd >= 0)
++      close(kctx->heap_fd);
++   free(kctx);
++}
++
++static void
++kgsl_renderer_attach_resource(struct virgl_context *vctx, struct virgl_resource *res)
++{
++   struct drm_context *dctx = to_drm_context(vctx);
++   struct kgsl_context *kctx = to_kgsl_context(dctx);
++
++   if (object_from_res_id(kctx, res->res_id))
++      return;
++
++   /* a dma-buf of another context's (or from outside): imported, given an iova by SET_IOVA */
++   int fd;
++   enum virgl_resource_fd_type fd_type = virgl_resource_export_fd(res, &fd);
++   if (fd_type != VIRGL_RESOURCE_FD_DMABUF) {
++      if (fd_type != VIRGL_RESOURCE_FD_INVALID)
++         close(fd);
++      return;
++   }
++
++   off_t size = lseek(fd, 0, SEEK_END);
++   if (size <= 0) {
++      drm_err("lseek of an imported dma-buf failed");
++      close(fd);
++      return;
++   }
++
++   struct kgsl_object *obj = object_import(kctx, fd, size, 0);
++   if (!obj) {
++      close(fd);
++      return;
++   }
++   drm_context_object_set_res_id(dctx, &obj->base, res->res_id);
++}
++
++static enum virgl_resource_fd_type
++kgsl_renderer_export_opaque_handle(struct virgl_context *vctx, struct virgl_resource *res,
++                                   int *out_fd)
++{
++   struct kgsl_context *kctx = to_kgsl_context(to_drm_context(vctx));
++   struct kgsl_object *obj = object_from_res_id(kctx, res->res_id);
++
++   if (!obj || !obj->exportable)
++      return VIRGL_RESOURCE_FD_INVALID;
++
++   *out_fd = os_dupfd_cloexec(obj->dmabuf_fd);
++   return *out_fd >= 0 ? VIRGL_RESOURCE_FD_DMABUF : VIRGL_RESOURCE_FD_INVALID;
++}
++
++static int
++kgsl_renderer_get_blob(struct virgl_context *vctx, uint32_t res_id, uint64_t blob_id,
++                       uint64_t blob_size, uint32_t blob_flags,
++                       struct virgl_context_blob *blob)
++{
++   struct drm_context *dctx = to_drm_context(vctx);
++   struct kgsl_context *kctx = to_kgsl_context(dctx);
++
++   if ((blob_id >> 32) != 0) {
++      drm_err("invalid blob_id: %" PRIu64, blob_id);
++      return -EINVAL;
++   }
++
++   /* blob_id 0: the shared memory of the protocol itself */
++   if (blob_id == 0) {
++      int ret = drm_context_get_shmem_blob(dctx, "kgsl-shmem", sizeof(*kctx->shmem),
++                                           blob_size, blob_flags, blob);
++      if (ret)
++         return ret;
++      kctx->shmem = to_msm_shmem(dctx->shmem);
++      return 0;
++   }
++
++   if (!drm_context_res_id_unused(dctx, res_id)) {
++      drm_err("invalid res_id %u", res_id);
++      return -EINVAL;
++   }
++
++   struct drm_object *dobj = drm_context_retrieve_object_from_blob_id(dctx, blob_id);
++   if (!dobj) {
++      drm_err("no object for blob_id %" PRIu64, blob_id);
++      return -ENOENT;
++   }
++   struct kgsl_object *obj = to_kgsl_object(dobj);
++
++   if (obj->exported) {
++      drm_err("already exported");
++      return -EINVAL;
++   }
++   if (ALIGN_POT(obj->base.size, getpagesize()) != blob_size) {
++      drm_err("blob size 0x%" PRIx64 " is not the object's 0x%" PRIx64, blob_size, obj->base.size);
++      return -EINVAL;
++   }
++
++   int fd = os_dupfd_cloexec(obj->dmabuf_fd);
++   if (fd < 0)
++      return -ENOMEM;
++
++   drm_context_object_set_res_id(dctx, &obj->base, res_id);
++
++   blob->type = VIRGL_RESOURCE_FD_DMABUF;
++   blob->u.fd = fd;
++   blob->map_info = VIRGL_RENDERER_MAP_CACHE_CACHED;   /* system-heap memory, snooped by the GPU */
++
++   obj->exported = true;
++   obj->exportable = !!(blob_flags & (VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE |
++                                      VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE));
++   return 0;
++}
++
++static int
++kgsl_ccmd_nop(UNUSED struct drm_context *dctx, UNUSED struct vdrm_ccmd_req *hdr)
++{
++   return 0;
++}
++
++static int
++submitqueue_new(struct kgsl_context *kctx, struct drm_msm_submitqueue *args)
++{
++   if (args->prio >= nr_timelines)
++      return -EINVAL;
++
++   struct kgsl_drawctxt_create req = {
++      .flags = KGSL_CONTEXT_SAVE_GMEM | KGSL_CONTEXT_NO_GMEM_ALLOC | KGSL_CONTEXT_PREAMBLE,
++   };
++   int ret = kgsl_ioctl(kctx->base.fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
++   if (ret)
++      return ret;
++
++   struct kgsl_queue *queue = calloc(1, sizeof(*queue));
++   if (!queue) {
++      struct kgsl_drawctxt_destroy destroy = { .drawctxt_id = req.drawctxt_id };
++      kgsl_ioctl(kctx->base.fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &destroy);
++      return -ENOMEM;
++   }
++   queue->id = req.drawctxt_id;
++   queue->prio = args->prio;
++   _mesa_hash_table_insert(kctx->queues, (void *)(uintptr_t)queue->id, queue);
++   args->id = queue->id;
++   drm_dbg("submitqueue %u, prio %u", queue->id, queue->prio);
++   return 0;
++}
++
++static int
++submitqueue_close(struct kgsl_context *kctx, uint32_t id)
++{
++   struct hash_entry *entry = _mesa_hash_table_search(kctx->queues, (void *)(uintptr_t)id);
++   if (!entry)
++      return -ENOENT;
++
++   struct kgsl_queue *queue = entry->data;
++   struct kgsl_drawctxt_destroy req = { .drawctxt_id = queue->id };
++   kgsl_ioctl(kctx->base.fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &req);
++   _mesa_hash_table_remove(kctx->queues, entry);
++   free(queue);
++   return 0;
++}
++
++static int
++kgsl_ccmd_ioctl_simple(struct drm_context *dctx, struct vdrm_ccmd_req *hdr)
++{
++   const struct msm_ccmd_ioctl_simple_req *req = to_msm_ccmd_ioctl_simple_req(hdr);
++   struct kgsl_context *kctx = to_kgsl_context(dctx);
++   unsigned payload_len = _IOC_SIZE(req->cmd);
++   size_t req_len = size_add(sizeof(*req), payload_len);
++
++   if (hdr->len != req_len) {
++      drm_err("%u != %zu", hdr->len, req_len);
++      return -EINVAL;
++   }
++   if (payload_len > 128) {
++      drm_err("invalid ioctl payload length: %u", payload_len);
++      return -EINVAL;
++   }
++
++   unsigned iocnr = _IOC_NR(req->cmd) - DRM_COMMAND_BASE;
++   switch (iocnr) {
++   case DRM_MSM_GET_PARAM:
++   case DRM_MSM_SUBMITQUEUE_NEW:
++   case DRM_MSM_SUBMITQUEUE_CLOSE:
++      break;
++   default:
++      drm_err("invalid ioctl: %08x (%u)", req->cmd, iocnr);
++      return -EINVAL;
++   }
++
++   struct msm_ccmd_ioctl_simple_rsp *rsp;
++   size_t rsp_len = sizeof(*rsp);
++   if (req->cmd & IOC_OUT)
++      rsp_len = size_add(rsp_len, payload_len);
++   rsp = drm_context_rsp(dctx, hdr, rsp_len);
++   if (!rsp)
++      return -ENOMEM;
++
++   char payload[payload_len];
++   memcpy(payload, req->payload, payload_len);
++
++   switch (iocnr) {
++   case DRM_MSM_GET_PARAM: {
++      struct drm_msm_param *args = (void *)payload;
++      if (payload_len < sizeof(*args) || args->pipe != MSM_PIPE_3D0) {
++         rsp->ret = -EINVAL;
++         break;
++      }
++      uint64_t value = 0;
++      rsp->ret = get_param(kctx, args->param, &value);
++      args->value = value;
++      break;
++   }
++   case DRM_MSM_SUBMITQUEUE_NEW: {
++      struct drm_msm_submitqueue *args = (void *)payload;
++      rsp->ret = payload_len < sizeof(*args) ? -EINVAL : submitqueue_new(kctx, args);
++      break;
++   }
++   case DRM_MSM_SUBMITQUEUE_CLOSE: {
++      uint32_t id;
++      if (payload_len < sizeof(id)) {
++         rsp->ret = -EINVAL;
++         break;
++      }
++      memcpy(&id, payload, sizeof(id));
++      rsp->ret = submitqueue_close(kctx, id);
++      break;
++   }
++   }
++
++   if (req->cmd & IOC_OUT)
++      memcpy(rsp->payload, payload, payload_len);
++   return 0;
++}
++
++static int
++kgsl_ccmd_gem_new(struct drm_context *dctx, struct vdrm_ccmd_req *hdr)
++{
++   const struct msm_ccmd_gem_new_req *req = to_msm_ccmd_gem_new_req(hdr);
++   struct kgsl_context *kctx = to_kgsl_context(dctx);
++   struct kgsl_object *obj = NULL;
++   int ret = -EINVAL;
++
++   if (!drm_context_blob_id_valid(dctx, req->blob_id)) {
++      drm_err("invalid blob_id %u", req->blob_id);
++      goto out_error;
++   }
++   if (!req->size || req->size > kgsl.va_size) {
++      drm_err("invalid size 0x%" PRIx64, req->size);
++      goto out_error;
++   }
++
++   uint64_t size = ALIGN_POT(req->size, KGSL_PAGE);
++   struct dma_heap_allocation_data alloc = {
++      .len = size,
++      .fd_flags = O_RDWR | O_CLOEXEC,
++   };
++   ret = kgsl_ioctl(kctx->heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc);
++   if (ret) {
++      drm_err("dma-heap allocation of 0x%" PRIx64 " bytes failed: %s", size, strerror(-ret));
++      goto out_error;
++   }
++
++   obj = object_import(kctx, alloc.fd, size, req->flags);
++   if (!obj) {
++      close(alloc.fd);
++      ret = -ENOMEM;
++      goto out_error;
++   }
++
++   if (req->iova) {
++      ret = object_set_iova(kctx, obj, req->iova);
++      if (ret) {
++         kgsl_renderer_free_object(dctx, &obj->base);
++         goto out_error;
++      }
++   }
++
++   drm_context_object_set_blob_id(dctx, &obj->base, req->blob_id);
++   drm_dbg("obj=%p, blob_id=%u, id=%u, iova=0x%" PRIx64, (void *)obj, obj->base.blob_id,
++           obj->base.handle, obj->iova);
++   return 0;
++
++out_error:
++   if (kctx->shmem)
++      kctx->shmem->async_error++;
++   return ret;
++}
++
++static int
++kgsl_ccmd_gem_set_iova(struct drm_context *dctx, struct vdrm_ccmd_req *hdr)
++{
++   const struct msm_ccmd_gem_set_iova_req *req = to_msm_ccmd_gem_set_iova_req(hdr);
++   struct kgsl_context *kctx = to_kgsl_context(dctx);
++   struct kgsl_object *obj = object_from_res_id(kctx, req->res_id);
++
++   if (!obj || object_set_iova(kctx, obj, req->iova)) {
++      drm_err("SET_IOVA of res_id %u to 0x%" PRIx64 " failed", req->res_id, req->iova);
++      if (kctx->shmem)
++         kctx->shmem->async_error++;
++   }
++   return 0;
++}
++
++static int
++kgsl_ccmd_gem_cpu_prep(struct drm_context *dctx, struct vdrm_ccmd_req *hdr)
++{
++   const struct msm_ccmd_gem_cpu_prep_req *req = to_msm_ccmd_gem_cpu_prep_req(hdr);
++   struct kgsl_context *kctx = to_kgsl_context(dctx);
++   struct msm_ccmd_gem_cpu_prep_rsp *rsp = drm_context_rsp(dctx, hdr, sizeof(*rsp));
++
++   if (!rsp)
++      return -ENOMEM;
++
++   struct kgsl_object *obj = object_from_res_id(kctx, req->res_id);
++   if (!obj) {
++      rsp->ret = -ENOENT;
++      return 0;
++   }
++
++   /* (the queue gone: so is its work) */
++   if (obj->busy_ts && queue_lookup(kctx, obj->busy_queue) &&
++       !retired(dctx->fd, obj->busy_queue, obj->busy_ts)) {
++      rsp->ret = -EBUSY;
++      return 0;
++   }
++   obj->busy_queue = obj->busy_ts = 0;
++   rsp->ret = 0;
++   return 0;
++}
++
++static int
++kgsl_ccmd_gem_set_name(UNUSED struct drm_context *dctx, UNUSED struct vdrm_ccmd_req *hdr)
++{
++   return 0;
++}
++
++static int
++kgsl_ccmd_gem_submit(struct drm_context *dctx, struct vdrm_ccmd_req *hdr)
++{
++   const struct msm_ccmd_gem_submit_req *req = to_msm_ccmd_gem_submit_req(hdr);
++   struct kgsl_context *kctx = to_kgsl_context(dctx);
++   struct kgsl_command_object *cmds = NULL;
++   struct kgsl_object **objs = NULL;
++   int in_fence_fd = -1;
++   int ret = 0;
++
++   size_t sz = sizeof(*req);
++   sz = size_add(sz, size_mul(req->nr_bos, sizeof(struct drm_msm_gem_submit_bo)));
++   sz = size_add(sz, size_mul(req->nr_cmds, sizeof(struct drm_msm_gem_submit_cmd)));
++   if (sz > hdr->len) {
++      drm_err("out of bounds: nr_bos=%u, nr_cmds=%u", req->nr_bos, req->nr_cmds);
++      return -ENOSPC;
++   }
++
++   struct kgsl_queue *queue = queue_lookup(kctx, req->queue_id);
++   if (!queue) {
++      drm_err("unknown submitqueue %u", req->queue_id);
++      goto out_error;
++   }
++
++   const struct drm_msm_gem_submit_bo *bos = (const void *)req->payload;
++   const struct drm_msm_gem_submit_cmd *submit_cmds =
++      (const void *)&req->payload[req->nr_bos * sizeof(struct drm_msm_gem_submit_bo)];
++
++   objs = calloc(MAX2(req->nr_bos, 1), sizeof(*objs));
++   cmds = calloc(MAX2(req->nr_cmds, 1), sizeof(*cmds));
++   if (!objs || !cmds)
++      goto out_error;
++
++   for (uint32_t i = 0; i < req->nr_bos; i++) {
++      objs[i] = object_from_res_id(kctx, bos[i].handle);
++      if (!objs[i]) {
++         drm_err("submit names res_id %u, which is not ours", bos[i].handle);
++         goto out_error;
++      }
++   }
++
++   unsigned nr_ibs = 0;
++   for (uint32_t i = 0; i < req->nr_cmds; i++) {
++      const struct drm_msm_gem_submit_cmd *c = &submit_cmds[i];
++
++      if (c->type != MSM_SUBMIT_CMD_BUF)
++         continue;   /* (IB targets are reached from the IBs; context restore buffers are msm's) */
++      if (c->submit_idx >= req->nr_bos || !objs[c->submit_idx]->iova ||
++          size_add(c->submit_offset, c->size) > objs[c->submit_idx]->base.size) {
++         drm_err("cmd %u: bo %u, offset %u, size %u: not in a bound buffer", i, c->submit_idx,
++                 c->submit_offset, c->size);
++         goto out_error;
++      }
++      cmds[nr_ibs++] = (struct kgsl_command_object) {
++         .gpuaddr = objs[c->submit_idx]->iova + c->submit_offset,
++         .size = c->size,
++         .flags = KGSL_CMDLIST_IB,
++         .id = kctx->window_id,
++      };
++   }
++
++   struct kgsl_cmd_syncpoint_fence sync_fence;
++   struct kgsl_command_syncpoint sync;
++   struct kgsl_gpu_command gpu_cmd = {
++      .flags = KGSL_CMDBATCH_SUBMIT_IB_LIST,   /* as Turnip's kgsl backend (no IBs: kgsl makes a marker) */
++      .cmdlist = (uint64_t)(uintptr_t)cmds,
++      .cmdsize = sizeof(struct kgsl_command_object),
++      .numcmds = nr_ibs,
++      .context_id = queue->id,
++   };
++
++   in_fence_fd = virgl_context_take_in_fence_fd(&dctx->base);
++   if (in_fence_fd >= 0) {
++      sync_fence.fd = in_fence_fd;
++      sync = (struct kgsl_command_syncpoint) {
++         .priv = (uint64_t)(uintptr_t)&sync_fence,
++         .size = sizeof(sync_fence),
++         .type = KGSL_CMD_SYNCPOINT_TYPE_FENCE,
++      };
++      gpu_cmd.synclist = (uint64_t)(uintptr_t)&sync;
++      gpu_cmd.syncsize = sizeof(sync);
++      gpu_cmd.numsyncs = 1;
++   }
++
++   ret = kgsl_ioctl(dctx->fd, IOCTL_KGSL_GPU_COMMAND, &gpu_cmd);
++   if (ret) {
++      drm_err("GPU_COMMAND failed: %s (%u IBs)", strerror(-ret), nr_ibs);
++      goto out_error;
++   }
++
++   uint32_t ts = gpu_cmd.timestamp;
++   queue->recent[req->fence % KGSL_RECENT].fence = req->fence;
++   queue->recent[req->fence % KGSL_RECENT].ts = ts;
++   queue->last_fence = req->fence;
++   queue->last_ts = ts;
++   queue->submitted = true;
++   for (uint32_t i = 0; i < req->nr_bos; i++) {
++      objs[i]->busy_queue = queue->id;
++      objs[i]->busy_ts = ts;
++   }
++   drm_dbg("queue %u: guest fence %u is timestamp %u (%u IBs)", queue->id, req->fence, ts, nr_ibs);
++
++   /* the sync_file the timeline waits on */
++   int fence_fd = -1;
++   struct kgsl_timestamp_event event = {
++      .type = KGSL_TIMESTAMP_EVENT_FENCE,
++      .timestamp = ts,
++      .context_id = queue->id,
++      .priv = &fence_fd,
++      .len = sizeof(fence_fd),
++   };
++   if (!kgsl_ioctl(dctx->fd, IOCTL_KGSL_TIMESTAMP_EVENT, &event) && fence_fd >= 0)
++      drm_timeline_set_last_fence_fd(&kctx->timelines[queue->prio], fence_fd);
++   else
++      drm_err("no fence fd for timestamp %u", ts);
++   goto out;
++
++out_error:
++   if (kctx->shmem)
++      kctx->shmem->async_error++;
++out:
++   if (in_fence_fd >= 0)
++      close(in_fence_fd);
++   free(cmds);
++   free(objs);
++   return 0;
++}
++
++static int
++object_map(struct kgsl_object *obj)
++{
++   if (obj->map)
++      return 0;
++
++   void *map = mmap(NULL, obj->base.size, PROT_READ | PROT_WRITE, MAP_SHARED, obj->dmabuf_fd, 0);
++   if (map == MAP_FAILED) {
++      drm_err("mmap failed: %s", strerror(errno));
++      return -ENOMEM;
++   }
++   obj->map = map;
++   return 0;
++}
++
++static int
++kgsl_ccmd_gem_upload(struct drm_context *dctx, struct vdrm_ccmd_req *hdr)
++{
++   const struct msm_ccmd_gem_upload_req *req = to_msm_ccmd_gem_upload_req(hdr);
++   struct kgsl_context *kctx = to_kgsl_context(dctx);
++
++   if (req->pad || !valid_payload_len(req)) {
++      drm_err("invalid upload ccmd");
++      return -EINVAL;
++   }
++
++   struct kgsl_object *obj = object_from_res_id(kctx, req->res_id);
++   if (!obj) {
++      drm_err("no obj: res_id=%u", req->res_id);
++      return -ENOENT;
++   }
++   if (size_add(req->off, req->len) > obj->base.size)
++      return -EFAULT;
++
++   int ret = object_map(obj);
++   if (ret)
++      return ret;
++
++   memcpy(&obj->map[req->off], req->payload, req->len);
++   return 0;
++}
++
++static int
++kgsl_ccmd_submitqueue_query(struct drm_context *dctx, struct vdrm_ccmd_req *hdr)
++{
++   const struct msm_ccmd_submitqueue_query_req *req = to_msm_ccmd_submitqueue_query_req(hdr);
++   struct kgsl_context *kctx = to_kgsl_context(dctx);
++   struct msm_ccmd_submitqueue_query_rsp *rsp =
++      drm_context_rsp(dctx, hdr, size_add(sizeof(*rsp), req->len));
++
++   if (!rsp)
++      return -ENOMEM;
++
++   if (!queue_lookup(kctx, req->queue_id)) {
++      rsp->ret = -ENOENT;
++   } else if (req->param == MSM_SUBMITQUEUE_PARAM_FAULTS && req->len >= sizeof(uint32_t)) {
++      uint32_t faults = 0;
++      memcpy(rsp->payload, &faults, sizeof(faults));
++      rsp->out_len = sizeof(faults);
++      rsp->ret = 0;
++   } else {
++      rsp->ret = -EINVAL;
++   }
++   return 0;
++}
++
++static int
++kgsl_ccmd_wait_fence(struct drm_context *dctx, struct vdrm_ccmd_req *hdr)
++{
++   const struct msm_ccmd_wait_fence_req *req = to_msm_ccmd_wait_fence_req(hdr);
++   struct kgsl_context *kctx = to_kgsl_context(dctx);
++   struct msm_ccmd_wait_fence_rsp *rsp = drm_context_rsp(dctx, hdr, sizeof(*rsp));
++
++   if (!rsp)
++      return -ENOMEM;
++
++   struct kgsl_queue *queue = queue_lookup(kctx, req->queue_id);
++   if (!queue) {
++      rsp->ret = -ENOENT;
++      return 0;
++   }
++   if (!queue->submitted || (int32_t)(req->fence - queue->last_fence) > 0) {
++      rsp->ret = -EINVAL;   /* (as msm: a fence not yet submitted) */
++      return 0;
++   }
++
++   /* older than what is remembered: long retired */
++   uint32_t ts = 0;
++   if (queue->recent[req->fence % KGSL_RECENT].fence == req->fence)
++      ts = queue->recent[req->fence % KGSL_RECENT].ts;
++
++   rsp->ret = retired(dctx->fd, queue->id, ts) ? 0 : -ETIMEDOUT;
++   return 0;
++}
++
++static int
++kgsl_ccmd_set_debuginfo(UNUSED struct drm_context *dctx, UNUSED struct vdrm_ccmd_req *hdr)
++{
++   return 0;
++}
++
++static const struct drm_ccmd ccmd_dispatch[] = {
++#define HANDLER(N, n)                                                                    \
++   [MSM_CCMD_##N] = {#N, kgsl_ccmd_##n, sizeof(struct msm_ccmd_##n##_req)}
++   HANDLER(NOP, nop),
++   HANDLER(IOCTL_SIMPLE, ioctl_simple),
++   HANDLER(GEM_NEW, gem_new),
++   HANDLER(GEM_SET_IOVA, gem_set_iova),
++   HANDLER(GEM_CPU_PREP, gem_cpu_prep),
++   HANDLER(GEM_SET_NAME, gem_set_name),
++   HANDLER(GEM_SUBMIT, gem_submit),
++   HANDLER(GEM_UPLOAD, gem_upload),
++   HANDLER(SUBMITQUEUE_QUERY, submitqueue_query),
++   HANDLER(WAIT_FENCE, wait_fence),
++   HANDLER(SET_DEBUGINFO, set_debuginfo),
++};
++
++static void
++kgsl_renderer_fence_retire(struct virgl_context *vctx, uint32_t ring_idx, uint64_t fence_id)
++{
++   vctx->fence_retire(vctx, ring_idx, fence_id);
++}
++
++static int
++kgsl_renderer_submit_fence(struct virgl_context *vctx, uint32_t flags, uint32_t ring_idx,
++                           uint64_t fence_id)
++{
++   struct kgsl_context *kctx = to_kgsl_context(to_drm_context(vctx));
++
++   if (ring_idx > nr_timelines) {
++      drm_err("invalid ring_idx: %" PRIu32, ring_idx);
++      return -EINVAL;
++   }
++
++   /* ring 0 is the host CPU: passed already */
++   if (ring_idx == 0 || kctx->timelines[ring_idx - 1].last_fence_fd < 0) {
++      vctx->fence_retire(vctx, ring_idx, fence_id);
++      return 0;
++   }
++
++   return drm_timeline_submit_fence(&kctx->timelines[ring_idx - 1], flags, fence_id);
++}
++
++struct virgl_context *
++kgsl_renderer_create(int fd, UNUSED size_t debug_len, UNUSED const char *debug_name)
++{
++   struct kgsl_context *kctx;
++   uint64_t window_at;
++
++   kctx = calloc(1, sizeof(*kctx) + nr_timelines * sizeof(kctx->timelines[0]));
++   if (!kctx) {
++      close(fd);
++      return NULL;
++   }
++
++   if (window_new(fd, kgsl.va_size, &kctx->window_id, &window_at)) {
++      drm_err("no GPU address window");
++      goto fail;
++   }
++   if (window_at != kgsl.va_start) {
++      /* the guest's addresses would not be where it put them */
++      drm_err("the window is at 0x%" PRIx64 ", not at 0x%" PRIx64 ": one kgsl context at a time",
++              window_at, kgsl.va_start);
++      goto fail;
++   }
++
++   kctx->heap_fd = open(KGSL_HEAP, O_RDONLY | O_CLOEXEC);
++   if (kctx->heap_fd < 0) {
++      drm_err("%s: %s", KGSL_HEAP, strerror(errno));
++      goto fail;
++   }
++
++   if (!drm_context_init(&kctx->base, fd, ccmd_dispatch, ARRAY_SIZE(ccmd_dispatch)))
++      goto fail_heap;
++
++   kctx->queues = _mesa_hash_table_create_u32_keys(NULL);
++
++   for (unsigned i = 0; i < nr_timelines; i++)
++      drm_timeline_init(&kctx->timelines[i], &kctx->base.base, "kgsl-sync", i + 1,
++                        kgsl_renderer_fence_retire);
++
++   kctx->base.base.destroy = kgsl_renderer_destroy;
++   kctx->base.base.attach_resource = kgsl_renderer_attach_resource;
++   kctx->base.base.export_opaque_handle = kgsl_renderer_export_opaque_handle;
++   kctx->base.base.get_blob = kgsl_renderer_get_blob;
++   kctx->base.base.submit_fence = kgsl_renderer_submit_fence;
++   kctx->base.base.supports_fence_sharing = true;
++   kctx->base.free_object = kgsl_renderer_free_object;
++   kctx->base.ccmd_alignment = 4;   /* (the msm protocol's) */
++
++   drm_log("kgsl context: window id %u at 0x%" PRIx64, kctx->window_id, window_at);
++   return &kctx->base.base;
++
++fail_heap:
++   close(kctx->heap_fd);
++fail:
++   free(kctx);
++   close(fd);
++   return NULL;
++}
+diff --git a/src/drm/kgsl/kgsl_renderer.h b/src/drm/kgsl/kgsl_renderer.h
+new file mode 100644
+index 0000000..daaf9eb
+--- /dev/null
++++ b/src/drm/kgsl/kgsl_renderer.h
+@@ -0,0 +1,18 @@
++/*
++ * Copyright 2026 HakiOS
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef KGSL_RENDERER_H_
++#define KGSL_RENDERER_H_
++
++#include <stddef.h>
++
++#include "drm_util.h"
++
++/* the msm native context on Qualcomm's kgsl (/dev/kgsl-3d0): see kgsl_renderer.c */
++int kgsl_renderer_probe(int fd, struct virgl_renderer_capset_drm *capset);
++
++struct virgl_context *kgsl_renderer_create(int fd, size_t debug_len, const char *debug_name);
++
++#endif /* KGSL_RENDERER_H_ */
+diff --git a/src/drm/kgsl/msm_kgsl.h b/src/drm/kgsl/msm_kgsl.h
+new file mode 100644
+index 0000000..036be5a
+--- /dev/null
++++ b/src/drm/kgsl/msm_kgsl.h
+@@ -0,0 +1,2239 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ */
++
++#ifndef _UAPI_MSM_KGSL_H
++#define _UAPI_MSM_KGSL_H
++
++#include <linux/types.h>
++#include <linux/ioctl.h>
++
++/*
++ * The KGSL version has proven not to be very useful in userspace if features
++ * are cherry picked into other trees out of order so it is frozen as of 3.14.
++ * It is left here for backward compatibility and as a reminder that
++ * software releases are never linear. Also, I like pie.
++ */
++
++#define KGSL_VERSION_MAJOR        3
++#define KGSL_VERSION_MINOR        14
++
++/*
++ * We have traditionally mixed context and issueibcmds / command batch flags
++ * together into a big flag stew. This worked fine until we started adding a
++ * lot more command batch flags and we started running out of bits. Turns out
++ * we have a bit of room in the context type / priority mask that we could use
++ * for command batches, but that means we need to split out the flags into two
++ * coherent sets.
++ *
++ * If any future definitions are for both context and cmdbatch add both defines
++ * and link the cmdbatch to the context define as we do below. Otherwise feel
++ * free to add exclusive bits to either set.
++ */
++
++/* --- context flags --- */
++#define KGSL_CONTEXT_SAVE_GMEM		0x00000001
++#define KGSL_CONTEXT_NO_GMEM_ALLOC	0x00000002
++/* This is a cmdbatch exclusive flag - use the CMDBATCH equivalent instead */
++#define KGSL_CONTEXT_SUBMIT_IB_LIST	0x00000004
++#define KGSL_CONTEXT_CTX_SWITCH		0x00000008
++#define KGSL_CONTEXT_PREAMBLE		0x00000010
++#define KGSL_CONTEXT_TRASH_STATE	0x00000020
++#define KGSL_CONTEXT_PER_CONTEXT_TS	0x00000040
++#define KGSL_CONTEXT_USER_GENERATED_TS	0x00000080
++/* This is a cmdbatch exclusive flag - use the CMDBATCH equivalent instead */
++#define KGSL_CONTEXT_END_OF_FRAME	0x00000100
++#define KGSL_CONTEXT_NO_FAULT_TOLERANCE 0x00000200
++/* This is a cmdbatch exclusive flag - use the CMDBATCH equivalent instead */
++#define KGSL_CONTEXT_SYNC               0x00000400
++#define KGSL_CONTEXT_PWR_CONSTRAINT     0x00000800
++#define KGSL_CONTEXT_PRIORITY_MASK      0x0000F000
++#define KGSL_CONTEXT_PRIORITY_SHIFT     12
++#define KGSL_CONTEXT_PRIORITY_UNDEF     0
++
++#define KGSL_CONTEXT_IFH_NOP            0x00010000
++#define KGSL_CONTEXT_SECURE             0x00020000
++#define KGSL_CONTEXT_NO_SNAPSHOT        0x00040000
++#define KGSL_CONTEXT_SPARSE             0x00080000
++
++#define KGSL_CONTEXT_PREEMPT_STYLE_MASK       0x0E000000
++#define KGSL_CONTEXT_PREEMPT_STYLE_SHIFT      25
++#define KGSL_CONTEXT_PREEMPT_STYLE_DEFAULT    0x0
++#define KGSL_CONTEXT_PREEMPT_STYLE_RINGBUFFER 0x1
++#define KGSL_CONTEXT_PREEMPT_STYLE_FINEGRAIN  0x2
++
++#define KGSL_CONTEXT_TYPE_MASK          0x01F00000
++#define KGSL_CONTEXT_TYPE_SHIFT         20
++#define KGSL_CONTEXT_TYPE_ANY		0
++#define KGSL_CONTEXT_TYPE_GL		1
++#define KGSL_CONTEXT_TYPE_CL		2
++#define KGSL_CONTEXT_TYPE_C2D		3
++#define KGSL_CONTEXT_TYPE_RS		4
++#define KGSL_CONTEXT_TYPE_VK		5
++#define KGSL_CONTEXT_TYPE_UNKNOWN	0x1E
++
++#define KGSL_CONTEXT_INVALIDATE_ON_FAULT 0x10000000
++#define KGSL_CONTEXT_LPAC 0x20000000
++#define KGSL_CONTEXT_FAULT_INFO	  0x40000000
++
++#define KGSL_CONTEXT_INVALID 0xffffffff
++
++/*
++ * --- command batch flags ---
++ * The bits that are linked to a KGSL_CONTEXT equivalent are either legacy
++ * definitions or bits that are valid for both contexts and cmdbatches.  To be
++ * safe the other 8 bits that are still available in the context field should be
++ * omitted here in case we need to share - the other bits are available for
++ * cmdbatch only flags as needed
++ */
++#define KGSL_CMDBATCH_MEMLIST		0x00000001
++#define KGSL_CMDBATCH_MARKER		0x00000002
++#define KGSL_CMDBATCH_SUBMIT_IB_LIST	KGSL_CONTEXT_SUBMIT_IB_LIST /* 0x004 */
++#define KGSL_CMDBATCH_CTX_SWITCH	KGSL_CONTEXT_CTX_SWITCH     /* 0x008 */
++#define KGSL_CMDBATCH_PROFILING		0x00000010
++/*
++ * KGSL_CMDBATCH_PROFILING must also be set for KGSL_CMDBATCH_PROFILING_KTIME
++ * to take effect, as the latter only affects the time data returned.
++ */
++#define KGSL_CMDBATCH_PROFILING_KTIME	0x00000020
++#define KGSL_CMDBATCH_END_OF_FRAME	KGSL_CONTEXT_END_OF_FRAME   /* 0x100 */
++#define KGSL_CMDBATCH_SYNC		KGSL_CONTEXT_SYNC           /* 0x400 */
++#define KGSL_CMDBATCH_PWR_CONSTRAINT	KGSL_CONTEXT_PWR_CONSTRAINT /* 0x800 */
++#define KGSL_CMDBATCH_SPARSE	    0x1000 /* 0x1000 */
++/* RECURRING bits must be set for LSR workload with IOCTL_KGSL_RECURRING_COMMAND. */
++#define KGSL_CMDBATCH_START_RECURRING	0x00100000
++#define KGSL_CMDBATCH_STOP_RECURRING	0x00200000
++
++/*
++ * Reserve bits [16:19] and bits [28:31] for possible bits shared between
++ * contexts and command batches.  Update this comment as new flags are added.
++ */
++
++/*
++ * gpu_command_object flags - these flags communicate the type of command or
++ * memory object being submitted for a GPU command
++ */
++
++/* Flags for GPU command objects */
++#define KGSL_CMDLIST_IB                  0x00000001U
++#define KGSL_CMDLIST_CTXTSWITCH_PREAMBLE 0x00000002U
++#define KGSL_CMDLIST_IB_PREAMBLE         0x00000004U
++
++/* Flags for GPU command memory objects */
++#define KGSL_OBJLIST_MEMOBJ  0x00000008U
++#define KGSL_OBJLIST_PROFILE 0x00000010U
++
++/* Flags for GPU command sync points */
++#define KGSL_CMD_SYNCPOINT_TYPE_TIMESTAMP 0
++#define KGSL_CMD_SYNCPOINT_TYPE_FENCE 1
++#define KGSL_CMD_SYNCPOINT_TYPE_TIMELINE 2
++
++/* --- Memory allocation flags --- */
++
++/* General allocation hints */
++#define KGSL_MEMFLAGS_SECURE       (1ULL << 3)
++#define KGSL_MEMFLAGS_GPUREADONLY  (1ULL << 24)
++#define KGSL_MEMFLAGS_GPUWRITEONLY (1ULL << 25)
++#define KGSL_MEMFLAGS_FORCE_32BIT  (1ULL << 32)
++
++/* Flag for binding all the virt range to single phys data */
++#define KGSL_SPARSE_BIND_MULTIPLE_TO_PHYS 0x400000000ULL
++#define KGSL_SPARSE_BIND 0x1ULL
++#define KGSL_SPARSE_UNBIND 0x2ULL
++
++/* Memory caching hints */
++#define KGSL_CACHEMODE_MASK       0x0C000000U
++#define KGSL_CACHEMODE_SHIFT 26
++
++#define KGSL_CACHEMODE_WRITECOMBINE 0
++#define KGSL_CACHEMODE_UNCACHED 1
++#define KGSL_CACHEMODE_WRITETHROUGH 2
++#define KGSL_CACHEMODE_WRITEBACK 3
++
++#define KGSL_MEMFLAGS_USE_CPU_MAP     (1ULL << 28)
++#define KGSL_MEMFLAGS_SPARSE_PHYS     (1ULL << 29)
++#define KGSL_MEMFLAGS_SPARSE_VIRT     (1ULL << 30)
++#define KGSL_MEMFLAGS_IOCOHERENT      (1ULL << 31)
++#define KGSL_MEMFLAGS_GUARD_PAGE      (1ULL << 33)
++#define KGSL_MEMFLAGS_VBO             (1ULL << 34)
++#define KGSL_MEMFLAGS_VBO_NO_MAP_ZERO (1ULL << 35)
++
++/* Memory types for which allocations are made */
++#define KGSL_MEMTYPE_MASK		0x0000FF00
++#define KGSL_MEMTYPE_SHIFT		8
++
++#define KGSL_MEMTYPE_OBJECTANY			0
++#define KGSL_MEMTYPE_FRAMEBUFFER		1
++#define KGSL_MEMTYPE_RENDERBUFFER		2
++#define KGSL_MEMTYPE_ARRAYBUFFER		3
++#define KGSL_MEMTYPE_ELEMENTARRAYBUFFER		4
++#define KGSL_MEMTYPE_VERTEXARRAYBUFFER		5
++#define KGSL_MEMTYPE_TEXTURE			6
++#define KGSL_MEMTYPE_SURFACE			7
++#define KGSL_MEMTYPE_EGL_SURFACE		8
++#define KGSL_MEMTYPE_GL				9
++#define KGSL_MEMTYPE_CL				10
++#define KGSL_MEMTYPE_CL_BUFFER_MAP		11
++#define KGSL_MEMTYPE_CL_BUFFER_NOMAP		12
++#define KGSL_MEMTYPE_CL_IMAGE_MAP		13
++#define KGSL_MEMTYPE_CL_IMAGE_NOMAP		14
++#define KGSL_MEMTYPE_CL_KERNEL_STACK		15
++#define KGSL_MEMTYPE_COMMAND			16
++#define KGSL_MEMTYPE_2D				17
++#define KGSL_MEMTYPE_EGL_IMAGE			18
++#define KGSL_MEMTYPE_EGL_SHADOW			19
++#define KGSL_MEMTYPE_MULTISAMPLE		20
++#define KGSL_MEMTYPE_KERNEL			255
++
++/*
++ * Alignment hint, passed as the power of 2 exponent.
++ * i.e 4k (2^12) would be 12, 64k (2^16)would be 16.
++ */
++#define KGSL_MEMALIGN_MASK		0x00FF0000
++#define KGSL_MEMALIGN_SHIFT		16
++
++enum kgsl_user_mem_type {
++	KGSL_USER_MEM_TYPE_PMEM		= 0x00000000,
++	KGSL_USER_MEM_TYPE_ASHMEM	= 0x00000001,
++	KGSL_USER_MEM_TYPE_ADDR		= 0x00000002,
++	KGSL_USER_MEM_TYPE_ION		= 0x00000003,
++	/*
++	 * ION type is retained for backward compatibility but ION buffers are
++	 * dma-bufs so try to use that naming if we can
++	 */
++	KGSL_USER_MEM_TYPE_DMABUF       = 0x00000003,
++	KGSL_USER_MEM_TYPE_MAX		= 0x00000007,
++};
++#define KGSL_MEMFLAGS_USERMEM_MASK 0x000000e0
++#define KGSL_MEMFLAGS_USERMEM_SHIFT 5
++
++/*
++ * Unfortunately, enum kgsl_user_mem_type starts at 0 which does not
++ * leave a good value for allocated memory. In the flags we use
++ * 0 to indicate allocated memory and thus need to add 1 to the enum
++ * values.
++ */
++#define KGSL_USERMEM_FLAG(x) (((x) + 1) << KGSL_MEMFLAGS_USERMEM_SHIFT)
++
++#define KGSL_MEMFLAGS_NOT_USERMEM 0
++#define KGSL_MEMFLAGS_USERMEM_PMEM KGSL_USERMEM_FLAG(KGSL_USER_MEM_TYPE_PMEM)
++#define KGSL_MEMFLAGS_USERMEM_ASHMEM \
++		KGSL_USERMEM_FLAG(KGSL_USER_MEM_TYPE_ASHMEM)
++#define KGSL_MEMFLAGS_USERMEM_ADDR KGSL_USERMEM_FLAG(KGSL_USER_MEM_TYPE_ADDR)
++#define KGSL_MEMFLAGS_USERMEM_ION KGSL_USERMEM_FLAG(KGSL_USER_MEM_TYPE_ION)
++
++/* --- generic KGSL flag values --- */
++
++#define KGSL_FLAGS_NORMALMODE  0x00000000
++#define KGSL_FLAGS_SAFEMODE    0x00000001
++#define KGSL_FLAGS_INITIALIZED0 0x00000002
++#define KGSL_FLAGS_INITIALIZED 0x00000004
++#define KGSL_FLAGS_STARTED     0x00000008
++#define KGSL_FLAGS_ACTIVE      0x00000010
++#define KGSL_FLAGS_RESERVED0   0x00000020
++#define KGSL_FLAGS_RESERVED1   0x00000040
++#define KGSL_FLAGS_RESERVED2   0x00000080
++#define KGSL_FLAGS_SOFT_RESET  0x00000100
++#define KGSL_FLAGS_PER_CONTEXT_TIMESTAMPS 0x00000200
++
++/* Server Side Sync Timeout in milliseconds */
++#define KGSL_SYNCOBJ_SERVER_TIMEOUT 2000
++
++/* UBWC Modes */
++#define KGSL_UBWC_NONE	0
++#define KGSL_UBWC_1_0	1
++#define KGSL_UBWC_2_0	2
++#define KGSL_UBWC_3_0	3
++#define KGSL_UBWC_4_0	4
++#define KGSL_UBWC_5_0	5
++#define KGSL_UBWC_6_0	6
++
++/*
++ * Reset status values for context
++ */
++enum kgsl_ctx_reset_stat {
++	KGSL_CTX_STAT_NO_ERROR				= 0x00000000,
++	KGSL_CTX_STAT_GUILTY_CONTEXT_RESET_EXT		= 0x00000001,
++	KGSL_CTX_STAT_INNOCENT_CONTEXT_RESET_EXT	= 0x00000002,
++	KGSL_CTX_STAT_UNKNOWN_CONTEXT_RESET_EXT		= 0x00000003
++};
++
++#define KGSL_CONVERT_TO_MBPS(val) \
++	(val*1000*1000U)
++
++struct kgsl_devinfo {
++
++	unsigned int device_id;
++	/*
++	 * chip revision id
++	 * coreid:8 majorrev:8 minorrev:8 patch:8
++	 */
++	unsigned int chip_id;
++	unsigned int mmu_enabled;
++	unsigned long gmem_gpubaseaddr;
++	/*
++	 * This field contains the adreno revision
++	 * number 200, 205, 220, etc...
++	 */
++	unsigned int gpu_id;
++	__kernel_size_t gmem_sizebytes;
++};
++
++/*
++ * struct kgsl_devmemstore - this structure defines the region of memory
++ * that can be mmap()ed from this driver. The timestamp fields are volatile
++ * because they are written by the GPU
++ * @soptimestamp: Start of pipeline timestamp written by GPU before the
++ * commands in concern are processed
++ * @sbz: Unused, kept for 8 byte alignment
++ * @eoptimestamp: End of pipeline timestamp written by GPU after the
++ * commands in concern are processed
++ * @sbz2: Unused, kept for 8 byte alignment
++ * @preempted: Indicates if the context was preempted
++ * @sbz3: Unused, kept for 8 byte alignment
++ * @ref_wait_ts: Timestamp on which to generate interrupt, unused now.
++ * @sbz4: Unused, kept for 8 byte alignment
++ * @current_context: The current context the GPU is working on
++ * @sbz5: Unused, kept for 8 byte alignment
++ */
++struct kgsl_devmemstore {
++	volatile unsigned int soptimestamp;
++	unsigned int sbz;
++	volatile unsigned int eoptimestamp;
++	unsigned int sbz2;
++	volatile unsigned int preempted;
++	unsigned int sbz3;
++	volatile unsigned int ref_wait_ts;
++	unsigned int sbz4;
++	unsigned int current_context;
++	unsigned int sbz5;
++};
++
++#define KGSL_MEMSTORE_OFFSET(ctxt_id, field) \
++	((ctxt_id)*sizeof(struct kgsl_devmemstore) + \
++	 offsetof(struct kgsl_devmemstore, field))
++
++/* timestamp id*/
++enum kgsl_timestamp_type {
++	KGSL_TIMESTAMP_CONSUMED = 0x00000001, /* start-of-pipeline timestamp */
++	KGSL_TIMESTAMP_RETIRED  = 0x00000002, /* end-of-pipeline timestamp*/
++	KGSL_TIMESTAMP_QUEUED   = 0x00000003,
++};
++
++/* property types - used with kgsl_device_getproperty */
++#define KGSL_PROP_DEVICE_INFO		0x1
++#define KGSL_PROP_DEVICE_SHADOW		0x2
++#define KGSL_PROP_DEVICE_POWER		0x3
++#define KGSL_PROP_SHMEM			0x4
++#define KGSL_PROP_SHMEM_APERTURES	0x5
++#define KGSL_PROP_MMU_ENABLE		0x6
++#define KGSL_PROP_INTERRUPT_WAITS	0x7
++#define KGSL_PROP_VERSION		0x8
++#define KGSL_PROP_GPU_RESET_STAT	0x9
++#define KGSL_PROP_PWRCTRL		0xE
++#define KGSL_PROP_PWR_CONSTRAINT	0x12
++#define KGSL_PROP_UCHE_GMEM_VADDR	0x13
++#define KGSL_PROP_SP_GENERIC_MEM	0x14
++#define KGSL_PROP_UCODE_VERSION		0x15
++#define KGSL_PROP_GPMU_VERSION		0x16
++#define KGSL_PROP_HIGHEST_BANK_BIT	0x17
++#define KGSL_PROP_DEVICE_BITNESS	0x18
++#define KGSL_PROP_DEVICE_QDSS_STM	0x19
++#define KGSL_PROP_MIN_ACCESS_LENGTH	0x1A
++#define KGSL_PROP_UBWC_MODE		0x1B
++#define KGSL_PROP_DEVICE_QTIMER		0x20
++#define KGSL_PROP_L3_PWR_CONSTRAINT     0x22
++#define KGSL_PROP_SECURE_BUFFER_ALIGNMENT 0x23
++#define KGSL_PROP_SECURE_CTXT_SUPPORT 0x24
++#define KGSL_PROP_SPEED_BIN		0x25
++#define KGSL_PROP_GAMING_BIN		0x26
++#define KGSL_PROP_QUERY_CAPABILITIES	0x27
++#define KGSL_PROP_CONTEXT_PROPERTY	0x28
++#define KGSL_PROP_GPU_MODEL		0x29
++#define KGSL_PROP_VK_DEVICE_ID		0x2A
++#define KGSL_PROP_IS_LPAC_ENABLED	0x2B
++#define KGSL_PROP_GPU_VA64_SIZE		0x2C
++#define KGSL_PROP_IS_RAYTRACING_ENABLED	0x2D
++#define KGSL_PROP_IS_FASTBLEND_ENABLED		0x2E
++#define KGSL_PROP_UCHE_TRAP_BASE	0x2F
++#define KGSL_PROP_IS_AQE_ENABLED	0x30
++#define KGSL_PROP_GPU_SECURE_VA_SIZE	0x31
++#define KGSL_PROP_GPU_SECURE_VA_INUSE	0x32
++#define KGSL_PROP_DCVS_PROFILE		0x33
++
++/*
++ * kgsl_capabilities_properties returns a list of supported properties.
++ * If the user passes 0 for 'count' the kernel will set it to the number of
++ * supported properties. The list is expected to be 'count * sizeof(__u32)'
++ * bytes long. The kernel will return the actual number of entries copied into
++ * list via 'count'.
++ */
++struct kgsl_capabilities_properties {
++	__u64 list;
++	__u32 count;
++};
++
++/*
++ * KGSL_QUERY_CAPS_PROPERTIES returns a list of the valid properties in the
++ * kernel.  The subtype data should be struct kgsl_capabilities_properties
++ */
++#define KGSL_QUERY_CAPS_PROPERTIES 1
++
++/*
++ * kgsl_capabilities allows the user to query kernel capabilities. The 'data'
++ * type should be set appropriately for the querytype (see above). Pass 0 to
++ * 'size' and the kernel will set it to the expected size of 'data' that is
++ * appropriate for querytype (in bytes).
++ */
++struct kgsl_capabilities {
++	__u64 data;
++	__u64 size;
++	__u32 querytype;
++};
++
++struct kgsl_shadowprop {
++	unsigned long gpuaddr;
++	__kernel_size_t size;
++	unsigned int flags; /* contains KGSL_FLAGS_ values */
++};
++
++struct kgsl_qdss_stm_prop {
++	__u64 gpuaddr;
++	__u64 size;
++};
++
++struct kgsl_qtimer_prop {
++	__u64 gpuaddr;
++	__u64 size;
++};
++
++struct kgsl_version {
++	unsigned int drv_major;
++	unsigned int drv_minor;
++	unsigned int dev_major;
++	unsigned int dev_minor;
++};
++
++struct kgsl_sp_generic_mem {
++	__u64 local;
++	__u64 pvt;
++};
++
++struct kgsl_ucode_version {
++	unsigned int pfp;
++	unsigned int pm4;
++};
++
++struct kgsl_gpmu_version {
++	unsigned int major;
++	unsigned int minor;
++	unsigned int features;
++};
++
++struct kgsl_context_property {
++	__u64 data;
++	__u32 size;
++	__u32 type;
++	__u32 contextid;
++};
++
++struct kgsl_context_property_fault {
++	__s32 faults;
++	__u32 timestamp;
++};
++
++struct kgsl_gpu_model {
++	char gpu_model[32];
++};
++
++/* Context property sub types */
++#define KGSL_CONTEXT_PROP_FAULTS 1
++
++/* Performance counter groups */
++
++#define KGSL_PERFCOUNTER_GROUP_CP 0x0
++#define KGSL_PERFCOUNTER_GROUP_RBBM 0x1
++#define KGSL_PERFCOUNTER_GROUP_PC 0x2
++#define KGSL_PERFCOUNTER_GROUP_VFD 0x3
++#define KGSL_PERFCOUNTER_GROUP_HLSQ 0x4
++#define KGSL_PERFCOUNTER_GROUP_VPC 0x5
++#define KGSL_PERFCOUNTER_GROUP_TSE 0x6
++#define KGSL_PERFCOUNTER_GROUP_RAS 0x7
++#define KGSL_PERFCOUNTER_GROUP_UCHE 0x8
++#define KGSL_PERFCOUNTER_GROUP_TP 0x9
++#define KGSL_PERFCOUNTER_GROUP_SP 0xA
++#define KGSL_PERFCOUNTER_GROUP_RB 0xB
++#define KGSL_PERFCOUNTER_GROUP_PWR 0xC
++#define KGSL_PERFCOUNTER_GROUP_VBIF 0xD
++#define KGSL_PERFCOUNTER_GROUP_VBIF_PWR 0xE
++#define KGSL_PERFCOUNTER_GROUP_MH 0xF
++#define KGSL_PERFCOUNTER_GROUP_PA_SU 0x10
++#define KGSL_PERFCOUNTER_GROUP_SQ 0x11
++#define KGSL_PERFCOUNTER_GROUP_SX 0x12
++#define KGSL_PERFCOUNTER_GROUP_TCF 0x13
++#define KGSL_PERFCOUNTER_GROUP_TCM 0x14
++#define KGSL_PERFCOUNTER_GROUP_TCR 0x15
++#define KGSL_PERFCOUNTER_GROUP_L2 0x16
++#define KGSL_PERFCOUNTER_GROUP_VSC 0x17
++#define KGSL_PERFCOUNTER_GROUP_CCU 0x18
++#define KGSL_PERFCOUNTER_GROUP_LRZ 0x19
++#define KGSL_PERFCOUNTER_GROUP_CMP 0x1A
++#define KGSL_PERFCOUNTER_GROUP_ALWAYSON 0x1B
++#define KGSL_PERFCOUNTER_GROUP_SP_PWR 0x1C
++#define KGSL_PERFCOUNTER_GROUP_TP_PWR 0x1D
++#define KGSL_PERFCOUNTER_GROUP_RB_PWR 0x1E
++#define KGSL_PERFCOUNTER_GROUP_CCU_PWR 0x1F
++#define KGSL_PERFCOUNTER_GROUP_UCHE_PWR 0x20
++#define KGSL_PERFCOUNTER_GROUP_CP_PWR 0x21
++#define KGSL_PERFCOUNTER_GROUP_GPMU_PWR 0x22
++#define KGSL_PERFCOUNTER_GROUP_ALWAYSON_PWR 0x23
++#define KGSL_PERFCOUNTER_GROUP_GLC 0x24
++#define KGSL_PERFCOUNTER_GROUP_FCHE 0x25
++#define KGSL_PERFCOUNTER_GROUP_MHUB 0x26
++#define KGSL_PERFCOUNTER_GROUP_GMU_XOCLK 0x27
++#define KGSL_PERFCOUNTER_GROUP_GMU_GMUCLK  0x28
++#define KGSL_PERFCOUNTER_GROUP_GMU_PERF  0x29
++#define KGSL_PERFCOUNTER_GROUP_SW 0x2a
++#define KGSL_PERFCOUNTER_GROUP_UFC 0x2b
++#define KGSL_PERFCOUNTER_GROUP_BV_CP 0x2c
++#define KGSL_PERFCOUNTER_GROUP_BV_PC 0x2d
++#define KGSL_PERFCOUNTER_GROUP_BV_VFD 0x2e
++#define KGSL_PERFCOUNTER_GROUP_BV_VPC 0x2f
++#define KGSL_PERFCOUNTER_GROUP_BV_TP 0x30
++#define KGSL_PERFCOUNTER_GROUP_BV_SP 0x31
++#define KGSL_PERFCOUNTER_GROUP_BV_UFC 0x32
++#define KGSL_PERFCOUNTER_GROUP_BV_TSE 0x33
++#define KGSL_PERFCOUNTER_GROUP_BV_RAS 0x34
++#define KGSL_PERFCOUNTER_GROUP_BV_LRZ 0x35
++#define KGSL_PERFCOUNTER_GROUP_BV_HLSQ 0x36
++#define KGSL_PERFCOUNTER_GROUP_BV_CCU 0x37
++#define KGSL_PERFCOUNTER_GROUP_BV_RB 0x38
++#define KGSL_PERFCOUNTER_GROUP_MAX 0x39
++
++#define KGSL_PERFCOUNTER_NOT_USED 0xFFFFFFFF
++#define KGSL_PERFCOUNTER_BROKEN 0xFFFFFFFE
++
++/* structure holds list of ibs */
++struct kgsl_ibdesc {
++	unsigned long gpuaddr;
++	unsigned long __pad;
++	__kernel_size_t sizedwords;
++	unsigned int ctrl;
++};
++
++/**
++ * struct kgsl_cmdbatch_profiling_buffer
++ * @wall_clock_s: Ringbuffer submission time (seconds).
++ *                If KGSL_CMDBATCH_PROFILING_KTIME is set, time is provided
++ *                in kernel clocks, otherwise wall clock time is used.
++ * @wall_clock_ns: Ringbuffer submission time (nanoseconds).
++ *                 If KGSL_CMDBATCH_PROFILING_KTIME is set time is provided
++ *                 in kernel clocks, otherwise wall clock time is used.
++ * @gpu_ticks_queued: GPU ticks at ringbuffer submission
++ * @gpu_ticks_submitted: GPU ticks when starting cmdbatch execution
++ * @gpu_ticks_retired: GPU ticks when finishing cmdbatch execution
++ *
++ * This structure defines the profiling buffer used to measure cmdbatch
++ * execution time
++ */
++struct kgsl_cmdbatch_profiling_buffer {
++	__u64 wall_clock_s;
++	__u64 wall_clock_ns;
++	__u64 gpu_ticks_queued;
++	__u64 gpu_ticks_submitted;
++	__u64 gpu_ticks_retired;
++};
++
++/* ioctls */
++#define KGSL_IOC_TYPE 0x09
++
++/*
++ * get misc info about the GPU
++ * type should be a value from enum kgsl_property_type
++ * value points to a structure that varies based on type
++ * sizebytes is sizeof() that structure
++ * for KGSL_PROP_DEVICE_INFO, use struct kgsl_devinfo
++ * this structure contaings hardware versioning info.
++ * for KGSL_PROP_DEVICE_SHADOW, use struct kgsl_shadowprop
++ * this is used to find mmap() offset and sizes for mapping
++ * struct kgsl_memstore into userspace.
++ */
++struct kgsl_device_getproperty {
++	unsigned int type;
++	void __user *value;
++	__kernel_size_t sizebytes;
++};
++
++#define IOCTL_KGSL_DEVICE_GETPROPERTY \
++	_IOWR(KGSL_IOC_TYPE, 0x2, struct kgsl_device_getproperty)
++
++/* IOCTL_KGSL_DEVICE_READ (0x3) - removed 03/2012
++ */
++
++/* block until the GPU has executed past a given timestamp
++ * timeout is in milliseconds.
++ */
++struct kgsl_device_waittimestamp {
++	unsigned int timestamp;
++	unsigned int timeout;
++};
++
++#define IOCTL_KGSL_DEVICE_WAITTIMESTAMP \
++	_IOW(KGSL_IOC_TYPE, 0x6, struct kgsl_device_waittimestamp)
++
++struct kgsl_device_waittimestamp_ctxtid {
++	unsigned int context_id;
++	unsigned int timestamp;
++	unsigned int timeout;
++};
++
++#define IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID \
++	_IOW(KGSL_IOC_TYPE, 0x7, struct kgsl_device_waittimestamp_ctxtid)
++
++/* DEPRECATED: issue indirect commands to the GPU.
++ * drawctxt_id must have been created with IOCTL_KGSL_DRAWCTXT_CREATE
++ * ibaddr and sizedwords must specify a subset of a buffer created
++ * with IOCTL_KGSL_SHAREDMEM_FROM_PMEM
++ * flags may be a mask of KGSL_CONTEXT_ values
++ * timestamp is a returned counter value which can be passed to
++ * other ioctls to determine when the commands have been executed by
++ * the GPU.
++ *
++ * This function is deprecated - consider using IOCTL_KGSL_SUBMIT_COMMANDS
++ * instead
++ */
++struct kgsl_ringbuffer_issueibcmds {
++	unsigned int drawctxt_id;
++	unsigned long ibdesc_addr;
++	unsigned int numibs;
++	unsigned int timestamp; /*output param */
++	unsigned int flags;
++};
++
++#define IOCTL_KGSL_RINGBUFFER_ISSUEIBCMDS \
++	_IOWR(KGSL_IOC_TYPE, 0x10, struct kgsl_ringbuffer_issueibcmds)
++
++/* read the most recently executed timestamp value
++ * type should be a value from enum kgsl_timestamp_type
++ */
++struct kgsl_cmdstream_readtimestamp {
++	unsigned int type;
++	unsigned int timestamp; /*output param */
++};
++
++#define IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_OLD \
++	_IOR(KGSL_IOC_TYPE, 0x11, struct kgsl_cmdstream_readtimestamp)
++
++#define IOCTL_KGSL_CMDSTREAM_READTIMESTAMP \
++	_IOWR(KGSL_IOC_TYPE, 0x11, struct kgsl_cmdstream_readtimestamp)
++
++/* free memory when the GPU reaches a given timestamp.
++ * gpuaddr specify a memory region created by a
++ * IOCTL_KGSL_SHAREDMEM_FROM_PMEM call
++ * type should be a value from enum kgsl_timestamp_type
++ */
++struct kgsl_cmdstream_freememontimestamp {
++	unsigned long gpuaddr;
++	unsigned int type;
++	unsigned int timestamp;
++};
++
++#define IOCTL_KGSL_CMDSTREAM_FREEMEMONTIMESTAMP \
++	_IOW(KGSL_IOC_TYPE, 0x12, struct kgsl_cmdstream_freememontimestamp)
++
++/*
++ * Previous versions of this header had incorrectly defined
++ * IOCTL_KGSL_CMDSTREAM_FREEMEMONTIMESTAMP as a read-only ioctl instead
++ * of a write only ioctl.  To ensure binary compatibility, the following
++ * #define will be used to intercept the incorrect ioctl
++ */
++
++#define IOCTL_KGSL_CMDSTREAM_FREEMEMONTIMESTAMP_OLD \
++	_IOR(KGSL_IOC_TYPE, 0x12, struct kgsl_cmdstream_freememontimestamp)
++
++/* create a draw context, which is used to preserve GPU state.
++ * The flags field may contain a mask KGSL_CONTEXT_*  values
++ */
++struct kgsl_drawctxt_create {
++	unsigned int flags;
++	unsigned int drawctxt_id; /*output param */
++};
++
++#define IOCTL_KGSL_DRAWCTXT_CREATE \
++	_IOWR(KGSL_IOC_TYPE, 0x13, struct kgsl_drawctxt_create)
++
++/* destroy a draw context */
++struct kgsl_drawctxt_destroy {
++	unsigned int drawctxt_id;
++};
++
++#define IOCTL_KGSL_DRAWCTXT_DESTROY \
++	_IOW(KGSL_IOC_TYPE, 0x14, struct kgsl_drawctxt_destroy)
++
++/*
++ * add a block of pmem, fb, ashmem or user allocated address
++ * into the GPU address space
++ */
++struct kgsl_map_user_mem {
++	int fd;
++	unsigned long gpuaddr;   /*output param */
++	__kernel_size_t len;
++	__kernel_size_t offset;
++	unsigned long hostptr;   /*input param */
++	enum kgsl_user_mem_type memtype;
++	unsigned int flags;
++};
++
++#define IOCTL_KGSL_MAP_USER_MEM \
++	_IOWR(KGSL_IOC_TYPE, 0x15, struct kgsl_map_user_mem)
++
++struct kgsl_cmdstream_readtimestamp_ctxtid {
++	unsigned int context_id;
++	unsigned int type;
++	unsigned int timestamp; /*output param */
++};
++
++#define IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID \
++	_IOWR(KGSL_IOC_TYPE, 0x16, struct kgsl_cmdstream_readtimestamp_ctxtid)
++
++struct kgsl_cmdstream_freememontimestamp_ctxtid {
++	unsigned int context_id;
++	unsigned long gpuaddr;
++	unsigned int type;
++	unsigned int timestamp;
++};
++
++#define IOCTL_KGSL_CMDSTREAM_FREEMEMONTIMESTAMP_CTXTID \
++	_IOW(KGSL_IOC_TYPE, 0x17, \
++	struct kgsl_cmdstream_freememontimestamp_ctxtid)
++
++/* add a block of pmem or fb into the GPU address space */
++struct kgsl_sharedmem_from_pmem {
++	int pmem_fd;
++	unsigned long gpuaddr;  /*output param */
++	unsigned int len;
++	unsigned int offset;
++};
++
++#define IOCTL_KGSL_SHAREDMEM_FROM_PMEM \
++	_IOWR(KGSL_IOC_TYPE, 0x20, struct kgsl_sharedmem_from_pmem)
++
++/* remove memory from the GPU's address space */
++struct kgsl_sharedmem_free {
++	unsigned long gpuaddr;
++};
++
++#define IOCTL_KGSL_SHAREDMEM_FREE \
++	_IOW(KGSL_IOC_TYPE, 0x21, struct kgsl_sharedmem_free)
++
++struct kgsl_cff_user_event {
++	unsigned char cff_opcode;
++	unsigned int op1;
++	unsigned int op2;
++	unsigned int op3;
++	unsigned int op4;
++	unsigned int op5;
++	unsigned int __pad[2];
++};
++
++#define IOCTL_KGSL_CFF_USER_EVENT \
++	_IOW(KGSL_IOC_TYPE, 0x31, struct kgsl_cff_user_event)
++
++struct kgsl_gmem_desc {
++	unsigned int x;
++	unsigned int y;
++	unsigned int width;
++	unsigned int height;
++	unsigned int pitch;
++};
++
++struct kgsl_buffer_desc {
++	void		*hostptr;
++	unsigned long	gpuaddr;
++	int		size;
++	unsigned int	format;
++	unsigned int	pitch;
++	unsigned int	enabled;
++};
++
++struct kgsl_bind_gmem_shadow {
++	unsigned int drawctxt_id;
++	struct kgsl_gmem_desc gmem_desc;
++	unsigned int shadow_x;
++	unsigned int shadow_y;
++	struct kgsl_buffer_desc shadow_buffer;
++	unsigned int buffer_id;
++};
++
++#define IOCTL_KGSL_DRAWCTXT_BIND_GMEM_SHADOW \
++	_IOW(KGSL_IOC_TYPE, 0x22, struct kgsl_bind_gmem_shadow)
++
++/* add a block of memory into the GPU address space */
++
++/*
++ * IOCTL_KGSL_SHAREDMEM_FROM_VMALLOC deprecated 09/2012
++ * use IOCTL_KGSL_GPUMEM_ALLOC instead
++ */
++
++struct kgsl_sharedmem_from_vmalloc {
++	unsigned long gpuaddr;	/*output param */
++	unsigned int hostptr;
++	unsigned int flags;
++};
++
++#define IOCTL_KGSL_SHAREDMEM_FROM_VMALLOC \
++	_IOWR(KGSL_IOC_TYPE, 0x23, struct kgsl_sharedmem_from_vmalloc)
++
++/*
++ * This is being deprecated in favor of IOCTL_KGSL_GPUMEM_CACHE_SYNC which
++ * supports both directions (flush and invalidate). This code will still
++ * work, but by definition it will do a flush of the cache which might not be
++ * what you want to have happen on a buffer following a GPU operation.  It is
++ * safer to go with IOCTL_KGSL_GPUMEM_CACHE_SYNC
++ */
++
++#define IOCTL_KGSL_SHAREDMEM_FLUSH_CACHE \
++	_IOW(KGSL_IOC_TYPE, 0x24, struct kgsl_sharedmem_free)
++
++struct kgsl_drawctxt_set_bin_base_offset {
++	unsigned int drawctxt_id;
++	unsigned int offset;
++};
++
++#define IOCTL_KGSL_DRAWCTXT_SET_BIN_BASE_OFFSET \
++	_IOW(KGSL_IOC_TYPE, 0x25, struct kgsl_drawctxt_set_bin_base_offset)
++
++enum kgsl_cmdwindow_type {
++	KGSL_CMDWINDOW_MIN     = 0x00000000,
++	KGSL_CMDWINDOW_2D      = 0x00000000,
++	KGSL_CMDWINDOW_3D      = 0x00000001, /* legacy */
++	KGSL_CMDWINDOW_MMU     = 0x00000002,
++	KGSL_CMDWINDOW_ARBITER = 0x000000FF,
++	KGSL_CMDWINDOW_MAX     = 0x000000FF,
++};
++
++/* write to the command window */
++struct kgsl_cmdwindow_write {
++	enum kgsl_cmdwindow_type target;
++	unsigned int addr;
++	unsigned int data;
++};
++
++#define IOCTL_KGSL_CMDWINDOW_WRITE \
++	_IOW(KGSL_IOC_TYPE, 0x2e, struct kgsl_cmdwindow_write)
++
++struct kgsl_gpumem_alloc {
++	unsigned long gpuaddr; /* output param */
++	__kernel_size_t size;
++	unsigned int flags;
++};
++
++#define IOCTL_KGSL_GPUMEM_ALLOC \
++	_IOWR(KGSL_IOC_TYPE, 0x2f, struct kgsl_gpumem_alloc)
++
++struct kgsl_cff_syncmem {
++	unsigned long gpuaddr;
++	__kernel_size_t len;
++	unsigned int __pad[2]; /* For future binary compatibility */
++};
++
++#define IOCTL_KGSL_CFF_SYNCMEM \
++	_IOW(KGSL_IOC_TYPE, 0x30, struct kgsl_cff_syncmem)
++
++/*
++ * A timestamp event allows the user space to register an action following an
++ * expired timestamp. Note IOCTL_KGSL_TIMESTAMP_EVENT has been redefined to
++ * _IOWR to support fences which need to return a fd for the priv parameter.
++ */
++
++struct kgsl_timestamp_event {
++	int type;                /* Type of event (see list below) */
++	unsigned int timestamp;  /* Timestamp to trigger event on */
++	unsigned int context_id; /* Context for the timestamp */
++	void __user *priv;	 /* Pointer to the event specific blob */
++	__kernel_size_t len;              /* Size of the event specific blob */
++};
++
++#define IOCTL_KGSL_TIMESTAMP_EVENT_OLD \
++	_IOW(KGSL_IOC_TYPE, 0x31, struct kgsl_timestamp_event)
++
++/* A genlock timestamp event releases an existing lock on timestamp expire */
++
++#define KGSL_TIMESTAMP_EVENT_GENLOCK 1
++
++struct kgsl_timestamp_event_genlock {
++	int handle; /* Handle of the genlock lock to release */
++};
++
++/* A fence timestamp event releases an existing lock on timestamp expire */
++
++#define KGSL_TIMESTAMP_EVENT_FENCE 2
++
++struct kgsl_timestamp_event_fence {
++	int fence_fd; /* Fence to signal */
++};
++
++/*
++ * Set a property within the kernel.  Uses the same structure as
++ * IOCTL_KGSL_GETPROPERTY
++ */
++
++#define IOCTL_KGSL_SETPROPERTY \
++	_IOW(KGSL_IOC_TYPE, 0x32, struct kgsl_device_getproperty)
++
++#define IOCTL_KGSL_TIMESTAMP_EVENT \
++	_IOWR(KGSL_IOC_TYPE, 0x33, struct kgsl_timestamp_event)
++
++/**
++ * struct kgsl_gpumem_alloc_id - argument to IOCTL_KGSL_GPUMEM_ALLOC_ID
++ * @id: returned id value for this allocation.
++ * @flags: mask of KGSL_MEM* values requested and actual flags on return.
++ * @size: requested size of the allocation and actual size on return.
++ * @mmapsize: returned size to pass to mmap() which may be larger than 'size'
++ * @gpuaddr: returned GPU address for the allocation
++ *
++ * Allocate memory for access by the GPU. The flags and size fields are echoed
++ * back by the kernel, so that the caller can know if the request was
++ * adjusted.
++ *
++ * Supported flags:
++ * KGSL_MEMFLAGS_GPUREADONLY: the GPU will be unable to write to the buffer
++ * KGSL_MEMTYPE*: usage hint for debugging aid
++ * KGSL_MEMALIGN*: alignment hint, may be ignored or adjusted by the kernel.
++ * KGSL_MEMFLAGS_USE_CPU_MAP: If set on call and return, the returned GPU
++ * address will be 0. Calling mmap() will set the GPU address.
++ */
++struct kgsl_gpumem_alloc_id {
++	unsigned int id;
++	unsigned int flags;
++	__kernel_size_t size;
++	__kernel_size_t mmapsize;
++	unsigned long gpuaddr;
++/* private: reserved for future use*/
++	unsigned long __pad[2];
++};
++
++#define IOCTL_KGSL_GPUMEM_ALLOC_ID \
++	_IOWR(KGSL_IOC_TYPE, 0x34, struct kgsl_gpumem_alloc_id)
++
++/**
++ * struct kgsl_gpumem_free_id - argument to IOCTL_KGSL_GPUMEM_FREE_ID
++ * @id: GPU allocation id to free
++ *
++ * Free an allocation by id, in case a GPU address has not been assigned or
++ * is unknown. Freeing an allocation by id with this ioctl or by GPU address
++ * with IOCTL_KGSL_SHAREDMEM_FREE are equivalent.
++ */
++struct kgsl_gpumem_free_id {
++	unsigned int id;
++/* private: reserved for future use*/
++	unsigned int __pad;
++};
++
++#define IOCTL_KGSL_GPUMEM_FREE_ID \
++	_IOWR(KGSL_IOC_TYPE, 0x35, struct kgsl_gpumem_free_id)
++
++/**
++ * struct kgsl_gpumem_get_info - argument to IOCTL_KGSL_GPUMEM_GET_INFO
++ * @gpuaddr: GPU address to query. Also set on return.
++ * @id: GPU allocation id to query. Also set on return.
++ * @flags: returned mask of KGSL_MEM* values.
++ * @size: returned size of the allocation.
++ * @mmapsize: returned size to pass mmap(), which may be larger than 'size'
++ * @useraddr: returned address of the userspace mapping for this buffer
++ *
++ * This ioctl allows querying of all user visible attributes of an existing
++ * allocation, by either the GPU address or the id returned by a previous
++ * call to IOCTL_KGSL_GPUMEM_ALLOC_ID. Legacy allocation ioctls may not
++ * return all attributes so this ioctl can be used to look them up if needed.
++ *
++ */
++struct kgsl_gpumem_get_info {
++	unsigned long gpuaddr;
++	unsigned int id;
++	unsigned int flags;
++	__kernel_size_t size;
++	__kernel_size_t mmapsize;
++	unsigned long useraddr;
++/* private: reserved for future use*/
++	unsigned long __pad[4];
++};
++
++#define IOCTL_KGSL_GPUMEM_GET_INFO\
++	_IOWR(KGSL_IOC_TYPE, 0x36, struct kgsl_gpumem_get_info)
++
++/**
++ * struct kgsl_gpumem_sync_cache - argument to IOCTL_KGSL_GPUMEM_SYNC_CACHE
++ * @gpuaddr: GPU address of the buffer to sync.
++ * @id: id of the buffer to sync. Either gpuaddr or id is sufficient.
++ * @op: a mask of KGSL_GPUMEM_CACHE_* values
++ * @offset: offset into the buffer
++ * @length: number of bytes starting from offset to perform
++ * the cache operation on
++ *
++ * Sync the L2 cache for memory headed to and from the GPU - this replaces
++ * KGSL_SHAREDMEM_FLUSH_CACHE since it can handle cache management for both
++ * directions
++ *
++ */
++struct kgsl_gpumem_sync_cache {
++	unsigned long gpuaddr;
++	unsigned int id;
++	unsigned int op;
++	__kernel_size_t offset;
++	__kernel_size_t length;
++};
++
++#define KGSL_GPUMEM_CACHE_CLEAN (1 << 0)
++#define KGSL_GPUMEM_CACHE_TO_GPU KGSL_GPUMEM_CACHE_CLEAN
++
++#define KGSL_GPUMEM_CACHE_INV (1 << 1)
++#define KGSL_GPUMEM_CACHE_FROM_GPU KGSL_GPUMEM_CACHE_INV
++
++#define KGSL_GPUMEM_CACHE_FLUSH \
++	(KGSL_GPUMEM_CACHE_CLEAN | KGSL_GPUMEM_CACHE_INV)
++
++/* Flag to ensure backward compatibility of kgsl_gpumem_sync_cache struct */
++#define KGSL_GPUMEM_CACHE_RANGE (1 << 31U)
++
++#define IOCTL_KGSL_GPUMEM_SYNC_CACHE \
++	_IOW(KGSL_IOC_TYPE, 0x37, struct kgsl_gpumem_sync_cache)
++
++/**
++ * struct kgsl_perfcounter_get - argument to IOCTL_KGSL_PERFCOUNTER_GET
++ * @groupid: Performance counter group ID
++ * @countable: Countable to select within the group
++ * @offset: Return offset of the reserved LO counter
++ * @offset_hi: Return offset of the reserved HI counter
++ *
++ * Get an available performance counter from a specified groupid.  The offset
++ * of the performance counter will be returned after successfully assigning
++ * the countable to the counter for the specified group.  An error will be
++ * returned and an offset of 0 if the groupid is invalid or there are no
++ * more counters left.  After successfully getting a perfcounter, the user
++ * must call kgsl_perfcounter_put(groupid, contable) when finished with
++ * the perfcounter to clear up perfcounter resources.
++ *
++ */
++struct kgsl_perfcounter_get {
++	unsigned int groupid;
++	unsigned int countable;
++	unsigned int offset;
++	unsigned int offset_hi;
++/* private: reserved for future use */
++	unsigned int __pad; /* For future binary compatibility */
++};
++
++#define IOCTL_KGSL_PERFCOUNTER_GET \
++	_IOWR(KGSL_IOC_TYPE, 0x38, struct kgsl_perfcounter_get)
++
++/**
++ * struct kgsl_perfcounter_put - argument to IOCTL_KGSL_PERFCOUNTER_PUT
++ * @groupid: Performance counter group ID
++ * @countable: Countable to release within the group
++ *
++ * Put an allocated performance counter to allow others to have access to the
++ * resource that was previously taken.  This is only to be called after
++ * successfully getting a performance counter from kgsl_perfcounter_get().
++ *
++ */
++struct kgsl_perfcounter_put {
++	unsigned int groupid;
++	unsigned int countable;
++/* private: reserved for future use */
++	unsigned int __pad[2]; /* For future binary compatibility */
++};
++
++#define IOCTL_KGSL_PERFCOUNTER_PUT \
++	_IOW(KGSL_IOC_TYPE, 0x39, struct kgsl_perfcounter_put)
++
++/**
++ * struct kgsl_perfcounter_query - argument to IOCTL_KGSL_PERFCOUNTER_QUERY
++ * @groupid: Performance counter group ID
++ * @countables: Return active countables array
++ * @count: Number of entries in @countables
++ * @max_counters: Return total number counters for the group ID
++ *
++ * Query the available performance counters given a groupid.  The array
++ * *countables is used to return the current active countables in counters.
++ * The size of the array is passed in so the kernel will only write at most
++ * size or counter->size for the group id.  The total number of available
++ * counters for the group ID is returned in max_counters.
++ * If the array or size passed in are invalid, then only the maximum number
++ * of counters will be returned, no data will be written to *countables.
++ * If the groupid is invalid an error code will be returned.
++ *
++ */
++struct kgsl_perfcounter_query {
++	unsigned int groupid;
++	/* Array to return the current countable for up to size counters */
++	unsigned int __user *countables;
++	unsigned int count;
++	unsigned int max_counters;
++/* private: reserved for future use */
++	unsigned int __pad[2]; /* For future binary compatibility */
++};
++
++#define IOCTL_KGSL_PERFCOUNTER_QUERY \
++	_IOWR(KGSL_IOC_TYPE, 0x3A, struct kgsl_perfcounter_query)
++
++/**
++ * struct kgsl_perfcounter_read_group - argument to IOCTL_KGSL_PERFCOUNTER_QUERY
++ * @groupid: Performance counter group IDs
++ * @countable: Performance counter countable IDs
++ * @value: Return performance counter reads
++ *
++ * Read in the current value of a performance counter given by the groupid
++ * and countable.
++ *
++ */
++
++struct kgsl_perfcounter_read_group {
++	unsigned int groupid;
++	unsigned int countable;
++	unsigned long long value;
++};
++
++struct kgsl_perfcounter_read {
++	struct kgsl_perfcounter_read_group __user *reads;
++	unsigned int count;
++/* private: reserved for future use */
++	unsigned int __pad[2]; /* For future binary compatibility */
++};
++
++#define IOCTL_KGSL_PERFCOUNTER_READ \
++	_IOWR(KGSL_IOC_TYPE, 0x3B, struct kgsl_perfcounter_read)
++/*
++ * struct kgsl_gpumem_sync_cache_bulk - argument to
++ * IOCTL_KGSL_GPUMEM_SYNC_CACHE_BULK
++ * @id_list: list of GPU buffer ids of the buffers to sync
++ * @count: number of GPU buffer ids in id_list
++ * @op: a mask of KGSL_GPUMEM_CACHE_* values
++ *
++ * Sync the cache for memory headed to and from the GPU. Certain
++ * optimizations can be made on the cache operation based on the total
++ * size of the working set of memory to be managed.
++ */
++struct kgsl_gpumem_sync_cache_bulk {
++	unsigned int __user *id_list;
++	unsigned int count;
++	unsigned int op;
++/* private: reserved for future use */
++	unsigned int __pad[2]; /* For future binary compatibility */
++};
++
++#define IOCTL_KGSL_GPUMEM_SYNC_CACHE_BULK \
++	_IOWR(KGSL_IOC_TYPE, 0x3C, struct kgsl_gpumem_sync_cache_bulk)
++
++/*
++ * struct kgsl_cmd_syncpoint_timestamp
++ * @context_id: ID of a KGSL context
++ * @timestamp: GPU timestamp
++ *
++ * This structure defines a syncpoint comprising a context/timestamp pair. A
++ * list of these may be passed by IOCTL_KGSL_SUBMIT_COMMANDS to define
++ * dependencies that must be met before the command can be submitted to the
++ * hardware
++ */
++struct kgsl_cmd_syncpoint_timestamp {
++	unsigned int context_id;
++	unsigned int timestamp;
++};
++
++struct kgsl_cmd_syncpoint_fence {
++	int fd;
++};
++
++/*
++ * struct kgsl_cmd_syncpoint_timeline
++ * @timelines: Address of an array of &struct kgsl_timeline_val
++ * @count: Number of entries in @timelines
++ * @timelines_size: Size of each entry in @timelines
++ *
++ * Define a syncpoint for a number of timelines.  This syncpoint will
++ * be satisfied when all of the specified timelines are signaled.
++ */
++struct kgsl_cmd_syncpoint_timeline {
++	__u64 timelines;
++	__u32 count;
++	__u32 timelines_size;
++};
++
++/**
++ * struct kgsl_cmd_syncpoint - Define a sync point for a command batch
++ * @type: type of sync point defined here
++ * @priv: Pointer to the type specific buffer
++ * @size: Size of the type specific buffer
++ *
++ * This structure contains pointers defining a specific command sync point.
++ * The pointer and size should point to a type appropriate structure.
++ */
++struct kgsl_cmd_syncpoint {
++	int type;
++	void __user *priv;
++	__kernel_size_t size;
++};
++
++/* Flag to indicate that the cmdlist may contain memlists */
++#define KGSL_IBDESC_MEMLIST 0x1
++
++/* Flag to point out the cmdbatch profiling buffer in the memlist */
++#define KGSL_IBDESC_PROFILING_BUFFER 0x2
++
++/**
++ * struct kgsl_submit_commands - Argument to IOCTL_KGSL_SUBMIT_COMMANDS
++ * @context_id: KGSL context ID that owns the commands
++ * @flags:
++ * @cmdlist: User pointer to a list of kgsl_ibdesc structures
++ * @numcmds: Number of commands listed in cmdlist
++ * @synclist: User pointer to a list of kgsl_cmd_syncpoint structures
++ * @numsyncs: Number of sync points listed in synclist
++ * @timestamp: On entry the a user defined timestamp, on exist the timestamp
++ * assigned to the command batch
++ *
++ * This structure specifies a command to send to the GPU hardware.  This is
++ * similar to kgsl_issueibcmds expect that it doesn't support the legacy way to
++ * submit IB lists and it adds sync points to block the IB until the
++ * dependencies are satisified.  This entry point is the new and preferred way
++ * to submit commands to the GPU. The memory list can be used to specify all
++ * memory that is referrenced in the current set of commands.
++ */
++
++struct kgsl_submit_commands {
++	unsigned int context_id;
++	unsigned int flags;
++	struct kgsl_ibdesc __user *cmdlist;
++	unsigned int numcmds;
++	struct kgsl_cmd_syncpoint __user *synclist;
++	unsigned int numsyncs;
++	unsigned int timestamp;
++/* private: reserved for future use */
++	unsigned int __pad[4];
++};
++
++#define IOCTL_KGSL_SUBMIT_COMMANDS \
++	_IOWR(KGSL_IOC_TYPE, 0x3D, struct kgsl_submit_commands)
++
++/**
++ * struct kgsl_device_constraint - device constraint argument
++ * @context_id: KGSL context ID
++ * @type: type of constraint i.e pwrlevel/none
++ * @data: constraint data
++ * @size: size of the constraint data
++ */
++struct kgsl_device_constraint {
++	unsigned int type;
++	unsigned int context_id;
++	void __user *data;
++	__kernel_size_t size;
++};
++
++/* Constraint Type*/
++#define KGSL_CONSTRAINT_NONE 0
++#define KGSL_CONSTRAINT_PWRLEVEL 1
++
++/* L3 constraint Type */
++#define KGSL_CONSTRAINT_L3_NONE	2
++#define KGSL_CONSTRAINT_L3_PWRLEVEL	3
++
++/* PWRLEVEL constraint sub type */
++/* Set to min frequency */
++#define KGSL_CONSTRAINT_PWR_MIN    0
++/* Set to max frequency */
++#define KGSL_CONSTRAINT_PWR_MAX    1
++/**
++ * Supported PWR_PERC_X constraint values range from 2 to 100, where X is the floor value
++ * of X percent of the maximum gpu frequency. The resulting frequency will be matched to
++ * the closest available lower frequency, with clamping to the minimum gpu frequency.
++ */
++#define KGSL_CONSTRAINT_PWR_PERC_MIN 2
++#define KGSL_CONSTRAINT_PWR_PERC_MAX 100
++
++struct kgsl_device_constraint_pwrlevel {
++	unsigned int level;
++};
++
++/**
++ * struct kgsl_syncsource_create - Argument to IOCTL_KGSL_SYNCSOURCE_CREATE
++ * @id: returned id for the syncsource that was created.
++ *
++ * This ioctl creates a userspace sync timeline.
++ */
++
++struct kgsl_syncsource_create {
++	unsigned int id;
++/* private: reserved for future use */
++	unsigned int __pad[3];
++};
++
++#define IOCTL_KGSL_SYNCSOURCE_CREATE \
++	_IOWR(KGSL_IOC_TYPE, 0x40, struct kgsl_syncsource_create)
++
++/**
++ * struct kgsl_syncsource_destroy - Argument to IOCTL_KGSL_SYNCSOURCE_DESTROY
++ * @id: syncsource id to destroy
++ *
++ * This ioctl creates a userspace sync timeline.
++ */
++
++struct kgsl_syncsource_destroy {
++	unsigned int id;
++/* private: reserved for future use */
++	unsigned int __pad[3];
++};
++
++#define IOCTL_KGSL_SYNCSOURCE_DESTROY \
++	_IOWR(KGSL_IOC_TYPE, 0x41, struct kgsl_syncsource_destroy)
++
++/**
++ * struct kgsl_syncsource_create_fence - Argument to
++ *     IOCTL_KGSL_SYNCSOURCE_CREATE_FENCE
++ * @id: syncsource id
++ * @fence_fd: returned sync_fence fd
++ *
++ * Create a fence that may be signaled by userspace by calling
++ * IOCTL_KGSL_SYNCSOURCE_SIGNAL_FENCE. There are no order dependencies between
++ * these fences.
++ */
++struct kgsl_syncsource_create_fence {
++	unsigned int id;
++	int fence_fd;
++/* private: reserved for future use */
++	unsigned int __pad[4];
++};
++
++/**
++ * struct kgsl_syncsource_signal_fence - Argument to
++ *     IOCTL_KGSL_SYNCSOURCE_SIGNAL_FENCE
++ * @id: syncsource id
++ * @fence_fd: sync_fence fd to signal
++ *
++ * Signal a fence that was created by a IOCTL_KGSL_SYNCSOURCE_CREATE_FENCE
++ * call using the same syncsource id. This allows a fence to be shared
++ * to other processes but only signaled by the process owning the fd
++ * used to create the fence.
++ */
++#define IOCTL_KGSL_SYNCSOURCE_CREATE_FENCE \
++	_IOWR(KGSL_IOC_TYPE, 0x42, struct kgsl_syncsource_create_fence)
++
++struct kgsl_syncsource_signal_fence {
++	unsigned int id;
++	int fence_fd;
++/* private: reserved for future use */
++	unsigned int __pad[4];
++};
++
++#define IOCTL_KGSL_SYNCSOURCE_SIGNAL_FENCE \
++	_IOWR(KGSL_IOC_TYPE, 0x43, struct kgsl_syncsource_signal_fence)
++
++/**
++ * struct kgsl_cff_sync_gpuobj - Argument to IOCTL_KGSL_CFF_SYNC_GPUOBJ
++ * @offset: Offset into the GPU object to sync
++ * @length: Number of bytes to sync
++ * @id: ID of the GPU object to sync
++ */
++struct kgsl_cff_sync_gpuobj {
++	__u64 offset;
++	__u64 length;
++	unsigned int id;
++};
++
++#define IOCTL_KGSL_CFF_SYNC_GPUOBJ \
++	_IOW(KGSL_IOC_TYPE, 0x44, struct kgsl_cff_sync_gpuobj)
++
++/**
++ * struct kgsl_gpuobj_alloc - Argument to IOCTL_KGSL_GPUOBJ_ALLOC
++ * @size: Size in bytes of the object to allocate
++ * @flags: mask of KGSL_MEMFLAG_* bits
++ * @va_len: Size in bytes of the virtual region to allocate
++ * @mmapsize: Returns the mmap() size of the object
++ * @id: Returns the GPU object ID of the new object
++ * @metadata_len: Length of the metdata to copy from the user
++ * @metadata: Pointer to the user specified metadata to store for the object
++ */
++struct kgsl_gpuobj_alloc {
++	__u64 size;
++	__u64 flags;
++	__u64 va_len;
++	__u64 mmapsize;
++	unsigned int id;
++	unsigned int metadata_len;
++	__u64 metadata;
++};
++
++/* Let the user know that this header supports the gpuobj metadata */
++#define KGSL_GPUOBJ_ALLOC_METADATA_MAX 64
++
++/*
++ * For 32 bit MMUs, this IOCTL returns 32-bit virtual address.
++ * For 64-bit MMUs, if KGSL_MEMFLAGS_FORCE_32BIT is not set, this
++ * IOCTL will return 64-bit VA for both 64-bit and compat tasks.
++ */
++#define IOCTL_KGSL_GPUOBJ_ALLOC \
++	_IOWR(KGSL_IOC_TYPE, 0x45, struct kgsl_gpuobj_alloc)
++
++/**
++ * struct kgsl_gpuobj_free - Argument to IOCTL_KGLS_GPUOBJ_FREE
++ * @flags: Mask of: KGSL_GUPOBJ_FREE_ON_EVENT
++ * @priv: Pointer to the private object if KGSL_GPUOBJ_FREE_ON_EVENT is
++ * specified
++ * @id: ID of the GPU object to free
++ * @type: If KGSL_GPUOBJ_FREE_ON_EVENT is specified, the type of asynchronous
++ * event to free on
++ * @len: Length of the data passed in priv
++ */
++struct kgsl_gpuobj_free {
++	__u64 flags;
++	__u64 __user priv;
++	unsigned int id;
++	unsigned int type;
++	unsigned int len;
++};
++
++#define KGSL_GPUOBJ_FREE_ON_EVENT 1
++
++#define KGSL_GPU_EVENT_TIMESTAMP 1
++#define KGSL_GPU_EVENT_FENCE     2
++
++/**
++ * struct kgsl_gpu_event_timestamp - Specifies a timestamp event to free a GPU
++ * object on
++ * @context_id: ID of the timestamp event to wait for
++ * @timestamp: Timestamp of the timestamp event to wait for
++ */
++struct kgsl_gpu_event_timestamp {
++	unsigned int context_id;
++	unsigned int timestamp;
++};
++
++/**
++ * struct kgsl_gpu_event_fence - Specifies a fence ID to free a GPU object on
++ * @fd: File descriptor for the fence
++ */
++struct kgsl_gpu_event_fence {
++	int fd;
++};
++
++#define IOCTL_KGSL_GPUOBJ_FREE \
++	_IOW(KGSL_IOC_TYPE, 0x46, struct kgsl_gpuobj_free)
++
++/**
++ * struct kgsl_gpuobj_info - argument to IOCTL_KGSL_GPUOBJ_INFO
++ * @gpuaddr: GPU address of the object
++ * @flags: Current flags for the object
++ * @size: Size of the object
++ * @va_len: VA size of the object
++ * @va_addr: Virtual address of the object (if it is mapped)
++ * id - GPU object ID of the object to query
++ */
++struct kgsl_gpuobj_info {
++	__u64 gpuaddr;
++	__u64 flags;
++	__u64 size;
++	__u64 va_len;
++	__u64 va_addr;
++	unsigned int id;
++};
++
++#define IOCTL_KGSL_GPUOBJ_INFO \
++	_IOWR(KGSL_IOC_TYPE, 0x47, struct kgsl_gpuobj_info)
++
++/**
++ * struct kgsl_gpuobj_import - argument to IOCTL_KGSL_GPUOBJ_IMPORT
++ * @priv: Pointer to the private data for the import type
++ * @priv_len: Length of the private data
++ * @flags: Mask of KGSL_MEMFLAG_ flags
++ * @type: Type of the import (KGSL_USER_MEM_TYPE_*)
++ * @id: Returns the ID of the new GPU object
++ */
++struct kgsl_gpuobj_import {
++	__u64 __user priv;
++	__u64 priv_len;
++	__u64 flags;
++	unsigned int type;
++	unsigned int id;
++};
++
++/**
++ * struct kgsl_gpuobj_import_dma_buf - import a dmabuf object
++ * @fd: File descriptor for the dma-buf object
++ */
++struct kgsl_gpuobj_import_dma_buf {
++	int fd;
++};
++
++/**
++ * struct kgsl_gpuobj_import_useraddr - import an object based on a useraddr
++ * @virtaddr: Virtual address of the object to import
++ */
++struct kgsl_gpuobj_import_useraddr {
++	__u64 virtaddr;
++};
++
++#define IOCTL_KGSL_GPUOBJ_IMPORT \
++	_IOWR(KGSL_IOC_TYPE, 0x48, struct kgsl_gpuobj_import)
++
++/**
++ * struct kgsl_gpuobj_sync_obj - Individual GPU object to sync
++ * @offset: Offset within the GPU object to sync
++ * @length: Number of bytes to sync
++ * @id: ID of the GPU object to sync
++ * @op: Cache operation to execute
++ */
++
++struct kgsl_gpuobj_sync_obj {
++	__u64 offset;
++	__u64 length;
++	unsigned int id;
++	unsigned int op;
++};
++
++/**
++ * struct kgsl_gpuobj_sync - Argument for IOCTL_KGSL_GPUOBJ_SYNC
++ * @objs: Pointer to an array of kgsl_gpuobj_sync_obj structs
++ * @obj_len: Size of each item in the array
++ * @count: Number of items in the array
++ */
++
++struct kgsl_gpuobj_sync {
++	__u64 __user objs;
++	unsigned int obj_len;
++	unsigned int count;
++};
++
++#define IOCTL_KGSL_GPUOBJ_SYNC \
++	_IOW(KGSL_IOC_TYPE, 0x49, struct kgsl_gpuobj_sync)
++
++/**
++ * struct kgsl_command_object - GPU command object
++ * @offset: GPU address offset of the object
++ * @gpuaddr: GPU address of the object
++ * @size: Size of the object
++ * @flags: Current flags for the object
++ * @id - GPU command object ID
++ */
++struct kgsl_command_object {
++	__u64 offset;
++	__u64 gpuaddr;
++	__u64 size;
++	unsigned int flags;
++	unsigned int id;
++};
++
++/**
++ * struct kgsl_command_syncpoint - GPU syncpoint object
++ * @priv: Pointer to the type specific buffer
++ * @size: Size of the type specific buffer
++ * @type: type of sync point defined here
++ */
++struct kgsl_command_syncpoint {
++	__u64 __user priv;
++	__u64 size;
++	unsigned int type;
++};
++
++/**
++ * struct kgsl_gpu_command - Argument for IOCTL_KGSL_GPU_COMMAND
++ * @flags: Current flags for the object
++ * @cmdlist: List of kgsl_command_objects for submission
++ * @cmdsize: Size of kgsl_command_objects structure
++ * @numcmds: Number of kgsl_command_objects in command list
++ * @objlist: List of kgsl_command_objects for tracking
++ * @objsize: Size of kgsl_command_objects structure
++ * @numobjs: Number of kgsl_command_objects in object list
++ * @synclist: List of kgsl_command_syncpoints
++ * @syncsize: Size of kgsl_command_syncpoint structure
++ * @numsyncs: Number of kgsl_command_syncpoints in syncpoint list
++ * @context_id: Context ID submitting the kgsl_gpu_command
++ * @timestamp: Timestamp for the submitted commands
++ */
++struct kgsl_gpu_command {
++	__u64 flags;
++	__u64 __user cmdlist;
++	unsigned int cmdsize;
++	unsigned int numcmds;
++	__u64 __user objlist;
++	unsigned int objsize;
++	unsigned int numobjs;
++	__u64 __user synclist;
++	unsigned int syncsize;
++	unsigned int numsyncs;
++	unsigned int context_id;
++	unsigned int timestamp;
++};
++
++#define IOCTL_KGSL_GPU_COMMAND \
++	_IOWR(KGSL_IOC_TYPE, 0x4A, struct kgsl_gpu_command)
++
++/**
++ * struct kgsl_preemption_counters_query - argument to
++ * IOCTL_KGSL_PREEMPTIONCOUNTER_QUERY
++ * @counters: Return preemption counters array
++ * @size_user: Size allocated by userspace
++ * @size_priority_level: Size of preemption counters for each
++ * priority level
++ * @max_priority_level: Return max number of priority levels
++ *
++ * Query the available preemption counters. The array counters
++ * is used to return preemption counters. The size of the array
++ * is passed in so the kernel will only write at most size_user
++ * or max available preemption counters.  The total number of
++ * preemption counters is returned in max_priority_level. If the
++ * array or size passed in are invalid, then an error is
++ * returned back.
++ */
++struct kgsl_preemption_counters_query {
++	__u64 __user counters;
++	unsigned int size_user;
++	unsigned int size_priority_level;
++	unsigned int max_priority_level;
++};
++
++#define IOCTL_KGSL_PREEMPTIONCOUNTER_QUERY \
++	_IOWR(KGSL_IOC_TYPE, 0x4B, struct kgsl_preemption_counters_query)
++
++/**
++ * struct kgsl_gpuobj_set_info - argument for IOCTL_KGSL_GPUOBJ_SET_INFO
++ * @flags: Flags to indicate which parameters to change
++ * @metadata:  If KGSL_GPUOBJ_SET_INFO_METADATA is set, a pointer to the new
++ * metadata
++ * @id: GPU memory object ID to change
++ * @metadata_len:  If KGSL_GPUOBJ_SET_INFO_METADATA is set, the length of the
++ * new metadata string
++ * @type: If KGSL_GPUOBJ_SET_INFO_TYPE is set, the new type of the memory object
++ */
++
++#define KGSL_GPUOBJ_SET_INFO_METADATA (1 << 0)
++#define KGSL_GPUOBJ_SET_INFO_TYPE (1 << 1)
++
++struct kgsl_gpuobj_set_info {
++	__u64 flags;
++	__u64 metadata;
++	unsigned int id;
++	unsigned int metadata_len;
++	unsigned int type;
++};
++
++#define IOCTL_KGSL_GPUOBJ_SET_INFO \
++	_IOW(KGSL_IOC_TYPE, 0x4C, struct kgsl_gpuobj_set_info)
++
++/**
++ * struct kgsl_sparse_phys_alloc - Argument for IOCTL_KGSL_SPARSE_PHYS_ALLOC
++ * @size: Size in bytes to back
++ * @pagesize: Pagesize alignment required
++ * @flags: Flags for this allocation
++ * @id: Returned ID for this allocation
++ */
++struct kgsl_sparse_phys_alloc {
++	__u64 size;
++	__u64 pagesize;
++	__u64 flags;
++	unsigned int id;
++};
++
++#define IOCTL_KGSL_SPARSE_PHYS_ALLOC \
++	_IOWR(KGSL_IOC_TYPE, 0x50, struct kgsl_sparse_phys_alloc)
++
++/**
++ * struct kgsl_sparse_phys_free - Argument for IOCTL_KGSL_SPARSE_PHYS_FREE
++ * @id: ID to free
++ */
++struct kgsl_sparse_phys_free {
++	unsigned int id;
++};
++
++#define IOCTL_KGSL_SPARSE_PHYS_FREE \
++	_IOW(KGSL_IOC_TYPE, 0x51, struct kgsl_sparse_phys_free)
++
++/**
++ * struct kgsl_sparse_virt_alloc - Argument for IOCTL_KGSL_SPARSE_VIRT_ALLOC
++ * @size: Size in bytes to reserve
++ * @pagesize: Pagesize alignment required
++ * @flags: Flags for this allocation
++ * @id: Returned ID for this allocation
++ * @gpuaddr: Returned GPU address for this allocation
++ */
++struct kgsl_sparse_virt_alloc {
++	__u64 size;
++	__u64 pagesize;
++	__u64 flags;
++	__u64 gpuaddr;
++	unsigned int id;
++};
++
++#define IOCTL_KGSL_SPARSE_VIRT_ALLOC \
++	_IOWR(KGSL_IOC_TYPE, 0x52, struct kgsl_sparse_virt_alloc)
++
++/**
++ * struct kgsl_sparse_virt_free - Argument for IOCTL_KGSL_SPARSE_VIRT_FREE
++ * @id: ID to free
++ */
++struct kgsl_sparse_virt_free {
++	unsigned int id;
++};
++
++#define IOCTL_KGSL_SPARSE_VIRT_FREE \
++	_IOW(KGSL_IOC_TYPE, 0x53, struct kgsl_sparse_virt_free)
++
++/**
++ * struct kgsl_sparse_binding_object - Argument for kgsl_sparse_bind
++ * @virtoffset: Offset into the virtual ID
++ * @physoffset: Offset into the physical ID (bind only)
++ * @size: Size in bytes to reserve
++ * @flags: Flags for this kgsl_sparse_binding_object
++ * @id: Physical ID to bind (bind only)
++ */
++struct kgsl_sparse_binding_object {
++	__u64 virtoffset;
++	__u64 physoffset;
++	__u64 size;
++	__u64 flags;
++	unsigned int id;
++};
++
++/**
++ * struct kgsl_sparse_bind - Argument for IOCTL_KGSL_SPARSE_BIND
++ * @list: List of kgsl_sparse_bind_objects to bind/unbind
++ * @id: Virtual ID to bind/unbind
++ * @size: Size of kgsl_sparse_bind_object
++ * @count: Number of elements in list
++ *
++ */
++struct kgsl_sparse_bind {
++	__u64 __user list;
++	unsigned int id;
++	unsigned int size;
++	unsigned int count;
++};
++
++#define IOCTL_KGSL_SPARSE_BIND \
++	_IOW(KGSL_IOC_TYPE, 0x54, struct kgsl_sparse_bind)
++
++/**
++ * struct kgsl_gpu_sparse_command - Argument for
++ * IOCTL_KGSL_GPU_SPARSE_COMMAND
++ * @flags: Current flags for the object
++ * @sparselist: List of kgsl_sparse_binding_object to bind/unbind
++ * @synclist: List of kgsl_command_syncpoints
++ * @sparsesize: Size of kgsl_sparse_binding_object
++ * @numsparse: Number of elements in list
++ * @sync_size: Size of kgsl_command_syncpoint structure
++ * @numsyncs: Number of kgsl_command_syncpoints in syncpoint list
++ * @context_id: Context ID submitting the kgsl_gpu_command
++ * @timestamp: Timestamp for the submitted commands
++ * @id: Virtual ID to bind/unbind
++ */
++struct kgsl_gpu_sparse_command {
++	__u64 flags;
++	__u64 __user sparselist;
++	__u64 __user synclist;
++	unsigned int sparsesize;
++	unsigned int numsparse;
++	unsigned int syncsize;
++	unsigned int numsyncs;
++	unsigned int context_id;
++	unsigned int timestamp;
++	unsigned int id;
++};
++
++#define IOCTL_KGSL_GPU_SPARSE_COMMAND \
++	_IOWR(KGSL_IOC_TYPE, 0x55, struct kgsl_gpu_sparse_command)
++
++#define KGSL_GPUMEM_RANGE_OP_BIND 1
++#define KGSL_GPUMEM_RANGE_OP_UNBIND 2
++
++/**
++ * struct kgsl_gpumem_bind_range - specifies a bind operation for a virtual
++ * buffer object
++ * @child_offset: Offset to the start of memory within the child buffer object
++ * (not used for KGSL_GPUMEM_RANGE_OP_UNBIND operations)
++ * @target_offset: GPU address offset within the target VBO
++ * @length: Amount of memory to map/unmap (in bytes)
++ * @child_id: The GPU buffer ID for the child object to map/unmap in the VBO
++ * @op: One of KGSL_GPUMEM_RANGE_OP_BIND or KGSL_GPUMEM_RANGE_OP_UNBIND
++ *
++ * This defines a specific bind operation to a virtual buffer object specified
++ * in &struct kgsl_gpumem_bind_ranges. When @op is KGSL_GPUMEM_RANGE_OP_BIND the
++ * physical memory starting at @child_offset in the memory object identified by
++ * @child_id will be mapped into the target virtual buffer object starting at
++ * @offset for @length bytes.
++ *
++ * When @op is KGSL_GPUMEM_RANGE_OP_UNBIND any entries in the target virtual
++ * buffer object between @offset and @length that belong to @child_id will be
++ * removed.
++ */
++struct kgsl_gpumem_bind_range {
++	__u64 child_offset;
++	__u64 target_offset;
++	__u64 length;
++	__u32 child_id;
++	__u32 op;
++};
++
++#define KGSL_GPUMEM_BIND_ASYNC		(1UL << 0)
++#define KGSL_GPUMEM_BIND_FENCE_OUT	(1UL << 1)
++
++/**
++ * struct kgsl_gpumem_bind_ranges - Argument to IOCTL_KGSL_GPUMEM_BIND_RANGES to
++ * either map or unmap a child buffer object into a virtual buffer object.
++ * @ranges: User memory pointer to an array of range operations of type &struct
++ * kgsl_gpumem_bind_range
++ * @ranges_nents: Number of entries in @ranges
++ * @ranges_size: Size of each entry in @ranges in bytes
++ * @id: GPU buffer object identifier for the target virtual buffer object
++ * @flags: Bitmap of KGSL_GPUMEM_BIND_ASYNC and KGSL_GPUMEM_BIND_FENCE_OUT
++ * @fence_id: If KGSL_GPUMEM_BIND_FENCE_OUT is set in @flags contains the
++ * identifier for the sync fence that will be signaled after the operation
++ * completes
++ *
++ * Describes a number of range operations to perform on a virtual buffer object
++ * identified by @id. Ranges should be a __u64 representation of an array of
++ * &struct kgsl_gpumem_bind_range entries. @ranges_nents will contain the number
++ * of entries in the array, and @ranges_size will contain the size of each entry
++ * in the array. If KGSL_GPUMEM_BIND_ASYNC is set the operation will be
++ * performed asynchronously and the operation will immediately return to the
++ * user. Otherwise the calling context will block until the operation has
++ * completed.
++ *
++ * If KGSL_GPUMEM_BIND_ASYNC and KGSL_GPUMEM_BIND_FENCE_OUT are both set a sync
++ * fence will be created and returned in @fence_id. The fence will be signaled
++ * when the bind operation has completed.
++ */
++struct kgsl_gpumem_bind_ranges {
++	__u64 ranges;
++	__u32 ranges_nents;
++	__u32 ranges_size;
++	__u32 id;
++	__u32 flags;
++	int fence_id;
++	/* private: 64 bit compatibility */
++	__u32 padding;
++};
++
++#define IOCTL_KGSL_GPUMEM_BIND_RANGES \
++	_IOWR(KGSL_IOC_TYPE, 0x56, struct kgsl_gpumem_bind_ranges)
++
++#define KGSL_GPU_AUX_COMMAND_BIND	(1 << 0)
++#define KGSL_GPU_AUX_COMMAND_TIMELINE	(1 << 1)
++/* Reuse the same flag that GPU COMMAND uses */
++#define KGSL_GPU_AUX_COMMAND_SYNC	KGSL_CMDBATCH_SYNC
++
++/**
++ * struct kgsl_gpu_aux_command_bind - Descriptor for a GPU AUX bind command
++ * @rangeslist: Pointer to a list of &struct kgsl_gpumem_bind_range items
++ * @numranges Number of entries in @rangeslist
++ * @rangesize: Size of each entry in @rangeslist
++ * @target: The GPU memory ID for the target virtual buffer object
++ *
++ * Describe a GPU AUX command to bind ranges in a virtual buffer object.
++ * @rangeslist points to a &struct kgsl_gpumem_bind_ranges which is the same
++ * struct that is used by IOCTl_KGSL_GPUMEM_BIND_RANGES. @numrages is the size
++ * of the array in @rangeslist and @rangesize is the size of each entity in
++ * @rangeslist. @target points to the GPU ID for the target VBO object.
++ */
++struct kgsl_gpu_aux_command_bind {
++	__u64 rangeslist;
++	__u64 numranges;
++	__u64 rangesize;
++	__u32 target;
++/* private: Padding for 64 bit compatibility */
++	__u32 padding;
++};
++
++/**
++ * struct kgsl_gpu_aux_command_generic - Container for an AUX command
++ * @priv: Pointer to the type specific buffer
++ * @size: Size of the type specific buffer
++ * @type: type of sync point defined here
++ *
++ * Describes a generic container for GPU aux commands. @priv is a user pointer
++ * to the command struct matching @type of size @size.
++ */
++struct kgsl_gpu_aux_command_generic {
++	__u64 priv;
++	__u64 size;
++	__u32 type;
++/* private: Padding for 64 bit compatibility */
++	__u32 padding;
++};
++
++/**
++ * struct kgsl_gpu_aux_command - Argument for IOCTL_KGSL_GPU_AUX_COMMAND
++ * @flags: flags for the object
++ * @cmdlist: List of &struct kgsl_gpu_aux_command_generic objects
++ * @cmd_size: Size of each entry in @cmdlist
++ * @numcmds: Number of entries in @cmdlist
++ * @synclist: List of &struct kgsl_command_syncpoint objects
++ * @syncsize: Size of each entry in @synclist
++ * @numsyncs: Number of entries in @synclist
++ * @context_id: ID of the context submitting the aux command
++ * @timestamp: Timestamp for the command submission
++ *
++ * Describe a GPU auxiliary command. Auxiliary commands are tasks that are not
++ * performed on hardware but can be queued like normal GPU commands. Like GPU
++ * commands AUX commands are assigned a timestamp and processed in order in the
++ * queue. They can also have standard sync objects attached. The only
++ * difference is that AUX commands usually perform some sort of administrative
++ * task in the CPU and are retired in the dispatcher.
++ *
++ * For bind operations flags must have one of the KGSL_GPU_AUX_COMMAND_* flags
++ * set. If sync objects are attached KGSL_GPU_AUX_COMMAND_SYNC must be set.
++ * @cmdlist points to an array of &struct kgsl_gpu_aux_command_generic structs
++ * which in turn will have a pointer to a specific command type.
++ * @numcmds is the number of commands in the list and @cmdsize is the size
++ * of each entity in @cmdlist.
++ *
++ * If KGSL_GPU_AUX_COMMAND_SYNC is specified @synclist will point to an array of
++ * &struct kgsl_command_syncpoint items in the same fashion as a GPU hardware
++ * command. @numsyncs and @syncsize describe the list.
++ *
++ * @context_id is the context that is submitting the command and @timestamp
++ * contains the timestamp for the operation.
++ */
++struct kgsl_gpu_aux_command {
++	__u64 flags;
++	__u64 cmdlist;
++	__u32 cmdsize;
++	__u32 numcmds;
++	__u64 synclist;
++	__u32 syncsize;
++	__u32 numsyncs;
++	__u32 context_id;
++	__u32 timestamp;
++};
++
++#define IOCTL_KGSL_GPU_AUX_COMMAND \
++	_IOWR(KGSL_IOC_TYPE, 0x57, struct kgsl_gpu_aux_command)
++
++/**
++ * struct kgsl_timeline_create - Argument for IOCTL_KGSL_TIMELINE_CREATE
++ * @seqno: Initial sequence number for the timeline
++ * @id: Timeline identifier [out]
++ *
++ * Create a new semaphore timeline and return the identifier in @id.
++ * The identifier is global for the device and can be used to
++ * identify the timeline in all subsequent commands.
++ */
++struct kgsl_timeline_create {
++	__u64 seqno;
++	__u32 id;
++/* private: padding for 64 bit compatibility */
++	__u32 padding;
++};
++
++#define IOCTL_KGSL_TIMELINE_CREATE \
++	_IOWR(KGSL_IOC_TYPE, 0x58, struct kgsl_timeline_create)
++
++/**
++ * struct kgsl_timeline_val - A container to store a timeline/sequence number
++ * pair.
++ * @seqno: Sequence number to signal/query
++ * @timeline: The timeline identifier to signal/query
++ *
++ * A container to store a timeline/seqno pair used by the query and signal
++ * ioctls.
++ */
++struct kgsl_timeline_val {
++	__u64 seqno;
++	__u32 timeline;
++/* private: padding for 64 bit compatibility */
++	__u32 padding;
++};
++
++#define KGSL_TIMELINE_WAIT_ALL 1
++#define KGSL_TIMELINE_WAIT_ANY 2
++
++/**
++ * struct kgsl_timeline_wait - Argument for IOCTL_KGSL_TIMELINE_WAIT
++ * @tv_sec: Number of seconds to wait for the signal
++ * @tv_nsec: Number of nanoseconds to wait for the signal
++ * @timelines: Address of an array of &struct kgsl_timeline_val entries
++ * @count: Number of entries in @timeline
++ * @timelines_size: Size of each entry in @timelines
++ * @flags: One of KGSL_TIMELINE_WAIT_ALL or KGSL_TIMELINE_WAIT_ANY
++ *
++ * Wait for the timelines listed in @timelines to be signaled. If @flags is
++ * equal to KGSL_TIMELINE_WAIT_ALL then wait for all timelines or if
++ * KGSL_TIMELINE_WAIT_ANY is specified then wait for any of the timelines to
++ * signal. @tv_sec and @tv_nsec indicates the number of seconds and nanoseconds
++ * that the process should be blocked waiting for the signal.
++ */
++struct kgsl_timeline_wait {
++	__s64 tv_sec;
++	__s64 tv_nsec;
++	__u64 timelines;
++	__u32 count;
++	__u32 timelines_size;
++	__u32 flags;
++/* private: padding for 64 bit compatibility */
++	__u32 padding;
++};
++
++#define IOCTL_KGSL_TIMELINE_WAIT \
++	_IOW(KGSL_IOC_TYPE, 0x59, struct kgsl_timeline_wait)
++
++#define IOCTL_KGSL_TIMELINE_QUERY \
++	_IOWR(KGSL_IOC_TYPE, 0x5A, struct kgsl_timeline_val)
++
++/**
++ * struct kgsl_timeline_signal - argument for IOCTL_KGSL_TIMELINE_SIGNAL
++ * @timelines: Address of an array of &struct kgsl_timeline_val entries
++ * @count: Number of entries in @timelines
++ * @timelines_size: Size of each entry in @timelines
++ *
++ * Signal an array of timelines of type @struct kgsl_timeline_val.
++ */
++struct kgsl_timeline_signal {
++	__u64 timelines;
++	__u32 count;
++	__u32 timelines_size;
++};
++
++#define IOCTL_KGSL_TIMELINE_SIGNAL \
++	_IOW(KGSL_IOC_TYPE, 0x5B, struct kgsl_timeline_signal)
++
++/**
++ * struct kgsl_timeline_fence_get - argument for IOCTL_KGSL_TIMELINE_FENCE_GET
++ * @seqno: Sequence number for the fence
++ * @timeline: Timeline to create the fence on
++ * @handle: Contains the fence fd for a successful operation [out]
++ *
++ * Create a sync file descriptor for the seqnum on the timeline and return it in
++ * @handle.  Can be polled and queried just like any other sync file descriptor
++ */
++struct kgsl_timeline_fence_get {
++	__u64 seqno;
++	__u32 timeline;
++	int handle;
++};
++
++#define IOCTL_KGSL_TIMELINE_FENCE_GET \
++	_IOWR(KGSL_IOC_TYPE, 0x5C, struct kgsl_timeline_fence_get)
++/**
++ * IOCTL_KGSL_TIMELINE_DESTROY takes a u32 identifier for the timeline to
++ * destroy
++ */
++#define IOCTL_KGSL_TIMELINE_DESTROY _IOW(KGSL_IOC_TYPE, 0x5D, __u32)
++
++/**
++ * struct kgsl_gpu_aux_command_timeline - An aux command for timeline signals
++ * @timelines: An array of &struct kgsl_timeline_val elements
++ * @count: The number of entries in @timelines
++ * @timelines_size: The size of each element in @timelines
++ *
++ * An aux command for timeline signals that can be pointed to by
++ * &struct kgsl_gpu_aux_command_generic when the type is
++ * KGSL_GPU_AUX_COMMAND_TIMELINE.
++ */
++struct kgsl_gpu_aux_command_timeline {
++	__u64 timelines;
++	__u32 count;
++	__u32 timelines_size;
++};
++
++/* Macros for fault type used in kgsl_fault structure */
++#define KGSL_FAULT_TYPE_NO_FAULT    0
++#define KGSL_FAULT_TYPE_PAGEFAULT   1
++#define KGSL_FAULT_TYPE_MAX         2
++
++/* Macros to be used in kgsl_pagefault_report structure */
++#define KGSL_PAGEFAULT_TYPE_NONE                  0
++#define KGSL_PAGEFAULT_TYPE_READ                  (1 << 0)
++#define KGSL_PAGEFAULT_TYPE_WRITE                 (1 << 1)
++#define KGSL_PAGEFAULT_TYPE_TRANSLATION           (1 << 2)
++#define KGSL_PAGEFAULT_TYPE_PERMISSION            (1 << 3)
++#define KGSL_PAGEFAULT_TYPE_EXTERNAL              (1 << 4)
++#define KGSL_PAGEFAULT_TYPE_TRANSACTION_STALLED   (1 << 5)
++
++/**
++ * struct kgsl_pagefault_report - Descriptor for each page fault
++ * @fault_addr: page fault address
++ * @fault_type: type of page fault
++ *
++ * Contains information about supported GPU page fault.
++ * Supported fault type: KGSL_PAGEFAULT_TYPE_*
++ */
++struct kgsl_pagefault_report {
++	__u64 fault_addr;
++	/* private: reserved for future use */
++	__u64 reserved[2];
++	__u32 fault_type;
++	/* private: padding for 64 bit compatibility */
++	__u32 __pad;
++};
++
++/**
++ * struct kgsl_fault - Descriptor for each GPU fault type
++ * @fault: User memory pointer to list of specific fault type
++ * @type: Type of gpu fault
++ * @count: Number of entries in @fault
++ * @size: Size of each entry in @fault in bytes
++ *
++ * Contains information about each GPU fault type. If user passes 0 for all the fields, KGSL
++ * will return the @count and @type of fault. Based on this, user can allocate a buffer for
++ * specific fault type, fill the @fault and specify the structure size of type specific fault
++ * in @size. User can walk through @fault list to parse the fault type specific information.
++ *
++ * Supported type: KGSL_FAULT_TYPE_*
++ */
++struct kgsl_fault {
++	__u64 fault;
++	__u32 type;
++	__u32 count;
++	__u32 size;
++	/* private: padding for 64 bit compatibility */
++	__u32 padding;
++};
++
++/**
++ * struct kgsl_fault_report - Container for list of GPU faults
++ * @faultlist: User memory pointer to list of fault descriptor &struct kgsl_fault
++ * @faultnents: Number of entries in @faultlist. Each entry corresponds to a fault type i.e.
++ * KGSL_FAULT_TYPE_*
++ * @faultsize: Size of each entry in @faultlist in bytes
++ * @context_id: ID of a KGSL context
++ *
++ * Returns a list of GPU faults for a context identified by @context_id. If the user specifies
++ * @context_id only, then KGSL will set the @faultnents to the number of fault types it has
++ * for that context.
++ *
++ * User is expected to allocate an array of @struct kgsl_fault with @faultnents number of entries
++ * and fill the @faultlist field. On calling @IOCTL_KGSL_GET_FAULT_REPORT, KGSL will return the
++ * type and count for each fault. Based on this, user needs to update the @kgsl_fault structure.
++ * Then, it should call the @IOCTL_KGSL_GET_FAULT_REPORT again for kernel to fill the fault
++ * information.
++ */
++struct kgsl_fault_report {
++	__u64 faultlist;
++	__u32 faultnents;
++	__u32 faultsize;
++	__u32 context_id;
++	/* private: padding for 64 bit compatibility */
++	__u32 padding;
++};
++
++#define IOCTL_KGSL_GET_FAULT_REPORT \
++	_IOWR(KGSL_IOC_TYPE, 0x5E, struct kgsl_fault_report)
++
++/**
++ * struct kgsl_recurring_object - Argument for IOCTL_KGSL_RECURRING_COMMAND
++ * @flags: Current flags for the object
++ * @cmdlist: List of kgsl_command_objects for submission
++ * @cmd_size: Size of kgsl_command_objects structure
++ * @numcmds: Number of kgsl_command_objects in command list
++ * @objlist: List of kgsl_command_objects for tracking
++ * @obj_size: Size of kgsl_command_objects structure
++ * @numobjs: Number of kgsl_command_objects in object list
++ * @context_id: Context ID submitting the kgsl_recurring_command
++ */
++struct kgsl_recurring_command {
++	__u64 flags;
++	__u64 __user cmdlist;
++	__u32 cmdsize;
++	__u32 numcmds;
++	__u64 __user objlist;
++	__u32 objsize;
++	__u32 numobjs;
++	__u32 context_id;
++	/* private: Padding for 64 bit compatibility */
++	__u32 padding;
++};
++
++#define IOCTL_KGSL_RECURRING_COMMAND \
++	_IOWR(KGSL_IOC_TYPE, 0x5F, struct kgsl_recurring_command)
++
++enum kgsl_calibrated_time_domain {
++	KGSL_CALIBRATED_TIME_DOMAIN_DEVICE = 0,
++	KGSL_CALIBRATED_TIME_DOMAIN_MONOTONIC = 1,
++	KGSL_CALIBRATED_TIME_DOMAIN_MONOTONIC_RAW = 2,
++	KGSL_CALIBRATED_TIME_DOMAIN_MAX,
++};
++
++/**
++ * struct kgsl_read_calibrated_timestamps - Argument for IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS
++ * @sources: List of time domains of type enum kgsl_calibrated_time_domain
++ * @ts: List of calibrated timestamps
++ * @deviation: Deviation between timestamp samples in nsecs
++ * @count: Number of timestamps to read
++ *
++ * Returns a list of calibrated timestamps corresponding to an input list of time domains to
++ * query.
++ */
++struct kgsl_read_calibrated_timestamps {
++	__u64 __user sources;
++	__u64 __user ts;
++	__u64 deviation;
++	__u32 count;
++	/* private: Padding for 64 bit compatibility */
++	__u32 padding;
++};
++
++#define IOCTL_KGSL_READ_CALIBRATED_TIMESTAMPS \
++	_IOWR(KGSL_IOC_TYPE, 0x60, struct kgsl_read_calibrated_timestamps)
++
++/* Macro for unused field in kgsl_dcvs_attrs structure */
++#define KGSL_DCVS_ATTR_UNUSED 0xFFFFFFFF
++
++/**
++ * struct kgsl_dcvs_attrs - Descriptor for DCVS profile attributes
++ * @min_gpu_freq: Minimum GPU frequency in MHz
++ * Requested frequency is floor GPU frequency clamped to the supported range
++ * and rounded down to a supported frequency level
++ * @max_gpu_freq: Maximum GPU frequency in MHz
++ * Requested frequency is ceil GPU frequency clamped to the supported range
++ * and rounded down to a supported frequency level
++ * @target_fps: Target frame rate input to DCVS algorithm
++ * @penalty_up: Average gpu busy% threshold to step up one level
++ * @penalty_down: Average gpu busy% threshold to step down one level
++ * @first_step_down_count: Number of consecutive down recommendations before first step down
++ * @subsequent_step_down_count: Number of consecutive down recommendations for subsequent step down
++ * after first step down
++ * @num_samples_up: Moving average window size used for vote up decision
++ * @num_samples_down: Moving average window size used for vote down decision
++ * @strict_frame: Flag used to enable/disable vote up decision if the average gpu busy% over some
++ * consecutive samples is very high. This node takes effect only when target_fps is configured
++ * @non_linear_ramp_up: Flag used to enable/disable non-linear ramp up which supports a larger
++ * stride jump if the gpu busy% is very high
++ * @non_linear_ramp_down: Flag used to enable/disable non-linear ramp down which supports a
++ * larger stride jump if the gpu busy% is very low enough
++ * @min_bus_freq: Minimum bus frequency in MHz
++ * @max_bus_freq: Maximum bus frequency in MHz
++ */
++struct kgsl_dcvs_attrs {
++	__u32 min_gpu_freq;
++	__u32 max_gpu_freq;
++	__u32 target_fps;
++	__u32 penalty_up;
++	__u32 penalty_down;
++	__u32 first_step_down_count;
++	__u32 subsequent_step_down_count;
++	__u32 num_samples_up;
++	__u32 num_samples_down;
++	__u32 strict_frame;
++	__u32 non_linear_ramp_up;
++	__u32 non_linear_ramp_down;
++	__u32 min_bus_freq;
++	__u32 max_bus_freq;
++};
++
++/**
++ * struct kgsl_dcvs_profile - Argument for IOCTL_KGSL_SETPROPERTY
++ * @attrs: User pointer to kgsl_dcvs_attrs structure
++ * @attrs_size: Size of kgsl_dcvs_attrs structure in bytes
++ *
++ * A container to register/unregister the DCVS profile when IOCTL_KGSL_SETPROPERTY
++ * is called with type KGSL_PROP_DCVS_PROFILE.
++ *
++ * User is expected to initialize @struct kgsl_dcvs_attrs with set of property
++ * used by app profile and set the unused fields to KGSL_DCVS_ATTR_UNUSED.
++ */
++struct kgsl_dcvs_profile {
++	__u64 attrs;
++	__u32 attrs_size;
++	/* private: 64 bit compatibility */
++	__u32 padding;
++};
++
++#endif /* _UAPI_MSM_KGSL_H */
+diff --git a/src/meson.build b/src/meson.build
+index 138301c..ed52ab3 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -113,6 +113,12 @@ drm_msm_sources = [
+    'drm/msm/msm_renderer.c',
+ ]
+ 
++drm_kgsl_sources = [
++   'drm/kgsl/kgsl_renderer.c',
++   'drm/kgsl/kgsl_renderer.h',
++   'drm/kgsl/msm_kgsl.h',
++]
++
+ drm_amdgpu_sources = [
+    'drm/amdgpu/amdgpu_renderer.c',
+ ]
+@@ -205,6 +211,10 @@ if with_drm_renderers
+    virgl_sources += drm_sources
+ endif
+ 
++if with_drm_kgsl
++   virgl_sources += drm_kgsl_sources
++endif
++
+ if with_drm_msm
+    virgl_sources += drm_msm_sources
+ endif
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 4bf88e0..3ad8c94 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -9670,7 +9670,7 @@ static int vrend_transfer_send_getteximage(struct vrend_resource *res,
+    return 0;
+ }
+ 
+-static void do_readpixels(struct vrend_resource *res,
++static bool do_readpixels(struct vrend_resource *res,
+                           int idx, uint32_t level, uint32_t layer,
+                           GLint x, GLint y,
+                           GLsizei width, GLsizei height,
+@@ -9678,6 +9678,7 @@ static void do_readpixels(struct vrend_resource *res,
+                           GLsizei bufSize, void *data)
+ {
+    GLuint fb_id;
++   GLenum err;
+ 
+    glGenFramebuffers(1, &fb_id);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb_id);
+@@ -9726,7 +9727,15 @@ static void do_readpixels(struct vrend_resource *res,
+    else
+       glReadPixels(x, y, width, height, format, type, data);
+ 
++   err = glGetError();
+    glDeleteFramebuffers(1, &fb_id);
++
++   if (err != GL_NO_ERROR) {
++      virgl_error("glReadPixels failed: GL error %d\n", err);
++      return false;
++   }
++
++   return true;
+ }
+ 
+ static int vrend_transfer_send_readpixels(struct vrend_context *ctx,
+@@ -9737,7 +9746,7 @@ static int vrend_transfer_send_readpixels(struct vrend_context *ctx,
+    char *myptr = (char*)iov[0].iov_base + info->offset;
+    int need_temp = 0;
+    char *data;
+-   bool actually_invert, separate_invert = false;
++   bool actually_invert, separate_invert = false, read_pixels;
+    GLenum format, type;
+    GLint y1;
+    uint64_t send_size = 0;
+@@ -9802,7 +9811,7 @@ static int vrend_transfer_send_readpixels(struct vrend_context *ctx,
+          return EINVAL;
+       }
+ 
+-      data = malloc(send_size);
++      data = calloc(1, send_size);
+       if (!data) {
+          virgl_error("Memory allocation failed for %"PRIu64"\n", send_size);
+          return ENOMEM;
+@@ -9852,8 +9861,26 @@ static int vrend_transfer_send_readpixels(struct vrend_context *ctx,
+       }
+    }
+ 
+-   do_readpixels(res, 0, info->level, info->box->z, info->box->x, y1,
+-                 info->box->width, info->box->height, format, type, send_size, data);
++   read_pixels = do_readpixels(res, 0, info->level, info->box->z, info->box->x, y1,
++                               info->box->width, info->box->height, format, type,
++                               send_size, data);
++
++   if (has_feature(feat_mesa_invert) && actually_invert)
++      glPixelStorei(GL_PACK_INVERT_MESA, 0);
++   if (!need_temp && row_stride)
++      glPixelStorei(GL_PACK_ROW_LENGTH, 0);
++   glPixelStorei(GL_PACK_ALIGNMENT, 4);
++
++#if UTIL_ARCH_BIG_ENDIAN
++   glPixelStorei(GL_PACK_SWAP_BYTES, 0);
++#endif
++
++   if (!read_pixels) {
++      if (need_temp)
++         free(data);
++      glBindFramebuffer(GL_FRAMEBUFFER, old_fbo);
++      return EINVAL;
++   }
+ 
+    /* on GLES, texture-backed BGR* resources are always stored with RGB* internal format, but
+     * the guest will expect to readback the data in BGRA format.
+@@ -9872,15 +9899,6 @@ static int vrend_transfer_send_readpixels(struct vrend_context *ctx,
+       else
+          vrend_scale_depth(data, send_size, depth_scale);
+    }
+-   if (has_feature(feat_mesa_invert) && actually_invert)
+-      glPixelStorei(GL_PACK_INVERT_MESA, 0);
+-   if (!need_temp && row_stride)
+-      glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+-   glPixelStorei(GL_PACK_ALIGNMENT, 4);
+-
+-#if UTIL_ARCH_BIG_ENDIAN
+-   glPixelStorei(GL_PACK_SWAP_BYTES, 0);
+-#endif
+ 
+    if (need_temp) {
+       write_transfer_data(&res->base, iov, num_iovs, data,
+@@ -12960,7 +12978,11 @@ void *vrend_renderer_get_cursor_contents(struct pipe_resource *pres,
+       glBindTexture(res->target, res->gl_id);
+       glGetnTexImageARB(res->target, 0, format, type, size, data);
+    } else if (vrend_state.use_gles) {
+-      do_readpixels(res, 0, 0, 0, 0, 0, *width, *height, format, type, size, data);
++      if (!do_readpixels(res, 0, 0, 0, 0, 0, *width, *height, format, type, size, data)) {
++         free(data);
++         free(data2);
++         return NULL;
++      }
+    } else {
+       glBindTexture(res->target, res->gl_id);
+       glGetTexImage(res->target, 0, format, type, data);
+diff --git a/vtest/vtest_renderer.c b/vtest/vtest_renderer.c
+index ba4feb1..6a57b8d 100644
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -44,6 +44,7 @@
+ #include <sys/uio.h>
+ #include <sys/socket.h>
+ #include <sys/mman.h>
++#include <poll.h>
+ #ifdef HAVE_EVENTFD_H
+ #include <sys/eventfd.h>
+ #endif
+@@ -125,6 +126,7 @@ struct vtest_sync_wait {
+ struct vtest_drm_sync_wait {
+    int pipe_fd; /* write end of response pipe */
+    int drm_fd;
++   struct vtest_context *ctx;
+ 
+    uint32_t num_handles;
+    uint32_t flags;
+@@ -171,6 +173,11 @@ struct vtest_context {
+     * can add new threads on demand.
+     */
+    struct threadpool drm_sync_wait_pool;
++
++   /* Whether this context's device fd supports DRM syncobjs (probed once);
++    * if not (e.g. the kgsl backend), syncobjs are emulated in vtest. */
++   bool syncobj_probed;
++   bool syncobj_emulated;
+ #endif
+ };
+ 
+@@ -525,6 +532,434 @@ int vtest_buf_read(struct vtest_input *input, void *buf, int size)
+ }
+ 
+ #ifdef ENABLE_DRM
++/*
++ * Emulated syncobjs, for contexts whose device fd has no DRM syncobj
++ * support (the kgsl backend: /dev/kgsl-3d0 answers syncobj ioctls with
++ * EACCES, and the host's display render node is not openable by the user
++ * the server runs as). Handles are minted here; each point owns a fence
++ * fd: EMU_FENCE_NONE (unsignalled), EMU_FENCE_SIGNALLED (signalled with
++ * no fence), or a sync_file fd.
++ */
++#ifndef DRM_SYNCOBJ_CREATE_TIMELINE
++#define DRM_SYNCOBJ_CREATE_TIMELINE (1 << 1)
++#endif
++#ifndef DRM_SYNCOBJ_QUERY_FLAGS_POINT
++#define DRM_SYNCOBJ_QUERY_FLAGS_POINT (1 << 1)
++#endif
++#ifndef DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ANY
++#define DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ANY (1 << 0)
++#endif
++
++#define EMU_FENCE_NONE (-1)
++#define EMU_FENCE_SIGNALLED (-2)
++
++struct emu_syncobj_point {
++   uint64_t point;
++   int fence_fd;
++};
++
++struct emu_syncobj {
++   struct list_head head;
++   uint32_t handle;
++   bool timeline;
++   struct emu_syncobj_point *points;
++   unsigned num_points, cap_points;
++};
++
++static struct list_head emu_syncobjs;
++static mtx_t emu_syncobj_lock;
++static bool emu_syncobj_lock_inited;
++static uint32_t emu_next_handle = 1;
++
++static void
++emu_syncobj_init_locked(void)
++{
++   if (!emu_syncobj_lock_inited) {
++      mtx_init(&emu_syncobj_lock, mtx_plain);
++      list_inithead(&emu_syncobjs);
++      emu_syncobj_lock_inited = true;
++   }
++}
++
++static struct emu_syncobj *
++emu_lookup_locked(uint32_t handle)
++{
++   struct emu_syncobj *obj, *tmp;
++
++   LIST_FOR_EACH_ENTRY_SAFE(obj, tmp, &emu_syncobjs, head) {
++      if (obj->handle == handle)
++         return obj;
++   }
++   return NULL;
++}
++
++static int
++emu_point_get_locked(struct emu_syncobj *obj, uint64_t point)
++{
++   for (unsigned i = 0; i < obj->num_points; i++) {
++      if (obj->points[i].point == point)
++         return obj->points[i].fence_fd;
++   }
++   return EMU_FENCE_NONE;
++}
++
++/* takes ownership of fence_fd (>= 0), or an EMU_FENCE_* value */
++static int
++emu_point_set_locked(struct emu_syncobj *obj, uint64_t point, int fence_fd)
++{
++   for (unsigned i = 0; i < obj->num_points; i++) {
++      if (obj->points[i].point == point) {
++         if (obj->points[i].fence_fd >= 0)
++            close(obj->points[i].fence_fd);
++         obj->points[i].fence_fd = fence_fd;
++         return 0;
++      }
++   }
++   if (obj->num_points == obj->cap_points) {
++      unsigned cap = obj->cap_points ? obj->cap_points * 2 : 4;
++      struct emu_syncobj_point *points = realloc(obj->points, cap * sizeof(*points));
++
++      if (!points)
++         return -ENOMEM;
++      obj->points = points;
++      obj->cap_points = cap;
++   }
++   obj->points[obj->num_points].point = point;
++   obj->points[obj->num_points].fence_fd = fence_fd;
++   obj->num_points++;
++   return 0;
++}
++
++static bool
++emu_fence_signalled(int fence_fd)
++{
++   struct pollfd pfd;
++
++   if (fence_fd == EMU_FENCE_SIGNALLED)
++      return true;
++   if (fence_fd < 0)
++      return false;
++   pfd.fd = fence_fd;
++   pfd.events = POLLIN;
++   pfd.revents = 0;
++   return poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN);
++}
++
++static int
++emu_make_eventfd(int signalled)
++{
++#ifdef HAVE_EVENTFD_H
++   return eventfd(signalled ? 1 : 0, EFD_CLOEXEC);
++#else
++   (void)signalled;
++   return -ENOSYS;
++#endif
++}
++
++/* a new fd referencing the point's fence; caller owns it */
++static int
++emu_export_fd_locked(struct emu_syncobj *obj, uint64_t point)
++{
++   int fence_fd = emu_point_get_locked(obj, point);
++
++   if (fence_fd >= 0)
++      return dup(fence_fd);
++   if (fence_fd == EMU_FENCE_SIGNALLED) {
++      int fd = virgl_renderer_export_signalled_fence();
++
++      if (fd >= 0)
++         return fd;
++      return emu_make_eventfd(1);
++   }
++   return emu_make_eventfd(0);
++}
++
++static int
++emu_syncobj_create(uint32_t flags, uint32_t *handle_out)
++{
++   struct emu_syncobj *obj = calloc(1, sizeof(*obj));
++   int ret = 0;
++
++   if (!obj)
++      return -ENOMEM;
++
++   emu_syncobj_init_locked();
++   mtx_lock(&emu_syncobj_lock);
++   obj->handle = emu_next_handle++;
++   obj->timeline = !!(flags & DRM_SYNCOBJ_CREATE_TIMELINE);
++   list_addtail(&obj->head, &emu_syncobjs);
++   if (flags & DRM_SYNCOBJ_CREATE_SIGNALED)
++      ret = emu_point_set_locked(obj, 0, EMU_FENCE_SIGNALLED);
++   mtx_unlock(&emu_syncobj_lock);
++
++   if (ret) {
++      mtx_lock(&emu_syncobj_lock);
++      list_del(&obj->head);
++      mtx_unlock(&emu_syncobj_lock);
++      free(obj);
++      return ret;
++   }
++   *handle_out = obj->handle;
++   return 0;
++}
++
++static int
++emu_syncobj_destroy(uint32_t handle)
++{
++   struct emu_syncobj *obj;
++
++   emu_syncobj_init_locked();
++   mtx_lock(&emu_syncobj_lock);
++   obj = emu_lookup_locked(handle);
++   if (!obj) {
++      mtx_unlock(&emu_syncobj_lock);
++      return -EINVAL;
++   }
++   list_del(&obj->head);
++   mtx_unlock(&emu_syncobj_lock);
++
++   for (unsigned i = 0; i < obj->num_points; i++) {
++      if (obj->points[i].fence_fd >= 0)
++         close(obj->points[i].fence_fd);
++   }
++   free(obj->points);
++   free(obj);
++   return 0;
++}
++
++static int
++emu_syncobj_reset(uint32_t handle)
++{
++   struct emu_syncobj *obj;
++
++   emu_syncobj_init_locked();
++   mtx_lock(&emu_syncobj_lock);
++   obj = emu_lookup_locked(handle);
++   if (!obj) {
++      mtx_unlock(&emu_syncobj_lock);
++      return -EINVAL;
++   }
++   for (unsigned i = 0; i < obj->num_points; i++) {
++      if (obj->points[i].fence_fd >= 0)
++         close(obj->points[i].fence_fd);
++   }
++   obj->num_points = 0;
++   mtx_unlock(&emu_syncobj_lock);
++   return 0;
++}
++
++static int
++emu_syncobj_set_point(uint32_t handle, uint64_t point, int fence_fd)
++{
++   struct emu_syncobj *obj;
++   int ret;
++
++   emu_syncobj_init_locked();
++   mtx_lock(&emu_syncobj_lock);
++   obj = emu_lookup_locked(handle);
++   ret = obj ? emu_point_set_locked(obj, point, fence_fd) : -EINVAL;
++   mtx_unlock(&emu_syncobj_lock);
++   if (ret && fence_fd >= 0)
++      close(fence_fd);
++   return ret;
++}
++
++/* new fd for the point's fence; caller owns it */
++static int
++emu_syncobj_export(uint32_t handle, uint64_t point, int *out_fd)
++{
++   struct emu_syncobj *obj;
++   int fd;
++
++   emu_syncobj_init_locked();
++   mtx_lock(&emu_syncobj_lock);
++   obj = emu_lookup_locked(handle);
++   fd = obj ? emu_export_fd_locked(obj, point) : -1;
++   mtx_unlock(&emu_syncobj_lock);
++   if (fd < 0)
++      return -EINVAL;
++   *out_fd = fd;
++   return 0;
++}
++
++/* the point's raw fence state: EMU_FENCE_* or an fd owned by the emu
++ * table (dup it before use beyond the call) */
++static int
++emu_syncobj_point_fence(uint32_t handle, uint64_t point)
++{
++   struct emu_syncobj *obj;
++   int fence_fd;
++
++   emu_syncobj_init_locked();
++   mtx_lock(&emu_syncobj_lock);
++   obj = emu_lookup_locked(handle);
++   fence_fd = obj ? emu_point_get_locked(obj, point) : EMU_FENCE_NONE;
++   mtx_unlock(&emu_syncobj_lock);
++   return fence_fd;
++}
++
++static int
++emu_syncobj_query(const uint32_t *handles, uint64_t *points, uint32_t num_handles)
++{
++   emu_syncobj_init_locked();
++   mtx_lock(&emu_syncobj_lock);
++   for (uint32_t i = 0; i < num_handles; i++) {
++      struct emu_syncobj *obj = emu_lookup_locked(handles[i]);
++      uint64_t value = 0;
++
++      if (!obj) {
++         mtx_unlock(&emu_syncobj_lock);
++         return -EINVAL;
++      }
++      if (obj->timeline) {
++         for (unsigned j = 0; j < obj->num_points; j++) {
++            if (emu_fence_signalled(obj->points[j].fence_fd) &&
++                obj->points[j].point > value)
++               value = obj->points[j].point;
++         }
++      } else {
++         value = emu_fence_signalled(emu_point_get_locked(obj, 0)) ? 1 : 0;
++      }
++      points[i] = value;
++   }
++   mtx_unlock(&emu_syncobj_lock);
++   return 0;
++}
++
++static int
++emu_syncobj_transfer(uint32_t dst_handle, uint64_t dst_point, uint32_t src_handle,
++                     uint64_t src_point)
++{
++   struct emu_syncobj *src, *dst;
++   int fence_fd, ret;
++
++   emu_syncobj_init_locked();
++   mtx_lock(&emu_syncobj_lock);
++   src = emu_lookup_locked(src_handle);
++   dst = emu_lookup_locked(dst_handle);
++   if (!src || !dst) {
++      mtx_unlock(&emu_syncobj_lock);
++      return -EINVAL;
++   }
++   fence_fd = emu_point_get_locked(src, src_point);
++   if (fence_fd >= 0)
++      fence_fd = dup(fence_fd);
++   ret = emu_point_set_locked(dst, dst_point, fence_fd);
++   mtx_unlock(&emu_syncobj_lock);
++   if (ret && fence_fd >= 0)
++      close(fence_fd);
++   return ret;
++}
++
++static uint64_t
++emu_now_ns(void)
++{
++   struct timespec ts;
++
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++
++static void
++emu_syncobj_wait(struct vtest_drm_sync_wait *wait)
++{
++   unsigned num = wait->num_handles;
++   bool wait_any = !!(wait->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ANY);
++   int *fds = calloc(num ? num : 1, sizeof(int));
++   struct pollfd *pfds = calloc(num ? num : 1, sizeof(struct pollfd));
++
++   wait->ret = -1;
++   wait->first_signaled = 0;
++   if (!fds || !pfds)
++      goto out;
++
++   emu_syncobj_init_locked();
++   mtx_lock(&emu_syncobj_lock);
++   for (unsigned i = 0; i < num; i++) {
++      struct emu_syncobj *obj = emu_lookup_locked(wait->handles[i]);
++      int fence_fd = obj ? emu_point_get_locked(obj, wait->points ? wait->points[i] : 0)
++                         : EMU_FENCE_NONE;
++
++      fds[i] = fence_fd >= 0 ? dup(fence_fd) : fence_fd;
++   }
++   mtx_unlock(&emu_syncobj_lock);
++
++   for (;;) {
++      unsigned ready = 0;
++      uint32_t first = 0;
++      bool any = false;
++      nfds_t npfds = 0;
++      uint64_t now = emu_now_ns();
++      int timeout_ms;
++
++      for (unsigned i = 0; i < num; i++) {
++         if (emu_fence_signalled(fds[i])) {
++            if (!any) {
++               first = i;
++               any = true;
++            }
++            ready++;
++         }
++      }
++      wait->first_signaled = first;
++      if (wait_any ? any : ready == num) {
++         wait->ret = 0;
++         break;
++      }
++      if (now >= wait->timeout)
++         break;
++
++      for (unsigned i = 0; i < num; i++) {
++         if (fds[i] >= 0) {
++            pfds[npfds].fd = fds[i];
++            pfds[npfds].events = POLLIN;
++            pfds[npfds].revents = 0;
++            npfds++;
++         }
++      }
++      timeout_ms = 100;
++      if (wait->timeout != UINT64_MAX) {
++         uint64_t remain_ms = (wait->timeout - now) / 1000000ull;
++
++         if (remain_ms < (uint64_t)timeout_ms)
++            timeout_ms = remain_ms ? (int)remain_ms : 1;
++      }
++      if (poll(pfds, npfds, timeout_ms) < 0 && errno != EINTR)
++         break;
++   }
++
++out:
++   if (fds) {
++      for (unsigned i = 0; i < num; i++) {
++         if (fds[i] >= 0)
++            close(fds[i]);
++      }
++   }
++   free(fds);
++   free(pfds);
++}
++
++/* Does this context's device fd support DRM syncobjs?  Probed once by
++ * creating and destroying a syncobj on it. */
++static bool
++vtest_syncobj_emulated(struct vtest_context *ctx)
++{
++   int fd;
++   uint32_t handle;
++
++   if (ctx->syncobj_probed)
++      return ctx->syncobj_emulated;
++   ctx->syncobj_probed = true;
++   ctx->syncobj_emulated = true;
++
++   fd = virgl_renderer_get_dev_fd(ctx->ctx_id);
++   if (fd >= 0 && !drmSyncobjCreate(fd, 0, &handle)) {
++      drmSyncobjDestroy(fd, handle);
++      ctx->syncobj_emulated = false;
++   }
++   return ctx->syncobj_emulated;
++}
++
+ static void vtest_free_drm_sync_wait(struct vtest_drm_sync_wait *wait)
+ {
+    close(wait->pipe_fd);
+@@ -543,6 +978,7 @@ vtest_new_drm_sync_wait(struct vtest_context *ctx,
+    struct vtest_drm_sync_wait *wait = malloc(sizeof(*wait) + (num_handles * sizeof(uint32_t)));
+ 
+    wait->drm_fd = virgl_renderer_get_dev_fd(ctx->ctx_id);
++   wait->ctx = ctx;
+ 
+    wait->num_handles = num_handles;
+    wait->flags = flags;
+@@ -575,6 +1011,11 @@ static void vtest_call_drm_sync_wait(struct vtest_drm_sync_wait *wait)
+    /* Note, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FD is only used within vtest proto */
+    unsigned flags = wait->flags & ~DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FD;
+ 
++   if (wait->ctx && vtest_syncobj_emulated(wait->ctx)) {
++      emu_syncobj_wait(wait);
++      return;
++   }
++
+    if (wait->points) {
+       wait->ret = drmSyncobjTimelineWait(wait->drm_fd, wait->handles, wait->points,
+                                          wait->num_handles, wait->timeout,
+@@ -973,6 +1414,12 @@ int vtest_get_param(UNUSED uint32_t length_dw)
+       bool has_syncobj_timeline = false;
+       uint64_t value;
+ 
++      if (vtest_syncobj_emulated(ctx)) {
++         resp[0] = true;
++         resp[1] = true;
++         break;
++      }
++
+       if (fd < 0)
+          break;
+ 
+@@ -2262,6 +2709,19 @@ static int vtest_submit_cmd2_batch(struct vtest_context *ctx,
+             .point = in_syncobj[i].point,
+          };
+ 
++         if (vtest_syncobj_emulated(ctx)) {
++            int fence_fd = emu_syncobj_point_fence(in_syncobj[i].handle, in_syncobj[i].point);
++
++            /* signalled-without-fence (or unsignalled, a guest bug):
++             * nothing to attach */
++            if (fence_fd >= 0) {
++               ret = virgl_renderer_attach_fence(ctx->ctx_id, dup(fence_fd));
++               if (ret)
++                  goto out;
++            }
++            continue;
++         }
++
+          if (in_syncobj[i].point)
+             args.flags |= DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE;
+ 
+@@ -2383,6 +2843,14 @@ static int vtest_submit_cmd2_batch(struct vtest_context *ctx,
+                .point = out_syncobj[i].point,
+             };
+ 
++            if (vtest_syncobj_emulated(ctx)) {
++               ret = emu_syncobj_set_point(out_syncobj[i].handle, out_syncobj[i].point,
++                                           dup(fence_fd));
++               if (ret)
++                  goto out;
++               continue;
++            }
++
+             if (out_syncobj[i].point)
+                args.flags |= DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE;
+             ret = drmIoctl(drm_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &args);
+@@ -2396,7 +2864,10 @@ static int vtest_submit_cmd2_batch(struct vtest_context *ctx,
+ #ifdef ENABLE_DRM
+       for (unsigned i = 0; i < batch->num_in_syncobj; i++) {
+          if (in_syncobj[i].flags & VIRTGPU_EXECBUF_SYNCOBJ_RESET) {
+-            drmSyncobjReset(drm_fd, &in_syncobj[i].handle, 1);
++            if (vtest_syncobj_emulated(ctx))
++               emu_syncobj_reset(in_syncobj[i].handle);
++            else
++               drmSyncobjReset(drm_fd, &in_syncobj[i].handle, 1);
+          }
+       }
+ #endif
+@@ -2493,7 +2964,10 @@ int vtest_drm_sync_create(UNUSED uint32_t length_dw)
+ 
+    flags = vcmd_drm_sync_create[VCMD_DRM_SYNC_CREATE_FLAGS];
+ 
+-   ret = drmSyncobjCreate(fd, flags, &handle);
++   if (vtest_syncobj_emulated(ctx))
++      ret = emu_syncobj_create(flags, &handle);
++   else
++      ret = drmSyncobjCreate(fd, flags, &handle);
+    if (ret)
+       return ret;
+ 
+@@ -2526,7 +3000,10 @@ int vtest_drm_sync_destroy(UNUSED uint32_t length_dw)
+ 
+    handle = vcmd_drm_sync_destroy[VCMD_DRM_SYNC_DESTROY_HANDLE];
+ 
+-   ret = drmSyncobjDestroy(fd, handle);
++   if (vtest_syncobj_emulated(ctx))
++      ret = emu_syncobj_destroy(handle);
++   else
++      ret = drmSyncobjDestroy(fd, handle);
+    if (ret)
+       return ret;
+ 
+@@ -2552,7 +3029,10 @@ int vtest_drm_sync_handle_to_fd(UNUSED uint32_t length_dw)
+ 
+    handle = vcmd_drm_sync_handle_to_fd[VCMD_DRM_SYNC_HANDLE_TO_FD_HANDLE];
+ 
+-   ret = drmSyncobjHandleToFD(fd, handle, &obj_fd);
++   if (vtest_syncobj_emulated(ctx))
++      ret = emu_syncobj_export(handle, 0, &obj_fd);
++   else
++      ret = drmSyncobjHandleToFD(fd, handle, &obj_fd);
+    if (ret)
+       return ret;
+ 
+@@ -2585,8 +3065,14 @@ int vtest_drm_sync_fd_to_handle(UNUSED uint32_t length_dw)
+    if (obj_fd < 0)
+       return obj_fd;
+ 
+-   ret = drmSyncobjFDToHandle(fd, obj_fd, &handle);
+-   close(obj_fd);
++   if (vtest_syncobj_emulated(ctx)) {
++      ret = emu_syncobj_create(0, &handle);
++      if (!ret)
++         ret = emu_syncobj_set_point(handle, 0, obj_fd); /* takes ownership */
++   } else {
++      ret = drmSyncobjFDToHandle(fd, obj_fd, &handle);
++      close(obj_fd);
++   }
+    if (ret)
+       return ret;
+ 
+@@ -2623,9 +3109,12 @@ int vtest_drm_sync_import_sync_file(UNUSED uint32_t length_dw)
+    if (obj_fd < 0)
+       return obj_fd;
+ 
+-   ret = drmSyncobjImportSyncFile(fd, handle, obj_fd);
+-
+-   close(obj_fd);
++   if (vtest_syncobj_emulated(ctx)) {
++      ret = emu_syncobj_set_point(handle, 0, obj_fd); /* takes ownership */
++   } else {
++      ret = drmSyncobjImportSyncFile(fd, handle, obj_fd);
++      close(obj_fd);
++   }
+ 
+    return ret;
+ }
+@@ -2649,7 +3138,10 @@ int vtest_drm_sync_export_sync_file(UNUSED uint32_t length_dw)
+ 
+    handle = vcmd_drm_sync_export_sync_file[VCMD_DRM_SYNC_EXPORT_SYNC_FILE_HANDLE];
+ 
+-   ret = drmSyncobjExportSyncFile(fd, handle, &obj_fd);
++   if (vtest_syncobj_emulated(ctx))
++      ret = emu_syncobj_export(handle, 0, &obj_fd);
++   else
++      ret = drmSyncobjExportSyncFile(fd, handle, &obj_fd);
+    if (ret)
+       return ret;
+ 
+@@ -2766,7 +3258,13 @@ int vtest_drm_sync_reset(UNUSED uint32_t length_dw)
+       goto out;
+    }
+ 
+-   ret = drmSyncobjReset(fd, handles, num_handles);
++   if (vtest_syncobj_emulated(ctx)) {
++      ret = 0;
++      for (uint32_t i = 0; i < num_handles && !ret; i++)
++         ret = emu_syncobj_reset(handles[i]);
++   } else {
++      ret = drmSyncobjReset(fd, handles, num_handles);
++   }
+ 
+ out:
+    free(handles);
+@@ -2801,7 +3299,13 @@ int vtest_drm_sync_signal(UNUSED uint32_t length_dw)
+       goto out;
+    }
+ 
+-   ret = drmSyncobjSignal(fd, handles, num_handles);
++   if (vtest_syncobj_emulated(ctx)) {
++      ret = 0;
++      for (uint32_t i = 0; i < num_handles && !ret; i++)
++         ret = emu_syncobj_set_point(handles[i], 0, EMU_FENCE_SIGNALLED);
++   } else {
++      ret = drmSyncobjSignal(fd, handles, num_handles);
++   }
+ 
+ out:
+    free(handles);
+@@ -2846,7 +3350,13 @@ int vtest_drm_sync_timeline_signal(UNUSED uint32_t length_dw)
+       goto out;
+    }
+ 
+-   ret = drmSyncobjTimelineSignal(fd, handles, points, num_handles);
++   if (vtest_syncobj_emulated(ctx)) {
++      ret = 0;
++      for (uint32_t i = 0; i < num_handles && !ret; i++)
++         ret = emu_syncobj_set_point(handles[i], points[i], EMU_FENCE_SIGNALLED);
++   } else {
++      ret = drmSyncobjTimelineSignal(fd, handles, points, num_handles);
++   }
+ 
+ out:
+    free(points);
+@@ -2965,7 +3475,10 @@ int vtest_drm_sync_query(UNUSED uint32_t length_dw)
+    points_sz = num_handles * sizeof(uint64_t);
+    points = malloc(points_sz);
+ 
+-   ret = drmSyncobjQuery2(fd, handles, points, num_handles, flags);
++   if (vtest_syncobj_emulated(ctx))
++      ret = emu_syncobj_query(handles, points, num_handles);
++   else
++      ret = drmSyncobjQuery2(fd, handles, points, num_handles, flags);
+    if (ret)
+       goto out;
+ 
+@@ -3013,6 +3526,9 @@ int vtest_drm_sync_transfer(UNUSED uint32_t length_dw)
+    src_point |= (uint64_t)vcmd_drm_sync_transfer[VCMD_DRM_SYNC_TRANSFER_SRC_POINT_HI] << 32;
+    flags      = vcmd_drm_sync_transfer[VCMD_DRM_SYNC_TRANSFER_FLAGS];
+ 
++   if (vtest_syncobj_emulated(ctx))
++      return emu_syncobj_transfer(dst_handle, dst_point, src_handle, src_point);
++
+    return drmSyncobjTransfer(fd, dst_handle, dst_point, src_handle, src_point, flags);
+ }
+ 
+diff --git a/vtest/vtest_server.c b/vtest/vtest_server.c
+index 64a29e1..b22b95f 100644
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -37,6 +37,7 @@
+ #include <sys/un.h>
+ #include <fcntl.h>
+ #include <getopt.h>
++#include <stddef.h>
+ #include <string.h>
+ 
+ #include "util.h"
+@@ -415,10 +416,17 @@ static void vtest_server_open_socket(void)
+    un.sun_family = AF_UNIX;
+ 
+    snprintf(un.sun_path, sizeof(un.sun_path), "%s", server.socket_name);
++   socklen_t un_len = sizeof(un);
+ 
+-   unlink(un.sun_path);
++   /* "@name" is an abstract socket: no file to create (Android's shell may not bind one) */
++   if (un.sun_path[0] == '@') {
++      un.sun_path[0] = '\0';
++      un_len = offsetof(struct sockaddr_un, sun_path) + strlen(server.socket_name);
++   } else {
++      unlink(un.sun_path);
++   }
+ 
+-   if (bind(server.socket, (struct sockaddr *)&un, sizeof(un)) < 0) {
++   if (bind(server.socket, (struct sockaddr *)&un, un_len) < 0) {
+       goto err;
+    }
+ 
