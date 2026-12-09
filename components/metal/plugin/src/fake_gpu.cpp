@@ -1,5 +1,6 @@
 #include "hakios-metal/fake_gpu.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <chrono>

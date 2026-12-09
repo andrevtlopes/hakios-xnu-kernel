@@ -19,6 +19,7 @@
 #include "hakios-metal/gpu.hpp"
 #include "fixtures/argbuf_res_air.hpp"
 #include "hakios-metal/hakios_metal.h"
+#include "hakios-metal/texture.hpp"
 #include "fixtures/fill_id_air.hpp"
 #include "fixtures/tex_copy_air.hpp"
 #include "fixtures/tex_fill_air.hpp"
@@ -40,10 +41,61 @@
 #include "fixtures/tri_upos_vs_air.hpp"
 #include "fixtures/tri_dpos_vs_air.hpp"
 #include "fixtures/tri_flat_vs_air.hpp"
+#include "fixtures/tri_flat_vs_bc.hpp"
+#include "fixtures/tri_fb_fs_bc.hpp"
 #include "hakios-metal/a6xx.hpp"
 #include "test.hpp"
 
 using namespace hakios::metal;
+
+TEST(the_mesa_compiler_supplies_per_sample_fetch_to_a_740_gmem_pass) {
+    if (!hasCompiler()) return;
+    using namespace hakios::metal::kernels;
+    std::string why;
+    std::shared_ptr<CompiledStage> vs = compileStage(tri_flat_vs_bc, tri_flat_vs_bc_size, &why);
+    std::shared_ptr<CompiledStage> fs = compileStage(tri_fb_fs_bc, tri_fb_fs_bc_size, &why, {}, 0, nullptr, 4);
+    CHECK(vs && fs);
+    if (!vs || !fs) return;
+    auto program = linkProgram(vs, fs, PixelFormat::kRGBA8Unorm, &why);
+    CHECK(program != nullptr);
+    if (!program) return;
+    program->program.samples = 4;
+    CHECK(fs->stage.fbRead && fs->stage.perSamp);
+
+    auto transport = std::make_unique<FakeGpu>();
+    FakeGpu& fake = *transport;
+    fake.setChipId(0x43050b00);
+    Gpu gpu(std::move(transport));
+    auto queue = CommandQueue::make(gpu, &why);
+    TextureDesc desc;
+    desc.width = desc.height = 512;
+    desc.usage = kTextureUsageRenderTarget;
+    auto resolve = Texture::make(gpu, desc, &why);
+    desc.type = TextureType::k2DMultisample;
+    desc.samples = 4;
+    auto color = Texture::make(gpu, desc, &why);
+    CHECK(queue && resolve && color);
+    if (!queue || !resolve || !color) return;
+    RenderPass pass;
+    pass.color0 = color.get();
+    pass.load = LoadAction::kClear;
+    pass.store = StoreAction::kDontCare;
+    pass.resolve = resolve.get();
+    Draw draw;
+    draw.vertexCount = 6;
+    draw.viewport = Viewport{0, 0, 512, 512, 0, 1};
+    auto cb = queue->commandBuffer();
+    cb->setGmem(true);
+    CHECK(cb->draw(program->program, pass, draw, Bindings{}, Bindings{}));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), fake.stats().lastFault.c_str());
+    CHECK_EQ(cb->counts().gmemPasses, 1u);
+    CHECK(cb->counts().tiles > 1);
+    CHECK_EQ(fake.stats().tileStores, cb->counts().tiles);
+    CHECK_EQ(fake.stats().lastDraw.samples, 4u);
+}
 
 namespace {
 // the bitcode llvm-as made of tools/kernels/NAME.ll (tools/kernels.mk: out/host/kernels/NAME.bc), when it is there

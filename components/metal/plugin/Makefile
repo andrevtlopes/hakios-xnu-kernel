@@ -6,6 +6,7 @@
 #   make asan            the same under AddressSanitizer (out/host-address/)
 #   make check           the tests, then the Metal plug-in (plugin/) on this Mac twice: as hakios-xnu-kernel builds it without
 #                        hakios-metal, and with it (plugin/tests/metal-plugin-test.sh; macOS only)
+#   make kgsl-probe      build a static Linux/Android probe. MESA=1 includes the runtime AIR compiler.
 #   make ios             the library and the probe for iOS 16.5 on the phone (needs the iPhoneOS 16.5 SDK; THEOS
 #                        or SDK= says where), into out/ios/ (make darwin: the same)
 #   make clean
@@ -64,7 +65,7 @@ CORE      = src/pm4.cpp src/gpu.cpp src/command.cpp src/compute.cpp src/texture.
 HOST      = $(CORE) src/fake_gpu.cpp
 TESTS     = $(wildcard tests/*_test.cpp) tests/main.cpp
 
-.PHONY: test tsan asan check ios darwin clean sweep
+.PHONY: test tsan asan check ios darwin clean sweep kgsl-probe
 
 # (and the front end's archive: a test binary linked before the front end changed passed or failed for the old one)
 $(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/hakios-metal/*.hpp) $(wildcard tests/fixtures/*.hpp) tests/test.hpp plugin/ca_paths.c plugin/ca_paths.h \
@@ -85,6 +86,16 @@ sweep: $(HOSTOUT)/sweep
 # (with the compiler in, compiler_test compiles every tools/kernels/*.ll against its fixture: their bitcode must be there)
 test: $(HOSTOUT)/tests $(if $(strip $(MESA)),$(KERNEL_BC))
 	$(HOSTOUT)/tests
+
+KGSLOUT = out/kgsl$(if $(strip $(MESA)),-mesa)
+KGSL = $(filter-out src/c_api.cpp,$(CORE)) src/kgsl_transport.cpp tools/kgsl-probe.cpp
+
+$(KGSLOUT)/kgsl-probe: $(KGSL) Makefile $(wildcard include/hakios-metal/*.hpp) $(wildcard tests/fixtures/*.hpp) \
+		$(if $(strip $(MESA)),$(MESA_BUILD)/src/compiler/air/libair.a)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -static -pthread -o $@ $(KGSL) $(HOSTLIBS)
+
+kgsl-probe: $(KGSLOUT)/kgsl-probe
 
 tsan:
 	$(MAKE) test SAN=thread

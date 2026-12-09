@@ -105,12 +105,11 @@ bindless bases, the static half of `RB_CCU_CNTL` plus `RB_CCU_CACHE_CNTL` for sy
 colour 6 x 64 KiB after it), the chip's magic registers, `RB_BUFFER_CNTL`/`RB_CLEAR_TARGET` for sysmem, the moved
 `SP_*_CONST_CONFIG`/`SP_REG_PROG_ID_*`/`SP_PS_WAVE_CNTL`/`SP_PS_CNTL_1` and `PC_DGEN_RAST_CNTL`, no `RB_RENDER_CNTL`
 (turnip writes none on A7XX), and the seqno-less CCU cleans with `CACHE_FLUSH7` in the tail. `CommandBuffer` sets
-`gen` from the chip id, as for compute; GMEM stays A6XX-only (a gen-7 pass is drawn in sysmem). The fake GPU learned
+`gen` from the chip id, as for compute. The fake GPU learned
 the A7XX spellings (`FakeGpu::setChipId`), and `make test` covers the clear's pixels and the draw's stream on it
 (325 tests). The 2D copies (`encodeBlit`, `encodeBytes`) take the source at `TPL1_A2D_SRC_TEXTURE_*` (the A6XX
 `SP_PS_2D_SRC_*` block 0x200 down, `a7xx::a2dSrcReg`) and the output at `SP_A2D_OUTPUT_INFO`; `make test` covers both on
-the fake (327 tests). Not yet ported: GMEM tiling and binning, a compressed target's flag handling (there is no `FLAG_MRTS` bit to set on A7XX), and the shading-rate
-lookup table in the static writes (no stage here reads a shading rate).
+the fake (327 tests). Compressed targets still need A7XX flag handling and shading-rate reads need the static lookup table.
 
 Multiview (the two eyes in one pass) is `Draw::views` (Metal's `-setVertexAmplificationCount:`) over a layered pass
 (`RenderPass::layers`, `renderTargetArrayLength`): `PC/VFD_MULTIVIEW_CNTL` and on A7XX `VPC_STEREO_RENDERING_CNTL` with
@@ -144,8 +143,8 @@ it), `tu7_emit_tile_render_begin_regs` (`RB_BUFFER_CNTL` 0, 8E06 0, 8007 0, 8110
 `BUFFERS_LOCATION` left out of the bin controls, `SP_WINDOW_OFFSET` at 0xab21 and the A2D window offset per tile,
 `RB_BLIT_INFO.BUFFER_ID` on each event blit and `CCU_END_RESOLVE_GROUP` after the loads and clears and after the
 stores, `CCU_RESOLVE_CLEAN` for the blit cache; then the sysmem CCU and registers back. The plan takes the chip's GMEM
-top and bin alignment (`GmemPlan::top/alignW/alignH/maxW/maxH`; the 740's 96 x 32, no power of two). Served: one-sample
-colour attachments, uncompressed, no depth, stencil, resolve or framebuffer fetch.
+top and bin alignment (`GmemPlan::top/alignW/alignH/maxW/maxH`; the 740's 96 x 32). This path was first measured with
+single-sample uncompressed colour.
 
 A7XX binning sets the VSC addresses through `CP_SET_PSEUDO_REG`, retains the VSC pitch and limit registers, and
 cleans UCHE before the tile commands consume the visibility streams. The bin preamble restores the VSC state
@@ -163,6 +162,21 @@ A740 layered depth/stencil arrays put a tiled S8 plane after each tiled Z32 plan
 registers advance by the combined slice stride. The `sviews` probe begins at slice one, updates
 2016 stencil values in each of two views, and checks both the rejection of a second draw and the
 untouched slice zero.
+
+From the repository root, build the Mesa-linked suite and the static Quest probe with the existing
+host Mesa build. The test executable compares against the checked-in shader fixtures.
+
+```sh
+docker run --rm -v "$PWD":/wt -v "$PWD/build/xnu-deps":/xnu-deps \
+  -w /wt/components/metal/plugin mesa-sid-build-host \
+  make test kgsl-probe MESA=1 LLVM_AS=llvm-as-22 CC=gcc CXX=g++ \
+  MESA_BUILD=/xnu-deps/build/mesa-host/build \
+  MESA_SRC=/xnu-deps/build/mesa-host/mesa-25.0.7
+```
+
+The linked probe is `components/metal/plugin/out/kgsl-mesa/kgsl-probe`. Its `mesa-fb` stage
+compiles the AIR vertex and fragment shaders at runtime, performs two dependent 4×
+framebuffer fetches across seven tiles, and checks the resolved image.
 
 ## Bring-up
 

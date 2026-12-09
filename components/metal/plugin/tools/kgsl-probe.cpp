@@ -35,6 +35,7 @@
 //   gmem-z   compares tiled depth testing and 2x/4x resolves against sysmem
 //   gmem-fb  checks two dependent framebuffer fetches across multiple tiles
 //   sviews   clears and updates stencil across two views starting at depth/stencil slice one
+//   mesa-fb  compiles a per-sample fetch shader and checks two dependent draws and the 4x resolve (MESA=1)
 //   tex      the whole 64x64 quad (six vertices) with tri_tex's FS sampling a 4x4 texture nearest/clamp at tri_color's
 //            varying: every pixel must be one of the 16 texels, and exactly the ten reachable ones must be seen (the FS prefetch and the
 //            texture and sampler state on this GPU)
@@ -50,6 +51,7 @@
 #include <vector>
 
 #include "hakios-metal/command.hpp"
+#include "hakios-metal/compiler.hpp"
 #include "hakios-metal/gpu.hpp"
 #include "hakios-metal/pm4.hpp"
 #include "hakios-metal/render.hpp"
@@ -60,6 +62,8 @@
 #include "../tests/fixtures/tri_fb_fs_air.hpp"
 #include "../tests/fixtures/tri_flat_fs_air.hpp"
 #include "../tests/fixtures/tri_flat_vs_air.hpp"
+#include "../tests/fixtures/tri_flat_vs_bc.hpp"
+#include "../tests/fixtures/tri_fb_fs_bc.hpp"
 #include "../tests/fixtures/tri_tex_fs_air.hpp"
 #include "../tests/fixtures/tri_amp_vs_air.hpp"
 #include "../tests/fixtures/tri_amp_fs_air.hpp"
@@ -978,18 +982,26 @@ bool gmemDepthStage(Gpu& gpu) {
     return ok;
 }
 
-bool gmemFetchStage(Gpu& gpu) {
-    const char* stage = "gmem-fb";
+bool gmemFetchRun(Gpu& gpu, const Program& p, const char* stage) {
     std::string why;
     auto queue = CommandQueue::make(gpu, &why);
     if (!queue) return fail(stage, why);
     TextureDesc desc;
     desc.width = desc.height = 1024;
     desc.usage = kTextureUsageRenderTarget | kTextureUsageRead;
-    auto color = Texture::make(gpu, desc, &why);
-    if (!color) return fail(stage, why);
+    auto output = Texture::make(gpu, desc, &why);
+    if (!output) return fail(stage, why);
     RenderPass pass;
-    pass.color0 = color.get();
+    std::shared_ptr<Texture> color;
+    if (p.samples > 1) {
+        desc.type = TextureType::k2DMultisample;
+        desc.samples = p.samples;
+        color = Texture::make(gpu, desc, &why);
+        if (!color) return fail(stage, why);
+        pass.resolve = output.get();
+        pass.store = StoreAction::kDontCare;
+    }
+    pass.color0 = color ? color.get() : output.get();
     pass.load = LoadAction::kClear;
     pass.clearColor[0] = 0.25;
     pass.clearColor[1] = 0.5;
@@ -998,7 +1010,6 @@ bool gmemFetchStage(Gpu& gpu) {
     Draw draw;
     draw.vertexCount = 6;
     draw.viewport = Viewport{0, 0, double(desc.width), double(desc.height), 0, 1};
-    const Program p{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
     auto cb = queue->commandBuffer();
     cb->setGmem(true);
     if (!cb->draw(p, pass, draw, Bindings{}, Bindings{})) return fail(stage, cb->error());
@@ -1010,7 +1021,7 @@ bool gmemFetchStage(Gpu& gpu) {
     if (cb->counts().gmemPasses != 1 || cb->counts().passes != 1 || cb->counts().tiles < 2) return fail(stage, "expected one multi-tile GMEM pass");
     const uint8_t expected[] = {0xbf, 0x40, 0x80, 0xff};
     for (uint32_t y = 0; y < desc.height; y++) {
-        const auto* row = static_cast<const uint8_t*>(color->contents()) + y * color->bytesPerRow();
+        const auto* row = static_cast<const uint8_t*>(output->contents()) + y * output->bytesPerRow();
         for (uint32_t x = 0; x < desc.width; x++) {
             const uint8_t* pixel = row + 4 * x;
             if (memcmp(pixel, expected, 4) != 0) {
@@ -1020,8 +1031,27 @@ bool gmemFetchStage(Gpu& gpu) {
             }
         }
     }
-    printf("%-8s ok two dependent fetches across %u tiles\n", stage, cb->counts().tiles);
+    printf("%-8s ok two dependent fetches at %ux across %u tiles\n", stage, p.samples, cb->counts().tiles);
     return true;
+}
+
+bool gmemFetchStage(Gpu& gpu) {
+    const Program p{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+    return gmemFetchRun(gpu, p, "gmem-fb");
+}
+
+bool mesaFetchStage(Gpu& gpu) {
+    const char* stage = "mesa-fb";
+    if (!hasCompiler()) return fail(stage, "build the probe with MESA=1");
+    std::string why;
+    std::shared_ptr<CompiledStage> vs = compileStage(kernels::tri_flat_vs_bc, kernels::tri_flat_vs_bc_size, &why);
+    if (!vs) return fail(stage, why);
+    std::shared_ptr<CompiledStage> fs = compileStage(kernels::tri_fb_fs_bc, kernels::tri_fb_fs_bc_size, &why, {}, 0, nullptr, 4);
+    if (!fs) return fail(stage, why);
+    auto linked = linkProgram(vs, fs, PixelFormat::kRGBA8Unorm, &why);
+    if (!linked) return fail(stage, why);
+    linked->program.samples = 4;
+    return gmemFetchRun(gpu, linked->program, stage);
 }
 
 bool texStage(Gpu& gpu) {
@@ -1103,6 +1133,15 @@ bool texStage(Gpu& gpu) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef HAKIOS_METAL_MESA
+    // Mesa's ir3 disk cache discovers its build ID through dladdr, which fails in the static Android probe.
+    const char* ir3Debug = getenv("IR3_SHADER_DEBUG");
+    const std::string debugFlags = ir3Debug && *ir3Debug ? std::string(ir3Debug) + ",nocache" : "nocache";
+    if (setenv("IR3_SHADER_DEBUG", debugFlags.c_str(), 1) != 0) {
+        fprintf(stderr, "kgsl-probe: could not disable Mesa's disk cache\n");
+        return 2;
+    }
+#endif
     std::string why;
     auto t = openKgslGpu(&why);
     if (!t) {
@@ -1110,13 +1149,23 @@ int main(int argc, char** argv) {
         return 2;
     }
     Gpu gpu(std::move(t));
-    struct Stage { const char* name; bool (*fn)(Gpu&); };
-    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage}, {"views", viewsStage}, {"amp", ampStage}, {"ampfs", ampFsStage}, {"zviews", zViewsStage}, {"gmem", gmemStage}, {"binning", binningStage}, {"gmem-z", gmemDepthStage}, {"gmem-fb", gmemFetchStage}, {"sviews", stencilViewsStage}};
+    struct Stage { const char* name; bool (*fn)(Gpu&); bool needsCompiler = false; };
+    const Stage stages[] = {
+        {"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId},
+        {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage},
+        {"views", viewsStage}, {"amp", ampStage}, {"ampfs", ampFsStage}, {"zviews", zViewsStage},
+        {"gmem", gmemStage}, {"binning", binningStage}, {"gmem-z", gmemDepthStage}, {"gmem-fb", gmemFetchStage},
+        {"sviews", stencilViewsStage}, {"mesa-fb", mesaFetchStage, true},
+    };
     std::vector<const Stage*> chosen;
     for (int i = 1; i < argc; i++) {
         for (const Stage& s : stages) if (!strcmp(argv[i], s.name)) chosen.push_back(&s);
     }
-    if (chosen.empty()) for (const Stage& s : stages) chosen.push_back(&s);
+    if (chosen.empty()) {
+        for (const Stage& s : stages) {
+            if (!s.needsCompiler || hasCompiler()) chosen.push_back(&s);
+        }
+    }
     signal(SIGALRM, watchdog);
     int failed = 0;
     for (const Stage* s : chosen) {
