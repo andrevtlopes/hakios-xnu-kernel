@@ -153,6 +153,7 @@ define <4 x float> @tri_shadow_fs(<4 x float> %pos, ptr addrspace(2) %ref, ptr a
     },
     /* .prefetchEndOfQuad = */ 0,
     /* .pad3 = */ {0, 0, 0},
+    /* .viewIdRegid = */ 0xfc,
 };
 
 // The listing (ir3_shader_disasm):

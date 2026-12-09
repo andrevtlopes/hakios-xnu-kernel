@@ -123,6 +123,7 @@ define void @null_fs() local_unnamed_addr {
     },
     /* .prefetchEndOfQuad = */ 0,
     /* .pad3 = */ {0, 0, 0},
+    /* .viewIdRegid = */ 0xfc,
 };
 
 // The listing (ir3_shader_disasm):

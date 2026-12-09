@@ -133,6 +133,7 @@ define <{ <4 x float> }> @tri_olddb_vs(i32 %vid, ptr addrspace(1) %at) local_unn
     },
     /* .prefetchEndOfQuad = */ 0,
     /* .pad3 = */ {0, 0, 0},
+    /* .viewIdRegid = */ 0xfc,
 };
 
 // The listing (ir3_shader_disasm):

@@ -1475,6 +1475,7 @@ bool fillStage(Translation& t, const OutputClasses& oc, Stage& s, std::string* w
                                         uint8_t(p.bindless ? 1 : 0)};
     }
     s.prefetchEndOfQuad = v->prefetch_end_of_quad;
+    s.viewIdRegid = ir3_find_sysval_regid(v, SYSTEM_VALUE_VIEW_INDEX);
     return true;
 }
 

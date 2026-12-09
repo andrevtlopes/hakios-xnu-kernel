@@ -151,6 +151,7 @@ define <{ <4 x float>, <4 x float> }> @tri_attr_vs(<2 x float> %pos, <4 x float>
     },
     /* .prefetchEndOfQuad = */ 0,
     /* .pad3 = */ {0, 0, 0},
+    /* .viewIdRegid = */ 0xfc,
 };
 
 // The listing (ir3_shader_disasm):

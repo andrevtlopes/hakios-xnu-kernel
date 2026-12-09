@@ -153,6 +153,7 @@ define <4 x float> @tri_hc_fs(<4 x float> %color, ptr addrspace(2) %s) local_unn
     },
     /* .prefetchEndOfQuad = */ 0,
     /* .pad3 = */ {0, 0, 0},
+    /* .viewIdRegid = */ 0xfc,
 };
 
 // The listing (ir3_shader_disasm):

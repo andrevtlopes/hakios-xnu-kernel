@@ -20,6 +20,8 @@
 //   views    hardware multiview: a pass over both layers of a 64x64x2 RGBA8 2D array cleared green, tri_color drawn
 //            with 2 views (Draw::views): both layers must hold the triangle, pixel for pixel the same; then a 1-view draw
 //            in a fresh 2-layer pass must leave layer 1 green
+//   amp      the view index in the VS: tri_amp_vs ([[amplification_id]]: red for view 0, blue for view 1) with 2 views
+//            into a 2-layer target cleared green: every drawn pixel of layer 0 red, of layer 1 blue
 //   tex      the whole 64x64 quad (six vertices) with tri_tex's FS sampling a 4x4 texture nearest/clamp at tri_color's
 //            varying: every pixel must be one of the 16 texels, and exactly the ten reachable ones must be seen (the FS prefetch and the
 //            texture and sampler state on this GPU)
@@ -43,6 +45,7 @@
 #include "../tests/fixtures/tri_color_fs_air.hpp"
 #include "../tests/fixtures/tri_color_vs_air.hpp"
 #include "../tests/fixtures/tri_tex_fs_air.hpp"
+#include "../tests/fixtures/tri_amp_vs_air.hpp"
 
 using namespace hakios::metal;
 
@@ -500,6 +503,80 @@ bool viewsStage(Gpu& gpu) {
     return true;
 }
 
+bool ampStage(Gpu& gpu) {
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    if (!queue) return fail("amp", "no queue: " + why);
+    TextureDesc d;
+    d.type = TextureType::k2DArray;
+    d.width = 64;
+    d.height = 64;
+    d.depth = 2;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto t = Texture::make(gpu, d, &why);
+    if (!t) return fail("amp", "no 2D array: " + why);
+    memset(t->contents(), 0xa5, t->buffer()->length());
+    const Program program{kernels::tri_amp_vs_air, kernels::tri_color_fs_air, Linkage{}, "tri_amp"};
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.layers = 2;
+    pass.load = LoadAction::kClear;
+    pass.clearColor[1] = 1.0;
+    pass.clearColor[3] = 1.0;
+    Draw draw;
+    draw.vertexCount = 3;
+    draw.views = 2;
+    draw.viewport = Viewport{0, 0, 64, 64, 0, 1};
+    auto cb = queue->commandBuffer();
+    if (!cb->draw(program, pass, draw, Bindings{}, Bindings{})) return fail("amp", "refused: " + cb->error());
+    cb->commit();
+    cb->waitUntilCompleted();
+    if (cb->status() != CommandBuffer::kCompleted) return fail("amp", "status " + std::to_string(int(cb->status())) + ": " + cb->error());
+    const uint8_t green[4] = {0x00, 0xff, 0x00, 0xff}, want[2][4] = {{0xff, 0x00, 0x00, 0xff}, {0x00, 0x00, 0xff, 0xff}};
+    uint32_t drawn[2] = {};
+    for (uint32_t layer = 0; layer < 2; layer++) {
+        for (uint32_t y = 0; y < 64; y++) {
+            for (uint32_t x = 0; x < 64; x++) {
+                const uint8_t* p = static_cast<const uint8_t*>(t->contents()) + layer * t->sliceBytes() + y * t->bytesPerRow() + x * 4;
+                if (memcmp(p, green, 4) == 0) continue;
+                drawn[layer]++;
+                if (memcmp(p, want[layer], 4) != 0) {
+                    char m[160];
+                    snprintf(m, sizeof m, "layer %u pixel (%u,%u) is %02x%02x%02x%02x, not %02x%02x%02x%02x", layer, x, y, p[0], p[1], p[2], p[3],
+                             want[layer][0], want[layer][1], want[layer][2], want[layer][3]);
+                    return fail("amp", m);
+                }
+            }
+        }
+    }
+    if (drawn[0] == 0 || drawn[1] == 0) return fail("amp", "a layer holds no triangle: " + std::to_string(drawn[0]) + " and " + std::to_string(drawn[1]));
+    // one view: the VS still reads its view register, which must hold 0 (red) with multiview off
+    {
+        Draw one = draw;
+        one.views = 1;
+        memset(t->contents(), 0xa5, t->buffer()->length());
+        auto cb1 = queue->commandBuffer();
+        if (!cb1->draw(program, pass, one, Bindings{}, Bindings{})) return fail("amp", "1 view refused: " + cb1->error());
+        cb1->commit();
+        cb1->waitUntilCompleted();
+        if (cb1->status() != CommandBuffer::kCompleted) return fail("amp", "1 view: status " + std::to_string(int(cb1->status())) + ": " + cb1->error());
+        uint32_t red = 0, other = 0;
+        for (uint32_t y = 0; y < 64; y++) {
+            for (uint32_t x = 0; x < 64; x++) {
+                const uint8_t* p = static_cast<const uint8_t*>(t->contents()) + y * t->bytesPerRow() + x * 4;
+                if (memcmp(p, green, 4) == 0) continue;
+                if (memcmp(p, want[0], 4) == 0) red++; else other++;
+            }
+        }
+        if (red == 0 || other != 0) {
+            return fail("amp", "1 view: " + std::to_string(red) + " red pixels and " + std::to_string(other) + " others in layer 0 (the view register is not 0)");
+        }
+    }
+    printf("amp      ok [[amplification_id]] in the VS: layer 0's %u pixels red, layer 1's %u blue, gen %u stream, %.3f ms on the GPU\n", drawn[0],
+           drawn[1], gpu.generation(), cb->gpuNanoseconds() / 1e6);
+    return true;
+}
+
 bool texStage(Gpu& gpu) {
     std::string why;
     auto queue = CommandQueue::make(gpu, &why);
@@ -587,7 +664,7 @@ int main(int argc, char** argv) {
     }
     Gpu gpu(std::move(t));
     struct Stage { const char* name; bool (*fn)(Gpu&); };
-    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage}, {"views", viewsStage}};
+    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage}, {"views", viewsStage}, {"amp", ampStage}};
     std::vector<const Stage*> chosen;
     for (int i = 1; i < argc; i++) {
         for (const Stage& s : stages) if (!strcmp(argv[i], s.name)) chosen.push_back(&s);

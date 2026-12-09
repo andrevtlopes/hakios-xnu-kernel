@@ -149,6 +149,7 @@ define <4 x float> @tri_upos_vs(ptr addrspace(2) %pos, i32 %vid) local_unnamed_a
     },
     /* .prefetchEndOfQuad = */ 0,
     /* .pad3 = */ {0, 0, 0},
+    /* .viewIdRegid = */ 0xfc,
 };
 
 // The listing (ir3_shader_disasm):

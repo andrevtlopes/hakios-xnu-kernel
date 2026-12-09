@@ -69,7 +69,7 @@ SPDX-License-Identifier: MIT
  #include <fcntl.h>
  #include <getopt.h>
  #include <stdint.h>
-@@ -35,19 +37,926 @@
+@@ -35,19 +37,927 @@
  #include "compiler/spirv/nir_spirv.h"
  #include "compiler/spirv/spirv_info.h"
  #include "compiler/air/nir_air.h"
@@ -891,6 +891,7 @@ SPDX-License-Identifier: MIT
 +   fputs("    },\n", out);
 +   fprintf(out, "    /* .prefetchEndOfQuad = */ %u,\n", v->prefetch_end_of_quad);
 +   fputs("    /* .pad3 = */ {0, 0, 0},\n", out);
++   fprintf(out, "    /* .viewIdRegid = */ 0x%02x,\n", ir3_find_sysval_regid(v, SYSTEM_VALUE_VIEW_INDEX));
 +}
 +
 +static void

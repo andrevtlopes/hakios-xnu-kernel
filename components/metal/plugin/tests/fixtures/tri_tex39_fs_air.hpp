@@ -169,6 +169,7 @@ define <4 x float> @tri_tex39_fs(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr a
     },
     /* .prefetchEndOfQuad = */ 1,
     /* .pad3 = */ {0, 0, 0},
+    /* .viewIdRegid = */ 0xfc,
 };
 
 // The listing (ir3_shader_disasm):

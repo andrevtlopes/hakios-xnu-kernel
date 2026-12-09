@@ -2166,20 +2166,23 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (o.vfd) {
         // multiview (Draw::views): ENABLE, DISABLEMULTIPOS (one position, the VS run once per view) and VIEWS, as
         // tu6_emit_vs writes them for a view mask of VIEWS bits; the A7XX VPC copy and the view masks beside them
-        const uint32_t stereo = draw.views > 1 ? A6XX_PC_MULTIVIEW_CNTL_ENABLE | A6XX_PC_MULTIVIEW_CNTL_DISABLEMULTIPOS |
+        // (a VS that reads its view with one view: multiview on for that one view, since with it off the view register
+        // holds no 0 -- the Quest's 740 left the VS a non-zero view there; turnip instead compiles the read to 0)
+        const bool multiview = draw.views > 1 || vs.viewIdRegid != kRegidNone;
+        const uint32_t stereo = multiview ? A6XX_PC_MULTIVIEW_CNTL_ENABLE | A6XX_PC_MULTIVIEW_CNTL_DISABLEMULTIPOS |
                                                      ((draw.views << A6XX_PC_MULTIVIEW_CNTL_VIEWS__SHIFT) & A6XX_PC_MULTIVIEW_CNTL_VIEWS__MASK)
                                                : 0u;
         const uint32_t viewMask = (1u << draw.views) - 1;
         reg(stream, REG_A6XX_PC_MULTIVIEW_CNTL, stereo);
         reg(stream, REG_A6XX_VFD_MULTIVIEW_CNTL, stereo);
         if (a7) {
-            if (draw.views > 1) reg(stream, a7xx::REG_PC_STEREO_RENDERING_VIEWMASK, viewMask);
+            if (multiview) reg(stream, a7xx::REG_PC_STEREO_RENDERING_VIEWMASK, viewMask);
             reg(stream, a7xx::REG_VPC_STEREO_RENDERING_CNTL, stereo);
             reg(stream, a7xx::REG_VPC_STEREO_RENDERING_VIEWMASK, viewMask);
         }
         regs(stream, REG_A6XX_VFD_CONTROL_0,
              {A6XX_VFD_CONTROL_0_FETCH_CNT(fetch.count) | A6XX_VFD_CONTROL_0_DECODE_CNT(fetch.count),
-              vfdControl1(vs.vertexIdRegid, vs.instanceIdRegid, kRegidNone, kRegidNone), vfdControl2None(), vfdControl3None(), vfdControl4None(),
+              vfdControl1(vs.vertexIdRegid, vs.instanceIdRegid, kRegidNone, vs.viewIdRegid), vfdControl2None(), vfdControl3None(), vfdControl4None(),
               vfdControl5None(), 0});
         if (fetch.count != 0) {
             std::vector<uint32_t> dec, dst;
@@ -2824,7 +2827,9 @@ bool gmemDrawOk(const Program& program, const RenderPass& pass, const Draw& draw
         }
     }
     if (draw.visibilityMode != 0) return refuse(why, "a visibility result: the tiles would count each sample once a tile");
-    if (pass.layers != 1 || draw.views != 1) return refuse(why, "a layered pass or an amplified draw: its bins are not planned per layer");
+    if (pass.layers != 1 || draw.views != 1 || program.vs.viewIdRegid != kRegidNone) {
+        return refuse(why, "a layered pass, an amplified draw or a VS reading its view: multiview in the tiles is not measured");
+    }
     for (const Bindings* b : {&vsBindings, &fsBindings}) {
         for (const Texture* t : b->textures) {
             // (a draw sampling what the pass draws into reads memory, which in GMEM holds the target as it was before the pass)

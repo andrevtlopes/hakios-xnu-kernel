@@ -1716,6 +1716,7 @@ enum air_sysval {
    AIR_SV_THREADS_PER_TG, AIR_SV_TGS_PER_GRID, AIR_SV_THREAD_INDEX_TG,
    AIR_SV_THREADS_PER_GRID, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
    AIR_SV_SIMDS_PER_TG, AIR_SV_POSITION_IN_PATCH, AIR_SV_PATCH_ID,
+   AIR_SV_AMPLIFICATION_ID,
 };
 
 static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
@@ -1746,12 +1747,19 @@ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
     * (barycentric for a triangle, (u, v) for a quad) and which patch */
    { "air.position_in_patch", AIR_SV_POSITION_IN_PATCH },
    { "air.patch_id", AIR_SV_PATCH_ID },
+   /* [[amplification_id]]: which of the draw's views (-setVertexAmplificationCount:)
+    * this vertex invocation is for -- the view index of the hardware's
+    * multiview, which runs the VS once per view (DISABLEMULTIPOS) and hands
+    * it the view in a register (VFD_CONTROL_1.REGID4VIEWID); visionOS's
+    * compositor (wakeboardd) picks each eye's matrices by it */
+   { "air.amplification_id", AIR_SV_AMPLIFICATION_ID },
 };
 
 static nir_def *
 load_sysval(struct air_ctx *c, enum air_sysval sv)
 {
    switch (sv) {
+   case AIR_SV_AMPLIFICATION_ID: return nir_load_view_index(&c->b);
    case AIR_SV_VERTEX_ID: return nir_load_vertex_id(&c->b);
    /* Metal's instance id counts from the base instance, GL's does not */
    case AIR_SV_INSTANCE_ID:

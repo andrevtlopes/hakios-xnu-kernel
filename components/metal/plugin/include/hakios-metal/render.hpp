@@ -124,6 +124,9 @@ struct Stage {
     SamplerPrefetch prefetch[kMaxSamplerPrefetch];
     uint8_t prefetchEndOfQuad;          // SP_FS_PREFETCH_CNTL.ENDOFQUAD: the prefetch is the last use of helper invocations
     uint8_t pad3[3];
+
+    // --- a vertex stage, again ---
+    uint32_t viewIdRegid;     // SYSTEM_VALUE_VIEW_INDEX ([[amplification_id]]) -> VFD_CONTROL_1.REGID4VIEWID; kRegidNone when unread
 };
 
 // --- the link of a VS with an FS, as ir3_link_shaders computes it (ir3_shader.h) -----------------------------------------

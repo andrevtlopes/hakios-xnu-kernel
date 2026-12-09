@@ -26,6 +26,7 @@
 #include "fixtures/tri_attr_vs_air.hpp"
 #include "fixtures/tri_cflat_fs_air.hpp"
 #include "fixtures/tri_tex_fs_air.hpp"
+#include "fixtures/tri_amp_vs_air.hpp"
 #include "fixtures/tri_null_fs_air.hpp"
 #include "fixtures/tri_mrt_fs_air.hpp"
 #include "fixtures/tri_fb_fs_air.hpp"
@@ -87,7 +88,7 @@ Stage emptyStage(uint8_t kind, const Kernel& k) {
     Stage s{};
     s.k = k;
     s.kind = kind;
-    s.vertexIdRegid = s.instanceIdRegid = s.positionRegid = s.pointSizeRegid = a6xx::kRegidNone;
+    s.vertexIdRegid = s.instanceIdRegid = s.positionRegid = s.pointSizeRegid = s.viewIdRegid = a6xx::kRegidNone;
     s.fragCoordRegid = s.faceRegid = s.sampleIdRegid = s.sampleMaskInRegid = a6xx::kRegidNone;
     for (uint32_t& ij : s.ijRegid) ij = a6xx::kRegidNone;
     for (uint32_t& c : s.colorRegid) c = a6xx::kRegidNone;
@@ -7474,4 +7475,41 @@ TEST(a_layered_clear_fills_every_layer) {
     const auto* b = static_cast<const uint8_t*>(t->contents());
     for (uint64_t i = 0; i < 2 * t->sliceBytes(); i += 4) all = all && memcmp(b + i, want, 4) == 0;
     CHECK(all);
+}
+
+// [[amplification_id]] (tri_amp_vs): the VS's view register named in VFD_CONTROL_1.REGID4VIEWID, and multiview on even
+// for one view -- with it off the 740 leaves no 0 in that register (kgsl-probe's amp stage)
+TEST(a_vs_reading_its_view_gets_the_view_register_and_multiview_even_for_one_view) {
+    using namespace a6xx;
+    const Program amp{kernels::tri_amp_vs_air, kernels::tri_color_fs_air, Linkage{}, "tri_amp"};
+    CHECK(amp.vs.viewIdRegid != kRegidNone);
+    for (uint32_t views : {1u, 2u}) {
+        Rig r(0x43050b00);
+        auto t = arrayTarget(r, 2);
+        RenderPass pass;
+        pass.color0 = t.get();
+        pass.layers = 2;
+        Draw d = wholeDraw();
+        d.views = views;
+        render::Options o;
+        o.gen = 7;
+        Encoded e(r, amp, pass, d, o);
+        CHECK(e.ok);
+        if (!e.ok) std::printf("       %s\n", e.error.c_str());
+        CHECK_EQ((e.reg(REG_A6XX_VFD_CONTROL_1) & A6XX_VFD_CONTROL_1_REGID4VIEWID__MASK) >> A6XX_VFD_CONTROL_1_REGID4VIEWID__SHIFT, amp.vs.viewIdRegid);
+        const uint32_t stereo = A6XX_PC_MULTIVIEW_CNTL_ENABLE | A6XX_PC_MULTIVIEW_CNTL_DISABLEMULTIPOS | (views << A6XX_PC_MULTIVIEW_CNTL_VIEWS__SHIFT);
+        CHECK_EQ(e.reg(REG_A6XX_PC_MULTIVIEW_CNTL), stereo);
+        CHECK_EQ(e.reg(a7xx::REG_VPC_STEREO_RENDERING_CNTL), stereo);
+    }
+    // a VS that does not read it: REGID4VIEWID none, multiview off for one view
+    Rig r(0x43050b00);
+    auto t = target(r);
+    RenderPass pass;
+    pass.color0 = t.get();
+    render::Options o;
+    o.gen = 7;
+    Encoded e(r, colorProgram(), pass, wholeDraw(), o);
+    CHECK(e.ok);
+    CHECK_EQ((e.reg(REG_A6XX_VFD_CONTROL_1) & A6XX_VFD_CONTROL_1_REGID4VIEWID__MASK) >> A6XX_VFD_CONTROL_1_REGID4VIEWID__SHIFT, kRegidNone);
+    CHECK_EQ(e.reg(REG_A6XX_PC_MULTIVIEW_CNTL), 0u);
 }

@@ -75,6 +75,7 @@ The driver runs on the Quest 3 as a plain Android program, through `src/kgsl_tra
 | blend | two draws of `tri_color` with One/One blending in one pass over a 0x40 grey clear, the second joining the pass (load, not clear) | every channel 0x40 + 2 x an unblended reference, within 2; 0.44 ms on the GPU |
 | tex | the whole quad with `tri_tex`'s FS sampling a 4x4 texture nearest/clamp at the varying (the FS prefetch, texture and sampler state) | every pixel a texel, exactly the ten reachable texels; 0.41 ms on the GPU |
 | views | hardware multiview: `tri_color` with `Draw::views` 2 into a 2-layer `RenderPass::layers` 2D array cleared green; then 1 view | both layers hold the same 2016-pixel triangle; with 1 view layer 1 stays green; 0.33 ms on the GPU |
+| amp | `tri_amp_vs` reads `[[amplification_id]]` (red for view 0, blue otherwise), 2 views into 2 layers; then 1 view | layer 0's triangle red and layer 1's blue; with 1 view red (view 0); 0.32 ms on the GPU |
 
 The A7xx compute stream is computerator's A7XX path (`include/hakios-metal/a7xx.hpp`, `compute::Options::gen`): the
 moved registers, `SP_CS_WGE_CNTL` and `SP_CS_WIE_CNTL_0/1` in place of the HLSQ pair, `SP_CS_NDRANGE_7`, the A7XX cache
@@ -114,9 +115,18 @@ ENABLE, DISABLEMULTIPOS (the VS once per view) and VIEWS, the view masks, `GRAS_
 RENDERTARGETINDEXINCR (the view added to the layer; without it every view lands in layer 0), `GRAS_MAX_LAYER_INDEX`
 layers - 1 and `RB_MRT_ARRAY_PITCH` the slice size; a Clear fills every layer. Sysmem only, colour attachment 0 alone.
 
-Next: the VS's view index (`air.amplification_id` to `nir_load_view_index`, `VFD_CONTROL_1.REGID4VIEWID` from the
-compiled VS, `VPC_PS_CNTL.VIEWIDLOC` for an FS that reads it), so each eye's VS can pick its own matrices; then GMEM on
-A7XX.
+The VS's view index: the AIR front end turns `air.amplification_id` into `nir_load_view_index`, which ir3 makes a
+system-value register of the VS; `Stage::viewIdRegid` (the fixture writer and the runtime compiler both fill it) goes
+into `VFD_CONTROL_1.REGID4VIEWID`. With multiview off the 740 leaves no 0 in that register (the probe saw it), so a VS
+that reads its view turns multiview on even for one view (VIEWS 1). An FS reading the view (`VPC_PS_CNTL.VIEWIDLOC`)
+is not done yet.
+
+Fixtures are made again with the host Mesa (`tools/mk-mesa-host.sh`, Linux): here inside the `mesa-sid-build` image
+plus `python3-venv`/`python3-packaging`, with `XNUDEPS` the repository's `build/xnu-deps`, and one fixture at a time
+(`make tests/fixtures/NAME_air.hpp MESA_BUILD=... MESA_SRC=... LLVM_AS=llvm-as-22`); this build reproduces the committed
+`tri_color_vs_air.hpp` word for word.
+
+Next: GMEM on A7XX; an FS that reads the view; depth in a layered pass.
 
 ## Bring-up
 

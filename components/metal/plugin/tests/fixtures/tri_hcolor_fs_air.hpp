@@ -128,6 +128,7 @@ define <4 x half> @tri_hcolor_fs(<4 x half> %color) local_unnamed_addr {
     },
     /* .prefetchEndOfQuad = */ 0,
     /* .pad3 = */ {0, 0, 0},
+    /* .viewIdRegid = */ 0xfc,
 };
 
 // The listing (ir3_shader_disasm):
