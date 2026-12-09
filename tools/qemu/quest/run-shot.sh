@@ -2,6 +2,7 @@
 # Run the native test on the Quest. The guest emits FRAMEPIX lines in quest.serial
 # after verifying the GPU copy and submitting the scanout and flush requests.
 # RUN_DIR overrides the directory containing the loader, payload and QEMU modules.
+# CAPTURE=1 requires the patched EGL module and writes display.ppm from QEMU.
 # Out: quest.serial, quest.err, quest.trace, kgsl.samples.
 set -eu
 cd "${RUN_DIR:-/data/local/tmp/hakios-virgl-hw}"
@@ -13,6 +14,10 @@ export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink VK_ICD_FILENAMES=$ba
 mkdir -p esp/EFI/BOOT cache
 cp loader.efi esp/EFI/BOOT/BOOTAA64.EFI
 rm -f vars.fd quest.serial quest.err quest.trace; truncate -s 64M vars.fd
+if [ "${CAPTURE:-0}" = 1 ]; then
+  rm -f display.ppm
+  export HAKIOS_EGL_CAPTURE="$PWD/display.ppm"
+fi
 "$base/lib/ld-linux-aarch64.so.1" --library-path "$PWD/lib:$base/lib:$base/turnip/vk" "$base/qemu-system-aarch64" \
   -L "$base/share" -M virt,gic-version=3 -cpu cortex-a710 -smp 1 -m 3G -accel tcg,tb-size=256 \
   -drive "if=pflash,format=raw,readonly=on,file=$base/edk2-aarch64-code.fd" -drive if=pflash,format=raw,file=vars.fd \
@@ -40,5 +45,9 @@ while kill -0 $qpid 2>/dev/null && [ "$(date +%s)" -lt "$end" ]; do
 done
 if ! grep -q 'native context scanout passed (' quest.serial 2>/dev/null; then
   echo 'Native scanout did not pass. Check quest.serial and quest.err.' >&2
+  exit 1
+fi
+if [ "${CAPTURE:-0}" = 1 ] && [ ! -s display.ppm ]; then
+  echo 'QEMU did not capture the DMA-BUF scanout. Check quest.err.' >&2
   exit 1
 fi

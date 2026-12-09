@@ -1,0 +1,149 @@
+diff --git a/ui/egl-headless.c b/ui/egl-headless.c
+index ba27efc..2519e6e 100644
+--- a/ui/egl-headless.c
++++ b/ui/egl-headless.c
+@@ -16,11 +16,13 @@ typedef struct egl_dpy {
+     egl_fb cursor_fb;
+     egl_fb blit_fb;
+     bool y_0_top;
++    bool capture_dmabuf;
+     uint32_t pos_x;
+     uint32_t pos_y;
+ } egl_dpy;
+ 
+ static GPtrArray *egl_dpys;
++static bool capture_done;
+ 
+ /* ------------------------------------------------------------------ */
+ 
+@@ -52,6 +54,7 @@ static void egl_scanout_disable(DisplayChangeListener *dcl)
+ {
+     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+ 
++    edpy->capture_dmabuf = false;
+     egl_fb_destroy(&edpy->guest_fb);
+     egl_fb_destroy(&edpy->blit_fb);
+ }
+@@ -67,6 +70,7 @@ static void egl_scanout_texture(DisplayChangeListener *dcl,
+ {
+     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+ 
++    edpy->capture_dmabuf = false;
+     edpy->y_0_top = backing_y_0_top;
+ 
+     /* source framebuffer */
+@@ -86,8 +90,10 @@ static void egl_scanout_texture(DisplayChangeListener *dcl,
+ static void egl_scanout_dmabuf(DisplayChangeListener *dcl,
+                                QemuDmaBuf *dmabuf)
+ {
++    egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+     uint32_t width, height, texture;
+ 
++    edpy->capture_dmabuf = false;
+     egl_dmabuf_import_texture(dmabuf);
+     texture = qemu_dmabuf_get_texture(dmabuf);
+     if (!texture) {
+@@ -99,6 +105,12 @@ static void egl_scanout_dmabuf(DisplayChangeListener *dcl,
+ 
+     egl_scanout_texture(dcl, texture, false, width, height, 0, 0,
+                         width, height, NULL);
++    /* The Quest probe uses a full, uncropped buffer on the first console. */
++    edpy->capture_dmabuf = qemu_console_get_index(dcl->con) == 0 &&
++                          !qemu_dmabuf_get_x(dmabuf) &&
++                          !qemu_dmabuf_get_y(dmabuf) &&
++                          width == qemu_dmabuf_get_backing_width(dmabuf) &&
++                          height == qemu_dmabuf_get_backing_height(dmabuf);
+ }
+ 
+ static void egl_cursor_dmabuf(DisplayChangeListener *dcl,
+@@ -140,16 +152,71 @@ static void egl_cursor_position(DisplayChangeListener *dcl,
+     edpy->pos_y = pos_y;
+ }
+ 
++/* Read the same GL target as the software display update, without requiring a
++ * console surface. This opt-in diagnostic writes the first full DMA-BUF flush. */
++static void egl_capture_ppm(egl_dpy *edpy, const char *path)
++{
++    int width = edpy->blit_fb.width, height = edpy->blit_fb.height;
++    g_autoptr(GError) error = NULL;
++    g_autofree char *header = NULL;
++    g_autofree uint8_t *pixels = NULL;
++    g_autofree uint8_t *ppm = NULL;
++    size_t count, header_len;
++    GLint row_length;
++    GLenum status;
++
++    if (width <= 0 || height <= 0 || width > 4096 || height > 4096) {
++        error_report("DMA-BUF capture: unsupported dimensions %dx%d", width, height);
++        return;
++    }
++    count = (size_t)width * height;
++    header = g_strdup_printf("P6\n%d %d\n255\n", width, height);
++    header_len = strlen(header);
++    pixels = g_malloc_n(count, 4);
++    ppm = g_malloc(header_len + count * 3);
++    memcpy(ppm, header, header_len);
++
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, edpy->blit_fb.framebuffer);
++    glReadBuffer(GL_COLOR_ATTACHMENT0);
++    if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++        error_report("DMA-BUF capture: incomplete GL framebuffer");
++        return;
++    }
++    glGetIntegerv(GL_PACK_ROW_LENGTH, &row_length);
++    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
++    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
++    status = glGetError();
++    glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
++    if (status != GL_NO_ERROR) {
++        error_report("DMA-BUF capture: GL readback failed (0x%x)", status);
++        return;
++    }
++    for (size_t i = 0; i < count; i++) {
++        memcpy(ppm + header_len + i * 3, pixels + i * 4, 3);
++    }
++    if (!g_file_set_contents(path, (const char *)ppm, header_len + count * 3, &error)) {
++        error_report("DMA-BUF capture: %s", error->message);
++        return;
++    }
++    capture_done = true;
++}
++
+ static void egl_scanout_flush(DisplayChangeListener *dcl,
+                               uint32_t x, uint32_t y,
+                               uint32_t w, uint32_t h)
+ {
+     egl_dpy *edpy = container_of(dcl, egl_dpy, dcl);
+ 
+-    if (!edpy->guest_fb.texture || !edpy->ds) {
++    const char *capture_path = NULL;
++
++    if (edpy->capture_dmabuf && !capture_done && !x && !y &&
++        w == edpy->blit_fb.width && h == edpy->blit_fb.height) {
++        capture_path = g_getenv("HAKIOS_EGL_CAPTURE");
++    }
++
++    if (!edpy->guest_fb.texture || (!edpy->ds && !capture_path)) {
+         return;
+     }
+-    assert(surface_format(edpy->ds) == PIXMAN_x8r8g8b8);
+ 
+     if (edpy->cursor_fb.texture) {
+         /* have cursor -> render using textures */
+@@ -163,8 +230,14 @@ static void egl_scanout_flush(DisplayChangeListener *dcl,
+         egl_fb_blit(&edpy->blit_fb, &edpy->guest_fb, edpy->y_0_top);
+     }
+ 
+-    egl_fb_read(edpy->ds, &edpy->blit_fb);
+-    qemu_console_update(edpy->dcl.con, x, y, w, h);
++    if (capture_path && *capture_path) {
++        egl_capture_ppm(edpy, capture_path);
++    }
++    if (edpy->ds) {
++        assert(surface_format(edpy->ds) == PIXMAN_x8r8g8b8);
++        egl_fb_read(edpy->ds, &edpy->blit_fb);
++        qemu_console_update(edpy->dcl.con, x, y, w, h);
++    }
+ }
+ 
+ static const DisplayChangeListenerOps egl_ops = {

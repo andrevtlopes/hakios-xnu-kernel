@@ -83,6 +83,18 @@ This image comes from the GPU destination buffer mapped into the guest. QEMU's `
 looks for a software console surface and returns `no surface` for this DMA-BUF scanout. The
 trace and guest response establish that QEMU accepted the blob and flush requests.
 
+To capture from QEMU itself, apply `tools/qemu/quest/qemu-egl-dmabuf-capture.patch` to the same
+QEMU 11.1.4 tree. The patched `ui-egl-headless.so` reads the EGL framebuffer on the first full
+DMA-BUF flush on console 0. Build it against the deployed QEMU configuration. For the Debian
+binary used here, keep the module stamp below and enable both GTK and SDL when configuring the
+build. Those options determine the numeric display type registered by the module, even though
+the Quest uses the headless display. In the builder, install `libgtk-3-dev` and `libsdl2-dev`,
+configure with `-Dgtk=enabled -Dsdl=enabled`, and run `ninja ui-egl-headless.so`.
+
+Put the rebuilt module in `modules/` in a separate Quest run directory. Run `run-shot.sh` with
+`CAPTURE=1` and `RUN_DIR` set to that directory, then pull `display.ppm` and `quest.serial`.
+`cmp display.ppm frame.ppm` compares the QEMU readback with the independently decoded guest frame.
+
 Stock QEMU 11.1.4 cannot do this over mmio, for two reasons, both patched in
 `tools/qemu/quest/qemu-virtio-gpu-gl-hostmem.patch` (apply it to a v11.1.4 tree, build only the one module,
 and replace Debian's `hw-display-virtio-gpu-gl.so` with it, keeping the Debian file as `.so.debian`):
@@ -95,7 +107,8 @@ and replace Debian's `hw-display-virtio-gpu-gl.so` with it, keeping the Debian f
   renaming the string in the binary does not work). The patch forces `CONFIG_STAMP` to Debian's value
   (`_bebe840ec12f26ff79e0b96b79237b4a01a65072`, from the Debian module's exported symbol) in `meson.build`.
 
-The module builds in the `mesa-sid-build` container image, which has the toolchain but not QEMU's libraries:
+The module builds in the `mesa-sid-build` container image, which has the toolchain but not QEMU's libraries.
+Use Kiri to speed up Docker builds when available. To run the build in the existing image:
 
 ```sh
 docker run --rm -v "$PWD/build/quest/qemu-build:/work" -w /work/qemu114/build mesa-sid-build sh -c \
