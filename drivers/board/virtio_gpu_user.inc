@@ -94,13 +94,27 @@ gpu_user_start_context(struct gpu_device *d)
 	return false;
 }
 
+/* Who may use the device: root, and group mobile (501), as the window server is (backboardd runs as mobile). One
+ * process at a time has it: the requests are the opener's alone (gpu_user.owner). */
+#define USER_GROUP            501
+
+static bool
+gpu_user_allowed(void)
+{
+	kauth_cred_t cred = kauth_cred_get();
+	int member = 0;
+
+	return suser(cred, NULL) == 0 ||
+	    (kauth_cred_ismember_gid(cred, USER_GROUP, &member) == 0 && member);
+}
+
 static int
 gpu_user_open(__unused dev_t dev, __unused int flags, __unused int kind, struct proc *p)
 {
 	struct gpu_device *d = &gpu_dev;
 	int error = 0;
 
-	if (suser(kauth_cred_get(), NULL) != 0)
+	if (!gpu_user_allowed())
 		return EPERM;
 	lck_mtx_lock(&d->lock);
 	if (!gpu_ready || gpu_user.failed)
@@ -427,7 +441,7 @@ gpu_user_ioctl(__unused dev_t dev, u_long request_code, caddr_t data, __unused i
 	struct gpu_user_bo *bo;
 	int error = 0;
 
-	if (suser(kauth_cred_get(), NULL) != 0)
+	if (!gpu_user_allowed())
 		return EPERM;
 	lck_mtx_lock(&d->lock);
 	if (!gpu_ready || gpu_user.failed || gpu_user.owner != proc_pid(p)) {
@@ -579,7 +593,7 @@ gpu_user_register(struct gpu_device *d)
 	}
 	hakios_virtgpu_nc_lo = HOSTMEM_BASE + USER_HOSTMEM_BASE + USER_SHMEM_SLOT;
 	hakios_virtgpu_nc_hi = HOSTMEM_BASE + USER_HOSTMEM_END;
-	if (!devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "hakios-virtgpu")) {
+	if (!devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, USER_GROUP, 0660, "hakios-virtgpu")) {
 		hakios_virtgpu_nc_hi = 0;
 		ml_io_unmap(gpu_user.shmem, NATIVE_SHMEM_SIZE);
 		native_release_blob_ctx(d, USER_CTX, &gpu_user.shared, false);

@@ -791,7 +791,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
         }
         if (!tex->isShaped(kt)) {
             return refuse(why, name + " samples texture " + n(t) + " as " +
-                                   (kt.dim == kTexDim1D ? "1D" : kt.dim == kTexDim2D ? "2D" : kt.dim == kTexDim3D ? "3D" : kt.dim == kTexDimCube ? "a cube" : kt.dim == kTexDimMS ? "2D multisample" : "another kind") +
+                                   (kt.dim == kTexDim1D ? "1D" : kt.dim == kTexDim2D ? "2D" : kt.dim == kTexDim3D ? "3D" : kt.dim == kTexDimCube ? "a cube" : kt.dim == kTexDimMS ? "2D multisample" : kt.dim == kTexDimBuffer ? "a texture buffer" : "another kind") +
                                    (kt.isArray ? " array" : "") + " and texture " + n(t) + " is of type " + n(uint32_t(tex->type())) +
                                    ": 1D, 2D, 2D array, 2D multisample, cube and 3D, each as itself, are served in a draw");
         }

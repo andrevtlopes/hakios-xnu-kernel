@@ -930,6 +930,71 @@ TEST(a_texture_view_names_a_level_or_a_slice_of_its_parents_memory) {
 
 // plan is make without the memory: for every shape make serves, the bytes it plans are the bytes the texture's Buffer
 // has -- the promise a heap sized by -heapTextureSizeAndAlignWithDescriptor: rests on -- and it refuses what make does
+// MTLTextureTypeTextureBuffer: the elements in one row, under the TP's buffer view for sampling and storing alike
+// (fdl6_buffer_view_init): TYPE BUFFER, the element count's low 15 bits in WIDTH and the rest in HEIGHT, the address
+// rounded down to 64 bytes with the remainder in STARTOFFSETTEXELS, STRUCTSIZETEXELS 1, linear and one level.
+TEST(a_texture_buffer_is_its_elements_under_the_buffer_view) {
+    using namespace a6xx;
+    Rig r;
+    auto field = [](uint32_t word, uint32_t mask, uint32_t shift) { return (word & mask) >> shift; };
+    TextureDesc d;
+    d.type = TextureType::kTextureBuffer;
+    d.format = PixelFormat::kRGBA8Unorm;
+    d.width = 40000;   // past WIDTH's 15 bits
+    d.usage = kTextureUsageRead | kTextureUsageWrite;
+    std::string why;
+    auto t = Texture::make(r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (t != nullptr) {
+        CHECK_EQ(t->bytesPerRow(), 160000u);
+        for (const TexConst c : {t->sampledDescriptor(), t->storageDescriptor()}) {
+            CHECK_EQ(field(c.dword[2], A6XX_TEX_CONST_2_TYPE__MASK, A6XX_TEX_CONST_2_TYPE__SHIFT), uint32_t(A6XX_TEX_BUFFER));
+            CHECK_EQ(field(c.dword[1], A6XX_TEX_CONST_1_WIDTH__MASK, A6XX_TEX_CONST_1_WIDTH__SHIFT), 40000u & 0x7fff);
+            CHECK_EQ(field(c.dword[1], A6XX_TEX_CONST_1_HEIGHT__MASK, A6XX_TEX_CONST_1_HEIGHT__SHIFT), 40000u >> 15);
+            CHECK_EQ(field(c.dword[2], A6XX_TEX_CONST_2_STRUCTSIZETEXELS__MASK, A6XX_TEX_CONST_2_STRUCTSIZETEXELS__SHIFT), 1u);
+            CHECK_EQ(field(c.dword[2], A6XX_TEX_CONST_2_STARTOFFSETTEXELS__MASK, A6XX_TEX_CONST_2_STARTOFFSETTEXELS__SHIFT), 0u);
+            CHECK_EQ(field(c.dword[0], A6XX_TEX_CONST_0_FMT__MASK, A6XX_TEX_CONST_0_FMT__SHIFT), uint32_t(FMT6_8_8_8_8_UNORM));
+            CHECK_EQ(field(c.dword[0], A6XX_TEX_CONST_0_TILE_MODE__MASK, A6XX_TEX_CONST_0_TILE_MODE__SHIFT), uint32_t(TILE6_LINEAR));
+            CHECK_EQ(c.dword[0] & A6XX_TEX_CONST_0_MIPLVLS__MASK, 0u);
+            CHECK_EQ(uint64_t(c.dword[4]) | uint64_t(c.dword[5]) << 32, t->gpuAddress());
+        }
+        // the processor's view of it is the one row
+        const uint32_t px[3] = {0x11223344u, 0x55667788u, 0x99aabbccu};
+        CHECK(t->replace(0, 5, 0, 3, 1, px, sizeof(px), &why));
+        uint32_t back[3] = {};
+        CHECK(t->read(0, 5, 0, 3, 1, back, sizeof(back), &why));
+        CHECK(memcmp(back, px, sizeof(px)) == 0);
+    }
+    // the 1x1 one visionOS's window server makes as it starts (and aborted without)
+    d.width = 1;
+    CHECK(Texture::make(r.gpu, d, &why) != nullptr);
+    // a texture over a buffer's bytes, from an offset that is not 64-byte aligned: STARTOFFSETTEXELS says how far
+    std::string w;
+    auto b = newBuffer(r.gpu, 64 * 1024, &w);
+    d.width = 100;
+    auto v = Texture::overBuffer(b, 128 + 16, 0, d, &w);
+    CHECK(v != nullptr);
+    if (v != nullptr) {
+        const TexConst c = v->sampledDescriptor();
+        CHECK_EQ(uint64_t(c.dword[4]) | uint64_t(c.dword[5]) << 32, b->gpuAddress() + 128);
+        CHECK_EQ(field(c.dword[2], A6XX_TEX_CONST_2_STARTOFFSETTEXELS__MASK, A6XX_TEX_CONST_2_STARTOFFSETTEXELS__SHIFT), 4u);
+        CHECK(v->buffer() == b);
+    }
+    CHECK(Texture::overBuffer(b, 2, 0, d, &w) == nullptr);   // not a whole element's offset
+    CHECK(has(w, "a texture buffer of 100 RGBA8Unorm elements from offset 2"));
+    CHECK(Texture::overBuffer(b, 64 * 1024 - 64, 0, d, &w) == nullptr);   // past the buffer's end
+    CHECK(has(w, "the elements inside the buffer"));
+    // the refusals: an attachment, a second row, a compressed format
+    d.usage = kTextureUsageRead | kTextureUsageRenderTarget;
+    CHECK(has(refusedMake(r, d), "read (1) and written (2) by a shader"));
+    d.usage = kTextureUsageRead;
+    d.height = 2;
+    CHECK(has(refusedMake(r, d), "a texture buffer of 100 x 2 x 1"));
+    d.height = 1;
+    d.format = PixelFormat::kASTC_4x4_LDR;
+    CHECK(has(refusedMake(r, d), "one of the uncompressed colour formats served is what one takes"));
+}
+
 TEST(a_textures_plan_is_the_memory_make_gives_it) {
     Rig r;
     auto shaped = [](TextureType type, PixelFormat f, uint32_t w, uint32_t h, uint32_t depth, uint32_t levels, uint32_t samples, uint32_t usage) {

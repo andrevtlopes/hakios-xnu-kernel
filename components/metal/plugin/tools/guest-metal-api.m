@@ -127,6 +127,48 @@ static int shaders(id<MTLDevice> device, id<MTLCommandQueue> queue, const char* 
     return 0;
 }
 
+// Texture buffers (MTLTextureTypeTextureBuffer): kernel texbuf reads one the device made and writes one over an
+// MTLBuffer's bytes, element by element; the CPU checks every element through the buffer
+static int textureBuffers(id<MTLDevice> device, id<MTLCommandQueue> queue, const char* path) {
+    NSError* error = nil;
+    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&error];
+    if (library == nil) return failed("newLibraryWithURL", error);
+    id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"texbuf"] error:&error];
+    if (pipeline == nil) return failed("compute pipeline texbuf", error);
+    const NSUInteger count = 40000;   // past the descriptor's 15-bit WIDTH
+    MTLTextureDescriptor* td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:count
+                                                                            resourceOptions:MTLResourceStorageModeShared
+                                                                                      usage:MTLTextureUsageShaderRead];
+    id<MTLTexture> in = [device newTextureWithDescriptor:td];
+    if (in == nil) return failed("a texture buffer from the device", nil);
+    uint32_t* values = malloc(count * 4);
+    for (NSUInteger i = 0; i < count; i++) values[i] = (uint32_t)(i * 7 + 5);
+    [in replaceRegion:MTLRegionMake1D(0, count) mipmapLevel:0 withBytes:values bytesPerRow:count * 4];
+    id<MTLBuffer> backing = [device newBufferWithLength:count * 4 + 256 options:MTLResourceStorageModeShared];
+    td.usage = MTLTextureUsageShaderWrite;
+    id<MTLTexture> out = [backing newTextureWithDescriptor:td offset:256 bytesPerRow:count * 4];
+    if (out == nil) return failed("a texture buffer over an MTLBuffer", nil);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> compute = [cb computeCommandEncoder];
+    [compute setComputePipelineState:pipeline];
+    [compute setTexture:in atIndex:0];
+    [compute setTexture:out atIndex:1];
+    [compute dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [compute endEncoding];
+    if (waited(cb, "texture buffers")) return 1;
+    const uint32_t* got = (const uint32_t*)((const uint8_t*)backing.contents + 256);
+    for (NSUInteger i = 0; i < count; i++) {
+        if (got[i] != values[i] * 3 + 1) {
+            fprintf(stderr, "Metal guest: texture buffer element %lu is %u, expected %u\n", (unsigned long)i, got[i], values[i] * 3 + 1);
+            return 1;
+        }
+    }
+    free(values);
+    printf("metal-api texture buffers ok: kernel texbuf read %lu elements of a device texture buffer and wrote them through one over an "
+           "MTLBuffer, every element checked\n", (unsigned long)count);
+    return 0;
+}
+
 // A 512 x 512 'BGRA' IOSurface as a render target (newTextureWithDescriptor:iosurface:plane:). The CPU fills it with
 // one colour through the surface's own mapping; the pass loads what is there and draws the triangle over it; the CPU
 // reads the result from the same mapping. The fill must survive outside the triangle (the GPU read the surface's
@@ -290,6 +332,7 @@ int main(int argc, char** argv) {
                (unsigned long)(size - filled), (unsigned long)filled);
         if (argc < 2) return 0;
         if (shaders(device, queue, argv[1])) return 1;
+        if (textureBuffers(device, queue, argv[1])) return 1;
         return surfaces(device, queue, argv[1]);
     }
 }

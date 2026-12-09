@@ -5006,8 +5006,10 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 		return hm_refuse_texture([NSString stringWithFormat:@"the descriptor is %s, not an MTLTextureDescriptor",
 							    descriptor != nil ? class_getName(object_getClass(descriptor)) : "nil"]);
 	}
-	if ([descriptor textureType] > MTLTextureType3D) {
-		return hm_refuse_texture([NSString stringWithFormat:@"texture type %lu is past 3D (7): a multisample array or a texture buffer, "
+	/* (a texture buffer, 9, is its elements in one row, read and written by index: the core's Texture::plan serves it;
+	 * visionOS's window server makes a 1x1 one as it starts, and aborts without it) */
+	if ([descriptor textureType] > MTLTextureType3D && [descriptor textureType] != MTLTextureTypeTextureBuffer) {
+		return hm_refuse_texture([NSString stringWithFormat:@"texture type %lu is past 3D (7): a multisample array, "
 							    "not served", (unsigned long)[descriptor textureType]]);
 	}
 	if ([descriptor arrayLength] != 1 && [descriptor textureType] != MTLTextureType2DArray && [descriptor textureType] != MTLTextureType1DArray &&
@@ -5065,6 +5067,8 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 
 			if (hakios_metal_format_block((unsigned)[descriptor pixelFormat], &bw, &bh, &bytes) && (bw > 1 || bh > 1)) {
 				usage = MTLTextureUsageShaderRead;   /* a compressed format is sampled alone */
+			} else if ([descriptor textureType] == MTLTextureTypeTextureBuffer) {
+				usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;   /* no attachment */
 			} else if ([descriptor textureType] == MTLTextureTypeCube || [descriptor textureType] == MTLTextureTypeCubeArray ||
 				   [descriptor textureType] == MTLTextureType1DArray) {
 				/* their faces and layers are drawn into and sampled; a kernel does not store into them here */
@@ -5711,6 +5715,9 @@ HM_REFUSES_OUT_LOUD
 	usage = [descriptor usage] == MTLTextureUsageUnknown ? (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)
 							      : [descriptor usage];
 	usage &= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+	if ([descriptor textureType] == MTLTextureTypeTextureBuffer) {
+		usage &= ~(MTLTextureUsage)MTLTextureUsageRenderTarget;   /* (a texture buffer is no attachment) */
+	}
 	texture = hakios_metal_texture_new_buffer(_buffer, (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],
 						  (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)usage, (uint64_t)offset,
 						  (uint64_t)bytesPerRow);

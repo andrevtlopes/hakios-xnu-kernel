@@ -168,7 +168,13 @@ enum class PixelFormat : uint32_t {
 };
 
 // MTLTextureType (MTLTexture.h). Only k2D is served; the others are named here so a refusal can name them back.
-enum class TextureType : uint32_t { k1D = 0, k1DArray = 1, k2D = 2, k2DArray = 3, k2DMultisample = 4, kCube = 5, kCubeArray = 6, k3D = 7 };
+// (kTextureBuffer: MTLTextureTypeTextureBuffer, a buffer's elements read and written as texels by index: one row in
+// memory, sampled and stored through the TP's buffer view, TYPE BUFFER with the element count over WIDTH and HEIGHT)
+enum class TextureType : uint32_t { k1D = 0, k1DArray = 1, k2D = 2, k2DArray = 3, k2DMultisample = 4, kCube = 5, kCubeArray = 6, k3D = 7,
+                                    kTextureBuffer = 9 };
+// the most elements a texture buffer has here: what the descriptor's WIDTH and HEIGHT hold together is 2^29 (a6xx.hpp),
+// and Metal's own limit on Apple's GPUs is 2^28 (maxTextureBufferWidth)
+constexpr uint32_t kMaxTextureBufferElements = 1u << 28;
 
 // MTLTextureUsage bits
 constexpr uint32_t kTextureUsageRead = 1;
@@ -358,6 +364,8 @@ public:
     // DEPTH 1, ARRAY_PITCH the layer's bytes, the format's swap and swizzle (fd6_view.c:232-250)
     // (with mip levels: all of them, MIPLVLS levels - 1 and the layer the whole of them, fd6_view.c:232-250)
     a6xx::TexConst sampledDescriptor() const;
+    // a texture buffer's view (TYPE BUFFER) with DWORD0's format, swap and swizzle: sampledDescriptor's and storageDescriptor's
+    a6xx::TexConst bufferViewDescriptor(uint32_t dword0) const;
     // ...of mip level L alone: what a framebuffer fetch reads of an attachment drawn at that level
     a6xx::TexConst levelDescriptor(uint32_t level) const;
     // the descriptor a stib/ldib addresses it through, at IBO slot numSsbos + index: the same without PITCHALIGN,

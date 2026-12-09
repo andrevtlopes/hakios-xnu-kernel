@@ -98,7 +98,7 @@ uint32_t log2u(uint32_t v) {
 const char* elementName(uint8_t e) { return e == kElemFloat ? "float" : e == kElemUint ? "uint" : e == kElemInt ? "int" : "?"; }
 
 std::string dimName(const KernelTexture& t) {
-    const char* d = t.dim == kTexDim1D ? "1D" : t.dim == kTexDim2D ? "2D" : t.dim == kTexDim3D ? "3D" : t.dim == kTexDimCube ? "a cube" : t.dim == kTexDimMS ? "2D multisample" : "an unknown dimension";
+    const char* d = t.dim == kTexDim1D ? "1D" : t.dim == kTexDim2D ? "2D" : t.dim == kTexDim3D ? "3D" : t.dim == kTexDimCube ? "a cube" : t.dim == kTexDimMS ? "2D multisample" : t.dim == kTexDimBuffer ? "a texture buffer" : "an unknown dimension";
     return std::string(d) + (t.isArray ? " array" : "");
 }
 
@@ -240,11 +240,13 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         // an image is stored through storageDescriptor, which knows the 2D, 2D-array and 3D layouts (and a cube's
         // faces, but Metal has no writable cube in a kernel's signature that reaches here as one); a sampled texture is
         // read through the same descriptor a draw uses, so every type a draw takes
-        const bool storable = tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray || tex->type() == TextureType::k3D;
+        // (and a texture buffer, whose storage view is the same TYPE BUFFER view the TP samples it through)
+        const bool storable = tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray || tex->type() == TextureType::k3D ||
+                              tex->type() == TextureType::kTextureBuffer;
         if (!tex->isShaped(t) || (t.kind == kTexImage && !storable)) {
             return refuse(why, std::string(k.name) + " addresses texture " + n(i) + " as " + dimName(t) + (t.kind == kTexImage ? " image" : "") +
                                    "; texture " + n(i) + " is of type " + n(uint32_t(tex->type())) +
-                                   ": a kernel stores into 2D, 2D-array and 3D textures and samples every type, each as itself");
+                                   ": a kernel stores into 2D, 2D-array and 3D textures and texture buffers, and samples every type, each as itself");
         }
         if (t.element != tex->info().element) {
             return refuse(why, "texture " + n(i) + " is " + tex->info().name + " (" + elementName(tex->info().element) + "); " + k.name +

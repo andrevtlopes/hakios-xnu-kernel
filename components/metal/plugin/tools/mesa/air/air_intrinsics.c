@@ -2375,8 +2375,6 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    if (!parse_tex_name(n->part[0], &t))
       return air_error(c, "intrinsic: air.%s (a texture name this cannot take apart)",
                        n->part[0]);
-   if (t.is_buffer)
-      return air_error(c, "intrinsic: air.%s (texture buffers, not yet)", n->part[0]);
    /* A comparison belongs to a depth texture and to a sample: Apple's header declares
     * sample_compare and gather_compare on depth2d and depth2d_array and on nothing
     * else, so a name claiming either of the other two shapes is a misparse and not a
@@ -2451,6 +2449,83 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    struct air_ptr tex;
    if (!tex_handle(c, in, 1, AIR_PTR_TEXTURE, &tex))
       return false;
+
+   /* TEXTURE BUFFERS (texture_buffer<T, access>): elements by index, no level and
+    * no sampler of their own. Their calls are not the other textures' shapes --
+    * Xcode's compiler for visionOS 2 emits, for read, write, read_write and a width:
+    *   { <4 x i32>, i8 } air.read_texture_buffer_1d.u.v4i32(ptr as(1) tex,
+    *                                                        ptr as(2) sampler, i32 index, i32 1)
+    *   void air.write_texture_buffer_1d.u.v4i32(ptr as(1) tex, i32 index, <4 x i32> v, i32 2)
+    *   i32 air.get_width_texture_buffer_1d(ptr as(1) tex)
+    * where the last i32 is the access (1 read, 2 write, 3 read_write) and NOT a
+    * level, which the generic path below would take it for. So they are lowered
+    * here: a read as a texel fetch through the texture table (ir3 makes it an
+    * isam on the buffer view, TYPE BUFFER), or as an image load when the
+    * interface says it is also written; a write as an image store; the width as
+    * a size query (ir3's GETBUF: a buffer may be wider than GETSIZE's 15 bits).
+    */
+   if (t.is_buffer) {
+      nir_alu_type dest_type = tex_dest_type(c, in->base.type, n);
+      unsigned dest_bits = nir_alu_type_get_type_size(dest_type);
+      if (!strcmp(t.op, "get")) {
+         if (strcmp(t.query, "width"))
+            return air_error(c, "intrinsic: air.%s (a texture buffer is asked its width alone)",
+                             n->part[0]);
+         nir_def *size = query_texture(c, &tex, &t, nir_texop_txs, nir_imm_int(&c->b, 0), 1);
+         air_set(c, &in->base, air_val_ssa(c, nir_u2uN(&c->b, nir_channel(&c->b, size, 0), dest_bits)));
+         return true;
+      }
+      unsigned barg = 2;
+      if (!strcmp(t.op, "read") && in->num_operands > barg &&
+          in->operands[barg]->type->kind == AIR_TYPE_POINTER &&
+          in->operands[barg]->type->addrspace == 2)
+         barg++;   /* (the read sampler, which a fetch has no use for) */
+      if (in->num_operands <= barg)
+         return air_error(c, "intrinsic: air.%s without an index", n->part[0]);
+      nir_def *index = air_get_ssa(c, in->operands[barg++]);
+      if (!index)
+         return false;
+      index = nir_u2u32(&c->b, index);
+      if (!strcmp(t.op, "write")) {
+         if (!tex.is_image)
+            return air_error(c, "intrinsic: air.%s to a texture buffer the interface says is not "
+                                "written", n->part[0]);
+         if (in->num_operands <= barg)
+            return air_error(c, "intrinsic: air.%s without a value", n->part[0]);
+         nir_def *value = air_get_ssa(c, in->operands[barg]);
+         if (!value)
+            return false;
+         nir_alu_type src_type = tex_dest_type(c, in->operands[barg]->type, n);
+         nir_image_store(&c->b, nir_imm_int(&c->b, tex.binding), nir_pad_vector(&c->b, index, 4),
+                         nir_imm_int(&c->b, 0), nir_pad_vector(&c->b, value, 4), nir_imm_int(&c->b, 0),
+                         .image_dim = GLSL_SAMPLER_DIM_BUF, .image_array = false, .src_type = src_type);
+         return true;
+      }
+      if (strcmp(t.op, "read"))
+         return air_error(c, "intrinsic: air.%s (a texture buffer is read, written and asked its "
+                             "width)", n->part[0]);
+      nir_def *res;
+      if (tex.is_image) {
+         res = nir_image_load(&c->b, 4, dest_bits, nir_imm_int(&c->b, tex.binding),
+                              nir_pad_vector(&c->b, index, 4), nir_imm_int(&c->b, 0),
+                              nir_imm_int(&c->b, 0), .image_dim = GLSL_SAMPLER_DIM_BUF,
+                              .image_array = false, .dest_type = dest_type);
+      } else {
+         nir_tex_instr *fetch = nir_tex_instr_create(c->nir, 1);
+         fetch->op = nir_texop_txf;
+         fetch->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+         fetch->dest_type = dest_type;
+         fetch->coord_components = 1;
+         fetch->texture_index = tex.binding;
+         fetch->sampler_index = 0;
+         fetch->src[0] = (nir_tex_src){ .src_type = nir_tex_src_coord, .src = nir_src_for_ssa(index) };
+         nir_def_init(&fetch->instr, &fetch->def, 4, dest_bits);
+         nir_builder_instr_insert(&c->b, &fetch->instr);
+         res = &fetch->def;
+      }
+      set_tex_result(c, in, res);
+      return true;
+   }
 
    unsigned arg = 2;   /* operands[0] is the callee, [1] the texture */
    struct air_ptr samp = { 0 };

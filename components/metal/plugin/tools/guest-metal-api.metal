@@ -22,3 +22,9 @@ vertex Vertex triangle_vs(uint id [[vertex_id]], constant float2* positions [[bu
 fragment float4 triangle_fs(Vertex in [[stage_in]]) {
     return float4(in.colour, 1);
 }
+
+// texture buffers: elements read and written by index (visionOS's window server makes one as it starts)
+kernel void texbuf(texture_buffer<uint, access::read> in [[texture(0)]], texture_buffer<uint, access::write> out [[texture(1)]],
+                   uint i [[thread_position_in_grid]]) {
+    out.write(in.read(i) * 3 + 1, i);
+}

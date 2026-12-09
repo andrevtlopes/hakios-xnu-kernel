@@ -168,7 +168,7 @@ bool refuse(std::string* why, const std::string& text) {
 }
 
 // KernelTextureDim from the NIR's sampler dimension; false, with the dimension's name, for the ones no Texture can be
-// made of yet (a buffer texture, a rectangle, a multisampled or subpass image): the dispatch would otherwise bind a 2D
+// made of yet (a rectangle, a subpass image): the dispatch would otherwise bind a 2D
 // texture to a txf_ms and read numbers neither right nor obviously wrong
 bool textureDim(glsl_sampler_dim dim, uint8_t* out, const char** name) {
     switch (dim) {
@@ -177,7 +177,7 @@ bool textureDim(glsl_sampler_dim dim, uint8_t* out, const char** name) {
     case GLSL_SAMPLER_DIM_3D: *out = kTexDim3D; return true;
     case GLSL_SAMPLER_DIM_CUBE: *out = kTexDimCube; return true;
     case GLSL_SAMPLER_DIM_RECT: *name = "a rectangle"; return false;
-    case GLSL_SAMPLER_DIM_BUF: *name = "a texture buffer"; return false;
+    case GLSL_SAMPLER_DIM_BUF: *out = kTexDimBuffer; return true;   // texture_buffer: read and written by index (TYPE BUFFER)
     case GLSL_SAMPLER_DIM_MS: *out = kTexDimMS; return true;   // texture2d_ms.read(coord, sample): a txf_ms, the sample in its own source
     default: *name = "of a dimension no texture here has"; return false;
     }
