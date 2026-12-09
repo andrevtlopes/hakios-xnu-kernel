@@ -1938,9 +1938,13 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             const uint64_t spitch = uint64_t(reg(REG_A6XX_RB_STENCIL_INFO + 1) & 0xfff) << 6, sbase = reg64(REG_A6XX_RB_STENCIL_INFO + 3);
             const uint32_t br = reg(REG_A6XX_GRAS_SC_WINDOW_SCISSOR_BR);
             const uint64_t width = (br & 0x3fff) + 1, rows = ((br >> 16 & 0x3fff) + 1 + 31) / 32 * 32;
-            if (sbase % 4096 != 0 || spitch % 128 != 0 || spitch < width || at(sbase, rows * spitch) == nullptr) {
+            const uint64_t layerBytes = (reg(REG_A6XX_RB_STENCIL_INFO + 2) & 0xffffffu) << 6;
+            const uint32_t lastLayer = !inTile_ && isA7xx(chipId_) ? reg(REG_A6XX_GRAS_MAX_LAYER_INDEX) : 0;
+            if (sbase % 4096 != 0 || spitch % 128 != 0 || spitch < width ||
+                (lastLayer != 0 && (layerBytes % 4096 != 0 || layerBytes < rows * spitch)) ||
+                at(sbase, lastLayer * layerBytes + rows * spitch) == nullptr) {
                 fault(text("the stencil buffer at %#llx with a pitch of %llu bytes, ", sbase, spitch) +
-                      text("%llu rows: not 4096-aligned, not a multiple of 128, narrower than the window, or outside every buffer", rows));
+                      text("%llu rows: invalid plane or layer pitch, or layers outside every buffer", rows));
                 return false;
             }
             if (stencilTest) drawsWithoutDepthFlush_++;

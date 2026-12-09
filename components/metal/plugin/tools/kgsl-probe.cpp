@@ -34,6 +34,7 @@
 //   binning matches the four-tile clear and load passes against sysmem with visibility streams enabled
 //   gmem-z   compares tiled depth testing and 2x/4x resolves against sysmem
 //   gmem-fb  checks two dependent framebuffer fetches across multiple tiles
+//   sviews   clears and updates stencil across two views starting at depth/stencil slice one
 //   tex      the whole 64x64 quad (six vertices) with tri_tex's FS sampling a 4x4 texture nearest/clamp at tri_color's
 //            varying: every pixel must be one of the 16 texels, and exactly the ten reachable ones must be seen (the FS prefetch and the
 //            texture and sampler state on this GPU)
@@ -747,6 +748,76 @@ bool zViewsRun(Gpu& gpu, uint32_t L) {
 // one layer and one view first (the depth attachment on the A7XX at all), then two
 bool zViewsStage(Gpu& gpu) { return zViewsRun(gpu, 1) && zViewsRun(gpu, 2); }
 
+bool stencilViewsStage(Gpu& gpu) {
+    const char* stage = "sviews";
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    if (!queue) return fail(stage, why);
+    TextureDesc desc;
+    desc.type = TextureType::k2DArray;
+    desc.width = desc.height = 64;
+    desc.depth = 2;
+    desc.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto color = Texture::make(gpu, desc, &why);
+    desc.depth = 3;
+    desc.format = PixelFormat::kDepth32FloatStencil8;
+    auto zs = Texture::make(gpu, desc, &why);
+    if (!color || !zs) return fail(stage, why);
+    memset(zs->contents(), 0xa5, zs->buffer()->length());
+    const Program amp{kernels::tri_amp_vs_air, kernels::tri_color_fs_air, Linkage{}, "tri_amp"};
+    const Program plain{kernels::tri_color_vs_air, kernels::tri_color_fs_air, Linkage{}, "tri_color"};
+    RenderPass pass;
+    pass.color0 = color.get();
+    pass.layers = 2;
+    pass.load = LoadAction::kClear;
+    pass.clearColor[1] = pass.clearColor[3] = 1.0;
+    pass.depth = pass.stencil = zs.get();
+    pass.depthSlice = 1;
+    pass.depthLoad = pass.stencilLoad = LoadAction::kClear;
+    pass.depthStore = pass.stencilStore = StoreAction::kStore;
+    pass.clearDepth = 1.0;
+    pass.clearStencil = 0x35;
+    Draw draw;
+    draw.vertexCount = 3;
+    draw.views = 2;
+    draw.viewport = Viewport{0, 0, 64, 64, 0, 1};
+    draw.stencil.enabled = true;
+    draw.stencil.front.compare = draw.stencil.back.compare = 2; // Equal.
+    draw.stencil.front.pass = draw.stencil.back.pass = 3;       // IncrementClamp.
+    draw.stencil.frontReference = draw.stencil.backReference = pass.clearStencil;
+    auto cb = queue->commandBuffer();
+    if (!cb->draw(amp, pass, draw, Bindings{}, Bindings{})) return fail(stage, cb->error());
+    pass.load = pass.depthLoad = pass.stencilLoad = LoadAction::kLoad;
+    if (!cb->draw(plain, pass, draw, Bindings{}, Bindings{})) return fail(stage, cb->error());
+    cb->commit();
+    cb->waitUntilCompleted();
+    if (cb->status() != CommandBuffer::kCompleted || cb->counts().passes != 1) return fail(stage, "layered stencil pass did not complete: " + cb->error());
+    const auto* zsBytes = static_cast<const uint8_t*>(zs->contents());
+    if (!std::all_of(zsBytes, zsBytes + zs->sliceBytes(), [](uint8_t x) { return x == 0xa5; })) return fail(stage, "depth/stencil slice zero was modified");
+    const uint8_t green[] = {0, 0xff, 0, 0xff}, expected[2][4] = {{0xff, 0, 0, 0xff}, {0, 0, 0xff, 0xff}};
+    for (uint32_t view = 0; view < 2; view++) {
+        uint32_t drawn = 0;
+        const auto* layer = static_cast<const uint8_t*>(color->contents()) + view * color->sliceBytes();
+        for (uint32_t y = 0; y < desc.height; y++) {
+            for (uint32_t x = 0; x < desc.width; x++) {
+                const auto* pixel = layer + y * color->bytesPerRow() + 4 * x;
+                if (memcmp(pixel, green, 4) == 0) continue;
+                if (memcmp(pixel, expected[view], 4) != 0) return fail(stage, "the second draw passed the stencil test in view " + std::to_string(view));
+                drawn++;
+            }
+        }
+        const auto* stencil = zsBytes + (view + 1) * zs->sliceBytes() + zs->stencilOffset();
+        const auto increments = std::count(stencil, stencil + zs->stencilPlaneBytes(), uint8_t(0x36));
+        const auto cleared = std::count(stencil, stencil + zs->stencilPlaneBytes(), uint8_t(0x35));
+        if (drawn != 2016 || increments != 2016 || cleared != 2080) {
+            return fail(stage, "view " + std::to_string(view) + " drew " + std::to_string(drawn) + ", updated " +
+                               std::to_string(increments) + " and left " + std::to_string(cleared) + " stencil values at the clear");
+        }
+    }
+    printf("%-8s ok 2016 stencil increments in each of two views, slice zero preserved\n", stage);
+    return true;
+}
+
 bool gmemRun(Gpu& gpu, bool binning) {
     const char* stage = binning ? "binning" : "gmem";
     std::string why;
@@ -1040,7 +1111,7 @@ int main(int argc, char** argv) {
     }
     Gpu gpu(std::move(t));
     struct Stage { const char* name; bool (*fn)(Gpu&); };
-    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage}, {"views", viewsStage}, {"amp", ampStage}, {"ampfs", ampFsStage}, {"zviews", zViewsStage}, {"gmem", gmemStage}, {"binning", binningStage}, {"gmem-z", gmemDepthStage}, {"gmem-fb", gmemFetchStage}};
+    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage}, {"views", viewsStage}, {"amp", ampStage}, {"ampfs", ampFsStage}, {"zviews", zViewsStage}, {"gmem", gmemStage}, {"binning", binningStage}, {"gmem-z", gmemDepthStage}, {"gmem-fb", gmemFetchStage}, {"sviews", stencilViewsStage}};
     std::vector<const Stage*> chosen;
     for (int i = 1; i < argc; i++) {
         for (const Stage& s : stages) if (!strcmp(argv[i], s.name)) chosen.push_back(&s);

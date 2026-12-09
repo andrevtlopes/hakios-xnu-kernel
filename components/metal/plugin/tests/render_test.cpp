@@ -5793,7 +5793,7 @@ TEST(rgb10a2_is_drawn_through_its_own_colour_format) {
 // A depth 2D array, a shadow map's cascades as Resident Evil 4 makes them (Depth32Float, drawn into and sampled): each
 // layer a tiled plane (the rows to 16, the plane 4096-aligned), a pass drawing into layer 2 points RB_DEPTH_BUFFER_BASE
 // two planes on, and the array's descriptor reads every layer TILE6_3, ARRAY_PITCH one plane, DEPTH the layers. The
-// twin: layer 0 is the base itself. A stencil format in an array is still refused.
+// twin: layer 0 is the base itself. A6XX still refuses depth/stencil arrays.
 TEST(a_depth_array_is_drawn_layer_by_layer_and_sampled_whole) {
     using namespace a6xx;
     Rig r;
@@ -7628,6 +7628,67 @@ TEST(the_740_fetches_color_through_the_gmem_aperture) {
     if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
     CHECK_EQ(cb->counts().gmemPasses, 1u);
     CHECK_EQ(r.fake->stats().tileStores, 1u);
+}
+
+TEST(the_740_clears_and_binds_stencil_layers_at_a_nonzero_slice) {
+    using namespace a6xx;
+    Rig r(0x43050b00);
+    auto color = arrayTarget(r, 2);
+    TextureDesc desc;
+    desc.type = TextureType::k2DArray;
+    desc.format = PixelFormat::kDepth32FloatStencil8;
+    desc.width = desc.height = 64;
+    desc.depth = 3;
+    desc.usage = kTextureUsageRenderTarget;
+    std::string why;
+    auto zs = Texture::make(*r.gpu, desc, &why);
+    CHECK(zs != nullptr);
+    if (!zs || !color) return;
+    CHECK_EQ(zs->sliceBytes(), zs->depthPlaneBytes() + zs->stencilPlaneBytes());
+    memset(zs->contents(), 0xa5, zs->buffer()->length());
+    RenderPass pass;
+    pass.color0 = color.get();
+    pass.layers = 2;
+    pass.depth = pass.stencil = zs.get();
+    pass.depthSlice = 1;
+    pass.depthLoad = pass.stencilLoad = LoadAction::kClear;
+    pass.clearDepth = 1.0;
+    pass.clearStencil = 0x35;
+    Draw d = wholeDraw(3);
+    d.views = 2;
+    d.stencil.enabled = true;
+    d.stencil.front.compare = d.stencil.back.compare = 2;
+    d.stencil.frontReference = d.stencil.backReference = 0x35;
+    render::Options options;
+    options.gen = 7;
+    Encoded encoded(r, flatProgram(), pass, d, options);
+    CHECK(encoded.ok);
+    const uint64_t slice = zs->gpuAddress() + zs->sliceBytes();
+    const uint64_t stencil = slice + zs->stencilOffset();
+    CHECK_EQ(uint64_t(encoded.reg(REG_A6XX_RB_STENCIL_INFO + 3)) | uint64_t(encoded.reg(REG_A6XX_RB_STENCIL_INFO + 4)) << 32, stencil);
+    CHECK_EQ(encoded.reg(REG_A6XX_RB_STENCIL_INFO + 2), zs->sliceBytes() >> 6);
+    std::vector<uint64_t> filled;
+    const auto& words = encoded.stream.words();
+    for (size_t i = 0; i < words.size();) {
+        const auto h = pm4::decode(words[i]);
+        if (h.kind == pm4::Header::kRegisters && h.reg <= REG_A6XX_RB_2D_DST && REG_A6XX_RB_2D_DST + 1 < h.reg + h.count) {
+            const size_t addr = i + 1 + REG_A6XX_RB_2D_DST - h.reg;
+            filled.push_back(words[addr] | uint64_t(words[addr + 1]) << 32);
+        }
+        i += 1 + h.count;
+    }
+    const std::vector<uint64_t> planes{slice, slice + zs->sliceBytes(), stencil, stencil + zs->sliceBytes()};
+    CHECK(filled == planes);
+    auto cb = drawOnce(r, flatProgram(), pass, d);
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    CHECK_EQ(r.fake->stats().tiledFills, 4u);
+    auto view = Texture::view(zs, PixelFormat::kX32Stencil8, TextureType::k2DArray, 0, 1, 1, 2, &why);
+    CHECK(view != nullptr);
+    if (view) {
+        CHECK_EQ(view->gpuAddress(), zs->gpuAddress() + zs->sliceBytes() + zs->stencilOffset());
+        CHECK_EQ(view->sliceBytes(), zs->sliceBytes());
+    }
 }
 
 TEST(a_layered_clear_fills_every_layer) {

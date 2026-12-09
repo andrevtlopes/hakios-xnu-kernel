@@ -136,7 +136,7 @@ plus `python3-venv`/`python3-packaging`, with `XNUDEPS` the repository's `build/
 Depth on A7XX: `RB_DEPTH_BUFFER_INFO` gained `TILEMODE` (bits 5-6) and `RB_STENCIL_INFO` its own (bits 2-3); turnip writes
 `TILE6_3`. Left 0, the 740 tested and wrote depth as linear over the tiled plane the 2D engine clears: a draw over a
 cleared depth kept 120 of its 2016 pixels. A layered pass takes a single-sample depth 2D array of at least its layers
-(`RB_DEPTH_BUFFER_ARRAY_PITCH` its layer, the Clear filling each); a stencil or resolve beside it is still refused.
+(`RB_DEPTH_BUFFER_ARRAY_PITCH` its layer, the Clear filling each).
 
 GMEM on A7XX, first step (no binning pass: every tile replays every draw): `encodeGmem` with the A7XX spellings --
 `RB_CCU_CNTL2` in its GMEM layout (the colour cache an eighth, 48 KiB, at 0x2f4000 below GMEM's 3 MiB; the bins below
@@ -159,7 +159,10 @@ Framebuffer fetch uses the GMEM aperture reported by KGSL and A7XX's texture-cac
 event. The probe rotates each pixel's color twice to check that a fetch sees the preceding draw
 across tile boundaries.
 
-Next: stencil in a layered pass.
+A740 layered depth/stencil arrays put a tiled S8 plane after each tiled Z32 plane. Both aspect
+registers advance by the combined slice stride. The `sviews` probe begins at slice one, updates
+2016 stencil values in each of two views, and checks both the rejection of a second draw and the
+untouched slice zero.
 
 ## Bring-up
 

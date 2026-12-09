@@ -407,9 +407,8 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     const uint32_t sliceUsage = desc.type == TextureType::kCube || desc.type == TextureType::kCubeArray
                                     ? kTextureUsageRead | kTextureUsageRenderTarget
                                                                : kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
-    // (a depth 2D array -- a shadow map's cascades -- is each layer a tiled depth plane, drawn into and sampled: one level,
-    // no stencil plane; what the depth check above already asked of its usage)
-    const bool depthArray = info->depth && !info->stencil && desc.type == TextureType::k2DArray && desc.mipLevels == 1 && desc.samples == 1;
+    // Each depth-array layer has a tiled depth plane, followed by a tiled S8 plane for combined formats.
+    const bool depthArray = info->depth && desc.type == TextureType::k2DArray && desc.mipLevels == 1 && desc.samples == 1;
     if (slices && !depthArray && (info->depth || info->twoPlane || info->blockW > 1 || (desc.usage & (kTextureUsageRead | kTextureUsageWrite)) == 0 ||
                    (desc.usage & ~sliceUsage) != 0)) {
         refuse(why, std::string("a ") + (desc.type == TextureType::k3D ? "3D " : desc.type == TextureType::kCube ? "cube " : "2D array ") + info->name + " texture with usage " + n(desc.usage) +
@@ -419,7 +418,7 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     }
     const uint32_t memoryWidth = desc.width * desc.samples;   // the width of its memory: a multisample texture's samples side by side
     uint64_t pitch = texturePitch(*info, memoryWidth);
-    const uint64_t layer = depthArray            ? depthBytes(*info, desc.width, desc.height)
+    const uint64_t layer = depthArray            ? textureBytes(*info, desc.width, desc.height)
                            : desc.mipLevels > 1 ? textureBytes(*info, desc.width, desc.height, desc.mipLevels)
                                                 : (uint64_t(blocksDown(*info, desc.height)) * pitch + 4095) / 4096 * 4096;
     uint64_t bytes = slices ? layer * desc.depth : textureBytes(*info, memoryWidth, desc.height, desc.mipLevels);
@@ -475,6 +474,10 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
     const FormatInfo* info = nullptr;
     uint64_t pitch = 0, bytes = 0;
     if (!plan(desc, &info, &pitch, &bytes, why)) {
+        return nullptr;
+    }
+    if (info->depth && info->stencil && desc.type == TextureType::k2DArray && gpu.generation() < 7) {
+        refuse(why, "a depth/stencil array requires A7XX");
         return nullptr;
     }
     if (desc.compressed) {
@@ -793,7 +796,7 @@ uint64_t Texture::sliceBytes() const {
         return 0;
     }
     if (layerPitch_ != 0) return layerPitch_;
-    if (info_->depth) return depthBytes(*info_, desc_.width, desc_.height);   // a depth array's layer: a tiled plane
+    if (info_->depth) return textureBytes(*info_, desc_.width, desc_.height, desc_.mipLevels);
     if (desc_.mipLevels > 1 && desc_.type != TextureType::k3D) return textureBytes(*info_, desc_.width, desc_.height, desc_.mipLevels);
     return (uint64_t(blocksDown(*info_, desc_.height)) * pitch_ + 4095) / 4096 * 4096;
 }
@@ -1289,18 +1292,19 @@ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, P
     // the stencil plane of a Depth32Float_Stencil8 texture as X32_Stencil8 (Resident Evil 4 samples it so): the S8 plane's
     // own image, past the depth plane, at its pitch -- 128-byte aligned, PITCHALIGN 1 (fdl6's tiled alignment for cpp 1)
     if (format == PixelFormat::kX32Stencil8) {
-        if (p.format() != PixelFormat::kDepth32FloatStencil8 || levels != 1 || slices != 1 ||
-            (type != TextureType::k2D && type != TextureType::k2DArray)) {
-            refuse(why, asked + ": X32_Stencil8 is a Depth32Float_Stencil8 texture's stencil plane, one level, as 2D or a one-slice 2D array");
+        if (p.format() != PixelFormat::kDepth32FloatStencil8 || baseLevel != 0 || levels != 1 ||
+            (type != TextureType::k2DArray && (type != TextureType::k2D || slices != 1))) {
+            refuse(why, asked + ": X32_Stencil8 is the stencil plane at level 0, as 2D or a 2D array");
             return nullptr;
         }
         TextureDesc d = p.desc_;
         d.format = format;
         d.type = type;
-        d.depth = 1;
+        d.depth = slices;
         d.mipLevels = 1;
-        std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, info, p.stencilPitch(), p.offset_ + p.stencilOffset(), 1));
-        t->layerPitch_ = p.stencilPlaneBytes();
+        const uint64_t offset = p.offset_ + p.stencilOffset() + uint64_t(baseSlice) * p.sliceBytes();
+        std::shared_ptr<Texture> t = adopt(new Texture(p.buffer_, d, info, p.stencilPitch(), offset, 1));
+        t->layerPitch_ = layered ? p.sliceBytes() : p.stencilPlaneBytes();
         return t;
     }
     // another format reads the same bytes otherwise: the same size a pixel and a plain colour layout on both sides, as

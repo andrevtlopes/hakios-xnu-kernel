@@ -7412,6 +7412,10 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct hakios_metal_render_pass 
 	if (stencil != nil) {
 		MTLRenderPassStencilAttachmentDescriptor *sa = [d stencilAttachment];
 
+		if ([stencil textureType] == MTLTextureType2DArray && ([sa level] != pass->depth_level || [sa slice] != pass->depth_slice)) {
+			snprintf(why, size, "the stencil array attachment must match the depth attachment's level and slice");
+			return NO;
+		}
 		pass->stencil = [(HakiosMetalTexture *)stencil hakiosTexture];
 		pass->stencil_load_action = (unsigned)[sa loadAction];
 		pass->stencil_store_action = [sa storeAction] == MTLStoreActionUnknown ? (unsigned)MTLStoreActionStore : (unsigned)[sa storeAction];
