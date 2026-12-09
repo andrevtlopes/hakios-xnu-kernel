@@ -55,6 +55,10 @@ Boot with `virtio_gpu=1 virtio_gpu_test=1 virtio_gpu_native_test=1` and the devi
 fetches the DRM capset, creates a native (msm) context, creates the protocol's shared-memory blob (blob 0,
 `HOST3D`), maps it with `RESOURCE_MAP_BLOB`, and round-trips one msm `GET_PARAM` (chip ID) over `SUBMIT_3D`.
 Look for `native context GET_PARAM passed (chip_id 0x43050b00, expected 0x43050b00, ret 0)` in the serial log.
+It then goes one step further, to real GPU work: a submitqueue, one GEM buffer object bound in the capset's
+window, and a CP command buffer (`CP_REG_WRITE` of a magic word to a scratch register, `CP_REG_TO_MEM` into
+the buffer) submitted with `GEM_SUBMIT` and waited on with `WAIT_FENCE`. Look for
+`native context GEM submit passed (magic 0x48414b49, expected 0x48414b49, async_error 0)`.
 `tools/qemu/quest/run-native.sh` runs exactly this on a Quest 3, with the host's DRM context served by
 virglrenderer's kgsl backend (`build/quest/virgl/`, not in this repository) instead of a DRM render node:
 the guest's own msm commands run on the Adreno 740 directly, with no VirGL translation.

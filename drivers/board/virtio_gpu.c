@@ -528,21 +528,111 @@ done:
 }
 
 /*
-	* One native-context round trip (virtio_gpu_native_test=1): fetch the DRM
-	* capset, create a context of that kind, create a HOST3D blob for the
-	* protocol's shared memory (blob 0) and map it into the hostmem window,
-	* then ask the host one msm GET_PARAM over SUBMIT_3D. The answer comes
-	* back in the shared memory, at the offset the host wrote there. This is
-	* the guest half of the path Turnip's virtio backend speaks; the host
-	* half is virglrenderer's DRM context (on a Quest 3, its kgsl backend).
-	*/
+ * Native-context round trips (virtio_gpu_native_test=1): fetch the DRM
+ * capset, create a context of that kind, create a HOST3D blob for the
+ * protocol's shared memory (blob 0) and map it into the hostmem window,
+ * then ask the host one msm GET_PARAM over SUBMIT_3D. The answer comes
+ * back in the shared memory, at the offset the host wrote there. If that
+ * passes, go one step further: a submitqueue, one GEM buffer object, and
+ * a CP command buffer (scratch register to memory) submitted to the GPU
+ * itself, waited on, and read back. This is the guest half of the path
+ * Turnip's virtio backend speaks; the host half is virglrenderer's DRM
+ * context (on a Quest 3, its kgsl backend).
+ */
 #define NATIVE_CTX                      2
 #define NATIVE_SHMEM_RESOURCE           3
 #define NATIVE_SHMEM_SIZE               (64 * 1024)
 #define MSM_CCMD_IOCTL_SIMPLE           2
+#define MSM_CCMD_GEM_NEW                3
+#define MSM_CCMD_GEM_SUBMIT             7
+#define MSM_CCMD_WAIT_FENCE             10
 #define MSM_PARAM_CHIP_ID               0x03
 #define MSM_PIPE_3D0                    0x10
 #define DRM_IOCTL_MSM_GET_PARAM         0xc0186440u   /* _IOC_READ|_IOC_WRITE, 24, 'd', 0x40 */
+#define DRM_IOCTL_MSM_SUBMITQUEUE_NEW   0xc00c644au   /* _IOC_READ|_IOC_WRITE, 12, 'd', 0x4a */
+#define DRM_IOCTL_MSM_SUBMITQUEUE_CLOSE 0x4004644bu   /* _IOC_WRITE, 4, 'd', 0x4b */
+#define NATIVE_BO_RESOURCE              4
+#define NATIVE_BO_BLOB_ID               1
+#define NATIVE_BO_SIZE                  (64 * 1024)
+#define NATIVE_BO_HOSTMEM_OFF           0x10000
+#define NATIVE_BO_IOVA_OFF              0x100000
+#define NATIVE_MAGIC                    0x48414b49u   /* "HAKI" */
+#define CP_REG_WRITE_OP                 0x6d
+#define CP_REG_TO_MEM_OP                0x3e
+#define CP_WAIT_MEM_WRITES_OP           0x12
+#define CP_WAIT_FOR_IDLE_OP             0x26
+#define REG_CP_SCRATCH0                 0x883         /* REG_A6XX_CP_SCRATCH(0) */
+
+static uint32_t
+pm4_parity(uint32_t val)
+{
+	val ^= val >> 16;
+	val ^= val >> 8;
+	val ^= val >> 4;
+	val &= 0xf;
+	return (~0x6996u >> val) & 1;
+}
+
+static uint32_t
+pkt7_hdr(uint32_t opcode, uint32_t cnt)
+{
+	return 0x70000000u | cnt | (pm4_parity(cnt) << 15) |
+	    ((opcode & 0x7f) << 16) | (pm4_parity(opcode) << 23);
+}
+
+/*
+ * One ccmd over SUBMIT_3D on the native context, waited to its seqno.
+ * The header (cmd, len, seqno, rsp_off 0) is filled in here; payload
+ * follows it. If rsp_seed is nonzero it is written as the response
+ * length at rsp_mem_offset first (the host copies back at most that
+ * many bytes), and rsp_out receives the response words (rsp[0] is the
+ * length, rsp[1] the return value).
+ */
+static bool
+native_ccmd(struct gpu_device *d, vm_offset_t shmem, uint32_t cmd, uint32_t seq,
+    const uint32_t *payload, unsigned npayload, uint32_t rsp_seed,
+    uint32_t *rsp_out, unsigned rsp_words)
+{
+	struct {
+		uint32_t size, padding;
+		uint32_t words[24];
+	} body;
+	volatile uint32_t *seqno = (volatile uint32_t *)shmem;
+	volatile uint32_t *rsp = (volatile uint32_t *)(shmem + seqno[1]);
+	uint64_t deadline;
+	unsigned i;
+
+	if (npayload + 4 > 24)
+		return false;
+	body.size = (npayload + 4) * sizeof(uint32_t);
+	body.padding = 0;
+	body.words[0] = cmd;
+	body.words[1] = body.size;
+	body.words[2] = seq;
+	body.words[3] = 0;	/* rsp_off */
+	for (i = 0; i < npayload; i++)
+		body.words[4 + i] = payload[i];
+	if (rsp_seed) {
+		rsp[0] = rsp_seed;
+		__builtin_arm_dmb(0xb);
+	}
+	if (!gpu_test_command(d, CMD_SUBMIT_3D, NATIVE_CTX, &body,
+	    sizeof(body.size) + sizeof(body.padding) + body.size))
+		return false;
+	clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
+	while (*seqno != seq) {
+		__builtin_arm_dmb(0xb);
+		if (mach_absolute_time() > deadline)
+			return false;
+		delay(1000);
+	}
+	__builtin_arm_dmb(0xb);
+	if (rsp_out) {
+		for (i = 0; i < rsp_words; i++)
+			rsp_out[i] = rsp[i];
+	}
+	return true;
+}
 
 static void
 gpu_native_context_test(struct gpu_device *d)
@@ -561,7 +651,7 @@ gpu_native_context_test(struct gpu_device *d)
 	vm_offset_t shmem = 0;
 	volatile uint32_t *seqno;
 	volatile uint32_t *rsp;
-	uint64_t chip_id = 0, value = 0, deadline;
+	uint64_t chip_id = 0, value = 0, va_start = 0, deadline;
 	int32_t ret = -1;
 	bool passed = false;
 
@@ -584,6 +674,7 @@ gpu_native_context_test(struct gpu_device *d)
 		return;
 	}
 	chip_id = caps->chip_id;
+	va_start = caps->va_start;
 	printf("virtio-gpu: native context: DRM capset %u, chip_id 0x%llx, va 0x%llx+0x%llx\n",
 	    d->drm_capset_id, chip_id, caps->va_start, caps->va_size);
 
@@ -642,6 +733,106 @@ gpu_native_context_test(struct gpu_device *d)
 		ret = (int32_t)rsp[1];
 		value = (uint64_t)rsp[4] | ((uint64_t)rsp[5] << 32);
 		passed = ret == 0 && value == chip_id;
+	}
+	if (passed) {
+		/* One step further: real GPU work. A submitqueue, one GEM
+		 * buffer bound in the capset's window, a CP command buffer
+		 * that stores a magic word from a scratch register into
+		 * the buffer, submitted and waited on; then read back. */
+		uint32_t rspw[6];
+		uint32_t queue_id = 0, seq = 5;
+		uint32_t async0 = seqno[2];   /* msm_shmem.async_error */
+		uint64_t bo_iova = va_start + NATIVE_BO_IOVA_OFF;
+		volatile uint32_t *bo = NULL;
+		uint32_t magic = 0;
+		bool gem_ok = false;
+
+		{
+			const uint32_t pl[] = { DRM_IOCTL_MSM_SUBMITQUEUE_NEW, 0, 0, 0 };
+
+			if (native_ccmd(d, shmem, MSM_CCMD_IOCTL_SIMPLE, 2, pl, 4, 20, rspw, 6) &&
+			    (int32_t)rspw[1] == 0)
+				queue_id = rspw[4];
+		}
+		if (queue_id && native_ccmd(d, shmem, MSM_CCMD_GEM_NEW, 3,
+		    (const uint32_t[]){ (uint32_t)bo_iova, (uint32_t)(bo_iova >> 32),
+			(uint32_t)NATIVE_BO_SIZE, (uint32_t)(NATIVE_BO_SIZE >> 32),
+			0, NATIVE_BO_BLOB_ID }, 6, 0, NULL, 0)) {
+			blob = request(d, CMD_RESOURCE_CREATE_BLOB,
+			    (size_t)offsetof(struct gpu_create_blob, entries[0]));
+			blob->hdr.ctx_id = NATIVE_CTX;
+			blob->resource_id = NATIVE_BO_RESOURCE;
+			blob->blob_mem = BLOB_MEM_HOST3D;
+			blob->blob_flags = BLOB_FLAG_USE_MAPPABLE;
+			blob->nr_entries = 0;
+			blob->blob_id = NATIVE_BO_BLOB_ID;
+			blob->size = NATIVE_BO_SIZE;
+			if (gpu_command(d, (size_t)offsetof(struct gpu_create_blob, entries[0]),
+			    sizeof(struct gpu_hdr)) == RESP_OK_NODATA) {
+				struct gpu_map_blob *map = request(d, CMD_RESOURCE_MAP_BLOB, sizeof(*map));
+
+				map->hdr.ctx_id = NATIVE_CTX;
+				map->resource_id = NATIVE_BO_RESOURCE;
+				map->offset = NATIVE_BO_HOSTMEM_OFF;
+				if (gpu_command(d, sizeof(*map),
+				    sizeof(struct gpu_hdr) + 2 * sizeof(uint32_t)) == RESP_OK_MAP_INFO)
+					bo = (volatile uint32_t *)ml_io_map(
+					    HOSTMEM_BASE + NATIVE_BO_HOSTMEM_OFF, NATIVE_BO_SIZE);
+			}
+		}
+		if (bo) {
+			const uint32_t pl[] = { 0x02000000 /* MSM_SUBMIT_FENCE_SN_IN */, queue_id, 1, 1, 1,
+			    3 /* READ|WRITE */, NATIVE_BO_RESOURCE,
+			    (uint32_t)bo_iova, (uint32_t)(bo_iova >> 32),
+			    1 /* MSM_SUBMIT_CMD_BUF */, 0, 0, 40, 0, 0, 0, 0 };
+			uint64_t dl;
+
+			bo[0] = pkt7_hdr(CP_REG_WRITE_OP, 3);
+			bo[1] = 0;	/* tracker */
+			bo[2] = REG_CP_SCRATCH0;
+			bo[3] = NATIVE_MAGIC;
+			bo[4] = pkt7_hdr(CP_REG_TO_MEM_OP, 3);
+			bo[5] = REG_CP_SCRATCH0 | (1 << 18);	/* cnt 1 */
+			bo[6] = (uint32_t)bo_iova;
+			bo[7] = (uint32_t)(bo_iova >> 32);
+			bo[8] = pkt7_hdr(CP_WAIT_MEM_WRITES_OP, 0);
+			bo[9] = pkt7_hdr(CP_WAIT_FOR_IDLE_OP, 0);
+			__builtin_arm_dmb(0xb);
+			(void)native_ccmd(d, shmem, MSM_CCMD_GEM_SUBMIT, 4, pl, 17, 0, NULL, 0);
+			clock_interval_to_deadline(5, NSEC_PER_SEC, &dl);
+			for (;;) {
+				const uint32_t wpl[] = { queue_id, 1 };
+
+				if (!native_ccmd(d, shmem, MSM_CCMD_WAIT_FENCE, seq, wpl, 2, 8, rspw, 2))
+					break;
+				if ((int32_t)rspw[1] == 0) {
+					gem_ok = true;
+					break;
+				}
+				if ((int32_t)rspw[1] != -110 /* -ETIMEDOUT */ ||
+				    mach_absolute_time() > dl)
+					break;
+				seq++;
+			}
+			if (gem_ok) {
+				__builtin_arm_dmb(0xb);
+				magic = bo[0];
+				gem_ok = magic == NATIVE_MAGIC && seqno[2] == async0;
+			}
+			{
+				struct gpu_unmap_blob *unmap = request(d, CMD_RESOURCE_UNMAP_BLOB, sizeof(*unmap));
+				const uint32_t unref_bo[] = { NATIVE_BO_RESOURCE, 0 };
+				const uint32_t cpl[] = { DRM_IOCTL_MSM_SUBMITQUEUE_CLOSE, queue_id };
+
+				unmap->hdr.ctx_id = NATIVE_CTX;
+				unmap->resource_id = NATIVE_BO_RESOURCE;
+				(void)gpu_command(d, sizeof(*unmap), sizeof(struct gpu_hdr));
+				(void)gpu_test_command(d, CMD_RESOURCE_UNREF, 0, unref_bo, sizeof(unref_bo));
+				(void)native_ccmd(d, shmem, MSM_CCMD_IOCTL_SIMPLE, ++seq, cpl, 2, 8, rspw, 2);
+			}
+		}
+		printf("virtio-gpu: native context GEM submit %s (magic 0x%08x, expected 0x%08x, async_error %u)\n",
+		    gem_ok ? "passed" : "failed", magic, NATIVE_MAGIC, seqno[2]);
 	}
 	if (gpu_ready) {
 		if (shmem) {

@@ -29,7 +29,7 @@ end=$(( $(date +%s) + ${RUN:-120} ))
 while kill -0 $qpid 2>/dev/null && [ "$(date +%s)" -lt "$end" ]; do
   { date +%s; for f in "/sys/class/kgsl/kgsl/proc/$qpid"/*; do [ -f "$f" ] && echo "$(basename "$f")=$(cat "$f" 2>/dev/null)"; done
     echo "gpu_busy=$(cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null)"; } >> kgsl.samples
-  grep -qE "VirGL readback|native context GET_PARAM" quest.serial 2>/dev/null && sleep 3 && break
+  grep -qE "VirGL readback|native context (GET_PARAM|GEM submit)" quest.serial 2>/dev/null && sleep 3 && break
   sleep 2
 done
 kill $qpid 2>/dev/null || true; wait $qpid 2>/dev/null || true
