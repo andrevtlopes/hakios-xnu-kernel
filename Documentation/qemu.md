@@ -138,6 +138,29 @@ Mode 4 is a boot diagnostic that replays one Turnip submission. Running arbitrar
 Vulkan programs still requires an XNU user space transport for Mesa's buffer allocation and
 mapping, command submission, and synchronization calls.
 
+#### XNU user space native context
+
+Boot with `virtio_gpu=1 virtio_gpu_user=1` to expose `/dev/hakios-virtgpu` to root. The driver
+reserves an msm context before the console starts rendering, so closing and reopening the device
+does not require a new KGSL address window. This mode takes precedence over the boot replay
+when both are requested. The ioctl ABI is in `include/board/virtio_gpu_user.h`.
+
+The device reports the msm capset and allocates host blobs at client-selected GPU addresses.
+`MAP` returns a shared mapping in the caller's task. The device releases the mapping when the
+buffer or file closes. `COMMAND` submits individual native commands and returns their response
+and error count. There is one open client, one submit queue, and one outstanding GPU fence.
+Wait for the fence before replacing or releasing its buffers. `PRESENT` puts a completed linear
+buffer on scanout 0 and flushes it. Closing the device restores the console scanout.
+
+Build the small QEMU root with `tools/qemu-root.sh` and also pass `virtio_gpu_user_test=1` to
+run `gpufill` and `gputriangle` as separate processes during boot. On the Quest, run `run-shot.sh`
+with `USER_TEST=1 CAPTURE=2`. `gpufill` writes new GPU fill and copy commands from user space,
+checks four different patterns, and presents a solid frame. The second process opens the same
+device and submits the saved Turnip triangle through the user space ABI. The Quest outputs
+matched the expected fill and the earlier Turnip reference image. `gputriangle` still uses the
+saved commands. Compiling and submitting a new draw through a guest Turnip ICD requires the
+Mesa `vdrm` binding and Vulkan synchronization adapter.
+
 Stock QEMU 11.1.4 cannot do this over mmio, for two reasons, both patched in
 `tools/qemu/quest/qemu-virtio-gpu-gl-hostmem.patch` (apply it to a v11.1.4 tree, build only the one module,
 and replace Debian's `hw-display-virtio-gpu-gl.so` with it, keeping the Debian file as `.so.debian`):

@@ -29,10 +29,17 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
+#include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
+#include <sys/conf.h>
+#include <sys/errno.h>
+#include <sys/kauth.h>
+#include <sys/proc.h>
 #include <sys/systm.h>
 #include <sys/board/virtio_gpu.h>
+#include <sys/board/virtio_gpu_user.h>
 #include <console/video_console.h>
+#include <vm/memory_types.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
 
@@ -250,6 +257,7 @@ static struct gpu_device *gpu_driven;   /* the device set going: reset on the wa
 static uint32_t gpu_hz = 30;
 static uint32_t gpu_test_3d;  /* virtio_gpu_test=1 runs one VirGL clear and readback at boot */
 static uint32_t gpu_native_test;  /* 1 through 3: copy tests, 4: Turnip draw replay */
+static uint32_t gpu_user_enabled;
 static bool gpu_native_scanout;   /* the native test put its own frame on scanout 0 */
 
 static inline uint32_t
@@ -383,10 +391,10 @@ gpu_attach(struct gpu_device *d, int slot)
 	/* 2D needs none of the low features; bit 32 is VIRTIO_F_VERSION_1 */
 	uint32_t want = 0;
 
-	if (gpu_test_3d || gpu_native_test) {
+	if (gpu_test_3d || gpu_native_test || gpu_user_enabled) {
 		want |= (1u << VIRTIO_GPU_F_VIRGL);
 	}
-	if (gpu_native_test) {
+	if (gpu_native_test || gpu_user_enabled) {
 		want |= (1u << VIRTIO_GPU_F_CONTEXT_INIT) | (1u << VIRTIO_GPU_F_RESOURCE_BLOB);
 	}
 	reg_write(d, VIRTIO_DRIVER_FEATURES_SEL, 0);
@@ -609,7 +617,7 @@ pkt7_hdr(uint32_t opcode, uint32_t cnt)
  * length, rsp[1] the return value).
  */
 static bool
-native_ccmd(struct gpu_device *d, vm_offset_t shmem, uint32_t cmd, uint32_t seq,
+native_ccmd_ctx(struct gpu_device *d, uint32_t ctx, vm_offset_t shmem, uint32_t cmd, uint32_t seq,
     const uint32_t *payload, unsigned npayload, uint32_t rsp_seed,
     uint32_t *rsp_out, unsigned rsp_words)
 {
@@ -618,12 +626,16 @@ native_ccmd(struct gpu_device *d, vm_offset_t shmem, uint32_t cmd, uint32_t seq,
 		uint32_t words[84];
 	} body;
 	volatile uint32_t *seqno = (volatile uint32_t *)shmem;
-	volatile uint32_t *rsp = (volatile uint32_t *)(shmem + seqno[1]);
+	uint32_t offset = seqno[1];
+	volatile uint32_t *rsp;
 	uint64_t deadline;
 	unsigned i;
 
-	if (npayload > sizeof(body.words) / sizeof(body.words[0]) - 4)
+	if (npayload > sizeof(body.words) / sizeof(body.words[0]) - 4 ||
+	    offset < 2 * sizeof(uint32_t) || (offset & 3) || offset >= NATIVE_SHMEM_SIZE ||
+	    rsp_seed > NATIVE_SHMEM_SIZE - offset || rsp_words > rsp_seed / sizeof(uint32_t))
 		return false;
+	rsp = (volatile uint32_t *)(shmem + offset);
 	body.size = (npayload + 4) * sizeof(uint32_t);
 	body.padding = 0;
 	body.words[0] = cmd;
@@ -636,7 +648,7 @@ native_ccmd(struct gpu_device *d, vm_offset_t shmem, uint32_t cmd, uint32_t seq,
 		rsp[0] = rsp_seed;
 		__builtin_arm_dmb(0xb);
 	}
-	if (!gpu_test_command(d, CMD_SUBMIT_3D, NATIVE_CTX, &body,
+	if (!gpu_test_command(d, CMD_SUBMIT_3D, ctx, &body,
 	    sizeof(body.size) + sizeof(body.padding) + body.size))
 		return false;
 	clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
@@ -654,6 +666,15 @@ native_ccmd(struct gpu_device *d, vm_offset_t shmem, uint32_t cmd, uint32_t seq,
 	return true;
 }
 
+static bool
+native_ccmd(struct gpu_device *d, vm_offset_t shmem, uint32_t cmd, uint32_t seq,
+    const uint32_t *payload, unsigned npayload, uint32_t rsp_seed,
+    uint32_t *rsp_out, unsigned rsp_words)
+{
+	return native_ccmd_ctx(d, NATIVE_CTX, shmem, cmd, seq, payload, npayload,
+	    rsp_seed, rsp_out, rsp_words);
+}
+
 struct native_blob {
 	uint32_t resource;
 	bool created;
@@ -661,15 +682,15 @@ struct native_blob {
 };
 
 /* Create one HOST3D blob for a GEM object and map it into the hostmem window. */
-static volatile uint32_t *
-native_bo_blob(struct gpu_device *d, struct native_blob *state, uint32_t blob_id,
+static bool
+native_blob_map_ctx(struct gpu_device *d, uint32_t ctx, struct native_blob *state, uint32_t blob_id,
     uint32_t size, uint64_t hostmem_off)
 {
 	struct gpu_create_blob *blob = request(d, CMD_RESOURCE_CREATE_BLOB,
 	    (size_t)offsetof(struct gpu_create_blob, entries[0]));
 	struct gpu_map_blob *map;
 
-	blob->hdr.ctx_id = NATIVE_CTX;
+	blob->hdr.ctx_id = ctx;
 	blob->resource_id = state->resource;
 	blob->blob_mem = BLOB_MEM_HOST3D;
 	blob->blob_flags = BLOB_FLAG_USE_MAPPABLE;
@@ -677,35 +698,41 @@ native_bo_blob(struct gpu_device *d, struct native_blob *state, uint32_t blob_id
 	blob->size = size;
 	if (gpu_command(d, (size_t)offsetof(struct gpu_create_blob, entries[0]),
 	    sizeof(struct gpu_hdr)) != RESP_OK_NODATA)
-		return NULL;
+		return false;
 	state->created = true;
 	map = request(d, CMD_RESOURCE_MAP_BLOB, sizeof(*map));
-	map->hdr.ctx_id = NATIVE_CTX;
+	map->hdr.ctx_id = ctx;
 	map->resource_id = state->resource;
 	map->offset = hostmem_off;
 	if (gpu_command(d, sizeof(*map),
 	    sizeof(struct gpu_hdr) + 2 * sizeof(uint32_t)) != RESP_OK_MAP_INFO)
-		return NULL;
+		return false;
 	state->mapped = true;
-	return (volatile uint32_t *)ml_io_map(HOSTMEM_BASE + hostmem_off, size);
+	return true;
 }
 
 static void
-native_release_blob(struct gpu_device *d, const struct native_blob *state, bool keep_resource)
+native_release_blob_ctx(struct gpu_device *d, uint32_t ctx, const struct native_blob *state, bool keep_resource)
 {
 	if (gpu_ready && state->mapped) {
 		struct gpu_unmap_blob *unmap = request(d, CMD_RESOURCE_UNMAP_BLOB, sizeof(*unmap));
 
-		unmap->hdr.ctx_id = NATIVE_CTX;
+		unmap->hdr.ctx_id = ctx;
 		unmap->resource_id = state->resource;
 		(void)gpu_command(d, sizeof(*unmap), sizeof(struct gpu_hdr));
-		/* ml_io_map leaves a permanent kernel mapping; drop only the host mapping. */
 	}
 	if (gpu_ready && state->created && !keep_resource) {
 		const uint32_t unref[] = { state->resource, 0 };
 
 		(void)gpu_test_command(d, CMD_RESOURCE_UNREF, 0, unref, sizeof(unref));
 	}
+}
+
+static void
+native_release_blob(struct gpu_device *d, const struct native_blob *state, bool keep_resource)
+{
+	/* The boot probe uses permanent ml_io_map mappings. */
+	native_release_blob_ctx(d, NATIVE_CTX, state, keep_resource);
 }
 
 static volatile uint32_t *
@@ -717,7 +744,9 @@ native_alloc_bo(struct gpu_device *d, vm_offset_t shmem, uint32_t *seq,
 
 	if (!native_ccmd(d, shmem, MSM_CCMD_GEM_NEW, ++*seq, pl, 6, 0, NULL, 0))
 		return NULL;
-	return native_bo_blob(d, state, blob_id, size, hostmem_off);
+	if (!native_blob_map_ctx(d, NATIVE_CTX, state, blob_id, size, hostmem_off))
+		return NULL;
+	return (volatile uint32_t *)ml_io_map(HOSTMEM_BASE + hostmem_off, size);
 }
 
 static bool
@@ -772,13 +801,13 @@ native_dump_frame(volatile const uint32_t *frame, uint32_t pixels)
 }
 
 static bool
-native_set_scanout(struct gpu_device *d, uint32_t width, uint32_t height, uint32_t format)
+native_set_scanout(struct gpu_device *d, uint32_t resource, uint32_t width, uint32_t height, uint32_t format)
 {
 	struct gpu_set_scanout_blob *scanout = request(d, CMD_SET_SCANOUT_BLOB, sizeof(*scanout));
 
 	scanout->r.width = width;
 	scanout->r.height = height;
-	scanout->resource_id = NATIVE_FRAME_RESOURCE;
+	scanout->resource_id = resource;
 	scanout->width = width;
 	scanout->height = height;
 	scanout->format = format;
@@ -787,13 +816,13 @@ native_set_scanout(struct gpu_device *d, uint32_t width, uint32_t height, uint32
 }
 
 static bool
-native_flush_scanout(struct gpu_device *d, uint32_t width, uint32_t height)
+native_flush_scanout(struct gpu_device *d, uint32_t resource, uint32_t width, uint32_t height)
 {
 	struct gpu_resource_flush *flush = request(d, CMD_RESOURCE_FLUSH, sizeof(*flush));
 
 	flush->r.width = width;
 	flush->r.height = height;
-	flush->resource_id = NATIVE_FRAME_RESOURCE;
+	flush->resource_id = resource;
 	return gpu_command(d, sizeof(*flush), sizeof(struct gpu_hdr)) == RESP_OK_NODATA;
 }
 
@@ -874,8 +903,8 @@ native_frame_test(struct gpu_device *d, vm_offset_t shmem, uint32_t *seq,
 				goto done;
 			}
 		}
-		if ((index == 0 && !native_set_scanout(d, width, height, FORMAT_B8G8R8X8_UNORM)) ||
-		    !native_flush_scanout(d, width, height))
+		if ((index == 0 && !native_set_scanout(d, NATIVE_FRAME_RESOURCE, width, height, FORMAT_B8G8R8X8_UNORM)) ||
+		    !native_flush_scanout(d, NATIVE_FRAME_RESOURCE, width, height))
 			goto done;
 		if (frames > 1)
 			printf("FRAMEBEGIN %u\n", index + 1);
@@ -979,8 +1008,8 @@ native_triangle_test(struct gpu_device *d, vm_offset_t shmem, uint32_t *seq,
 		printf("virtio-gpu: Turnip replay unexpected triangle area (%u pixels)\n", colored);
 		goto done;
 	}
-	passed = native_set_scanout(d, TRIANGLE_WIDTH, TRIANGLE_HEIGHT, FORMAT_R8G8B8X8_UNORM) &&
-	    native_flush_scanout(d, TRIANGLE_WIDTH, TRIANGLE_HEIGHT);
+	passed = native_set_scanout(d, NATIVE_FRAME_RESOURCE, TRIANGLE_WIDTH, TRIANGLE_HEIGHT, FORMAT_R8G8B8X8_UNORM) &&
+	    native_flush_scanout(d, NATIVE_FRAME_RESOURCE, TRIANGLE_WIDTH, TRIANGLE_HEIGHT);
 	if (passed)
 		native_dump_frame(frame, pixels);
 done:
@@ -1256,6 +1285,8 @@ gpu_flusher(void *param __unused, wait_result_t wr __unused)
 	}
 }
 
+#include "virtio_gpu_user.inc"
+
 void
 hakios_virtio_gpu_init(void)
 {
@@ -1274,6 +1305,7 @@ hakios_virtio_gpu_init(void)
 	}
 	(void)PE_parse_boot_argn("virtio_gpu_test", &gpu_test_3d, sizeof(gpu_test_3d));
 	(void)PE_parse_boot_argn("virtio_gpu_native_test", &gpu_native_test, sizeof(gpu_native_test));
+	(void)PE_parse_boot_argn("virtio_gpu_user", &gpu_user_enabled, sizeof(gpu_user_enabled));
 	(void)PE_parse_boot_argn("virtio_gpu_hz", &gpu_hz, sizeof(gpu_hz));
 	if (gpu_hz == 0 || gpu_hz > 120) {
 		gpu_hz = 30;
@@ -1301,10 +1333,12 @@ hakios_virtio_gpu_init(void)
 		if (gpu_ready && gpu_test_3d) {
 			gpu_test_readback(d);
 		}
-		if (gpu_ready && gpu_native_test) {
+		if (gpu_ready && gpu_user_enabled)
+			gpu_user_register(d);
+		else if (gpu_ready && gpu_native_test)
 			gpu_native_context_test(d);
-		}
 		bool shown = gpu_ready && !gpu_native_scanout && gpu_scanout_framebuffer(d);
+		gpu_user.fallback = shown;
 		lck_mtx_unlock(&d->lock);
 		if (shown) {
 			kern_return_t kr = kernel_thread_start(gpu_flusher, NULL, &thread);

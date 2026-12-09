@@ -3,6 +3,7 @@
 # after verifying the GPU copy and submitting the scanout and flush requests.
 # RUN_DIR overrides the directory containing the loader, payload and QEMU modules.
 # CAPTURE=1 writes display.ppm. CAPTURE=2 also writes display-2.ppm (test mode 3).
+# USER_TEST=1 waits for both user space GPU probes.
 # Out: quest.serial, quest.err, quest.trace, kgsl.samples.
 set -eu
 cd "${RUN_DIR:-/data/local/tmp/hakios-virgl-hw}"
@@ -33,6 +34,13 @@ esac
   -monitor none -serial file:quest.serial -no-reboot -nic none -global virtio-mmio.force-legacy=false \
   -trace 'enable=virtio_gpu_cmd_*,file=quest.trace' 2>quest.err &
 qpid=$!
+if [ "${USER_TEST:-0}" = 1 ]; then
+  result='GPU user transport: '
+  success='GPU user transport: passed'
+else
+  result='native context scanout '
+  success='native context scanout passed ('
+fi
 cleanup() {
   kill "$qpid" 2>/dev/null || true
   wait "$qpid" 2>/dev/null || true
@@ -45,13 +53,13 @@ end=$(( $(date +%s) + ${RUN:-120} ))
 while kill -0 $qpid 2>/dev/null && [ "$(date +%s)" -lt "$end" ]; do
   { date +%s; for f in "/sys/class/kgsl/kgsl/proc/$qpid"/*; do [ -f "$f" ] && echo "$(basename "$f")=$(cat "$f" 2>/dev/null)"; done
     echo "gpu_busy=$(cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null)"; } >> kgsl.samples
-  if grep -q 'native context scanout ' quest.serial 2>/dev/null; then
+  if grep -Eq "${result}.*(passed|failed)" quest.serial 2>/dev/null; then
     break
   fi
   sleep 2
 done
-if ! grep -q 'native context scanout passed (' quest.serial 2>/dev/null; then
-  echo 'Native scanout did not pass. Check quest.serial and quest.err.' >&2
+if ! grep -Fq "$success" quest.serial 2>/dev/null; then
+  echo 'GPU test did not pass. Check quest.serial and quest.err.' >&2
   exit 1
 fi
 if [ "${CAPTURE:-0}" != 0 ] && [ ! -s display.ppm ]; then

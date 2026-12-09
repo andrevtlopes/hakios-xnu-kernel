@@ -2238,3 +2238,28 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	}
 	return ret;
 }
+
+/* Map only the verified hostmem interval supplied by the virtio GPU driver.
+ * The character device owns the mapping and releases it on BO or file close. */
+extern "C" void *hakios_virtgpu_map_user(uint64_t phys, uint32_t size, uint64_t *address);
+extern "C" void hakios_virtgpu_unmap_user(void *mapping);
+
+void *
+hakios_virtgpu_map_user(uint64_t phys, uint32_t size, uint64_t *address)
+{
+	IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(phys, size,
+	    kIODirectionInOut | kIOMemoryMapperNone, NULL);
+	IOMemoryMap *map = memory ? memory->createMappingInTask(current_task(), 0,
+	    kIOMapAnywhere | kIOMapInhibitCache) : NULL;
+
+	OSSafeReleaseNULL(memory);
+	if (map)
+		*address = map->getVirtualAddress();
+	return map;
+}
+
+void
+hakios_virtgpu_unmap_user(void *mapping)
+{
+	static_cast<IOMemoryMap *>(mapping)->release();
+}

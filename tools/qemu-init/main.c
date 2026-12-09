@@ -394,6 +394,8 @@ static const struct {
 	{ "draw", "a picture on the screen, through IOSurface and the framebuffer", command_draw },
 	{ NULL, "devices", NULL },
 	{ "input", "[COUNT] what the touch screen and the buttons say", command_input },
+	{ "gpufill", "[present] fill and copy GPU buffers from user space", command_gpufill },
+	{ "gputriangle", "submit a recorded Turnip draw from user space", command_gputriangle },
 	{ "tone", "HZ [SECONDS] a sine wave on the sound device", command_tone },
 };
 
@@ -452,6 +454,20 @@ run(char *text)
  */
 __asm__(".globl _start\n_start:\n\tmov x0, sp\n\tb _start_with_stack\n");
 
+static int
+spawn_gpu_probe(const char *name, const char *option)
+{
+	enum { wait4 = 7, posix_spawn = 244 };
+	char *args[] = { "/sbin/launchd", (char *)name, (char *)option, NULL };
+	char *environment[] = { NULL };
+	int32_t pid = 0, status = 0;
+
+	if (syscall6(posix_spawn, (long)&pid, (long)args[0], 0, (long)args, (long)environment, 0) ||
+	    syscall6(wait4, pid, (long)&status, 0, 0, 0, 0) != pid)
+		return 1;
+	return status != 0;
+}
+
 void start_with_stack(long *stack);
 
 void
@@ -472,7 +488,15 @@ start_with_stack(long *stack)
 			argc--;
 			argv++;
 		}
-		syscall6(SYS_exit, run_words(argc - 1, argv + 1) ? 0 : 127, 0, 0, 0, 0, 0);
+		int status;
+
+		if (same(argv[1], "gpufill"))
+			status = gpufill_run(argc - 1, argv + 1);
+		else if (same(argv[1], "gputriangle"))
+			status = gputriangle_run();
+		else
+			status = run_words(argc - 1, argv + 1) ? 0 : 127;
+		syscall6(SYS_exit, status, 0, 0, 0, 0, 0);
 	}
 	say("\n");
 	say("================================================================\n");
@@ -487,6 +511,19 @@ start_with_stack(long *stack)
 		for (;;) {
 			syscall6(SYS_sigsuspend, 0, 0, 0, 0, 0, 0);
 		}
+	}
+	char bootargs[1024];
+	if (sysctl_string("kern.bootargs", bootargs, sizeof(bootargs))) {
+		char *args[WORDS + 1];
+		int count = split(bootargs, args);
+
+		for (int i = 0; i < count; i++)
+			if (same(args[i], "virtio_gpu_user_test=1")) {
+				int failed = spawn_gpu_probe("gpufill", "present") ||
+				    spawn_gpu_probe("gputriangle", NULL);
+				say(failed ? "GPU user transport: failed\n" : "GPU user transport: passed\n");
+				break;
+			}
 	}
 	say("a shell on the console: help lists what it can do\n");
 	for (;;) {
