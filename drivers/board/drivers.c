@@ -20,6 +20,7 @@
 #include <sys/board/input.h>
 #include <sys/board/sparse.h>
 #include <sys/board/virtio_blk.h>
+#include <sys/board/virtio_gpu.h>
 
 #include "board.h"
 #include "kconfig.h"                    /* (the configuration: CONFIG_NAME 1 or 0, tools/gen_headers.py) */
@@ -158,6 +159,9 @@ hakios_drivers_init(void)
 	/* storage that is not the phone's own */
 	if (CONFIG_VIRTIO_BLK) {
 		hakios_virtio_blk_init();  /* /dev/rvblk0: a disk image of the host (QEMU) */
+	}
+	if (CONFIG_VIRTIO_GPU) {
+		hakios_virtio_gpu_init();  /* the display through QEMU's GPU */
 	}
 	if (CONFIG_SPARSE_IMAGE) {
 		hakios_sparse_init();  /* /dev/rsp0: part of an image too big to hold */

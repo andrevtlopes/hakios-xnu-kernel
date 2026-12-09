@@ -326,6 +326,13 @@ config VIRTIO_BLK
 	help
 	  A virtio block device as /dev/rvblk0 (board/virtio_blk.c).
 
+config VIRTIO_GPU
+	bool "QEMU's GPU"
+	default y
+	help
+	  A virtio GPU as the display, the loader's framebuffer shown through it (board/virtio_gpu.c, virtio_gpu=1);
+	  the way to the host's GPU for a guest's Turnip, to come.
+
 config SPARSE_IMAGE
 	bool "Part of an image too big to hold, as a device"
 	default y

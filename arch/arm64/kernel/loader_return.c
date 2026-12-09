@@ -75,6 +75,7 @@ extern void hakios_virtio_net_quiesce(void);
 extern void hakios_virtio_input_quiesce(void);
 extern void hakios_virtio_sound_quiesce(void);
 extern void hakios_virtio_blk_quiesce(void);
+extern void hakios_virtio_gpu_quiesce(void);
 extern void hakios_var_save_on_return(void);   /* bsd/dev/board/ufs.c: the data volume into the flash */
 void loader_checkpoint(uint64_t n);
 
@@ -638,6 +639,7 @@ loader_return(void)
 	hakios_virtio_input_quiesce();
 	hakios_virtio_sound_quiesce();
 	hakios_virtio_blk_quiesce();
+	hakios_virtio_gpu_quiesce();
 	/*
 	 * A panic's text is first collected in the panic buffer and only later
 	 * flushed to the console; if the console itself is what failed, that

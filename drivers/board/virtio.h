@@ -46,6 +46,7 @@
 /* the kinds of device (VIRTIO_DEVICE_ID) */
 #define VIRTIO_ID_NET                   1
 #define VIRTIO_ID_BLOCK                 2
+#define VIRTIO_ID_GPU                   16
 #define VIRTIO_ID_INPUT                 18
 #define VIRTIO_ID_SOUND                 25
 
@@ -63,5 +64,6 @@ void hakios_virtio_net_quiesce(void);
 void hakios_virtio_input_quiesce(void);
 void hakios_virtio_sound_quiesce(void);
 void hakios_virtio_blk_quiesce(void);
+void hakios_virtio_gpu_quiesce(void);
 
 #endif /* _HAKIOS_VIRTIO_H */
