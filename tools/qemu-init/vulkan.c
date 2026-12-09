@@ -11,19 +11,18 @@
 #define SYS_posix_spawn 244
 #define O_CREATE_WRITE  (0x200 | 0x400 | 1)
 
+/* /gpu/NAME into the file TO */
 static int
-copy_bundle_file(const char *name)
+copy_file(const char *name, const char *to)
 {
-	char from[96] = "/gpu/", to[96] = "/mnt/hakios/";
+	char from[96] = "/gpu/";
 	char bytes[8192];
 	long input, output, got;
 
-	if (length(name) + sizeof("/mnt/hakios/") > sizeof(to))
+	if (length(name) + sizeof("/gpu/") > sizeof(from))
 		return 1;
-	for (size_t i = 0; i <= length(name); i++) {
+	for (size_t i = 0; i <= length(name); i++)
 		from[i + sizeof("/gpu/") - 1] = name[i];
-		to[i + sizeof("/mnt/hakios/") - 1] = name[i];
-	}
 	input = syscall6(SYS_open, (long)from, 0, 0, 0, 0, 0);
 	if (input < 0)
 		return 1;
@@ -50,13 +49,38 @@ copy_bundle_file(const char *name)
 	return got < 0;
 }
 
+static int
+copy_bundle_file(const char *name)
+{
+	char to[96] = "/mnt/hakios/";
+
+	if (length(name) + sizeof("/mnt/hakios/") > sizeof(to))
+		return 1;
+	for (size_t i = 0; i <= length(name); i++)
+		to[i + sizeof("/mnt/hakios/") - 1] = name[i];
+	return copy_file(name, to);
+}
+
 int
 vulkan_chroot_run(int argc, char **argv)
 {
-	char *env[] = { "VK_DRIVER_FILES=/hakios/icd.json", "TU_DEBUG=startup",
+	char *env[9] = { "VK_DRIVER_FILES=/hakios/icd.json", "TU_DEBUG=startup",
 	    "MESA_SHADER_CACHE_DISABLE=1", "HOME=/tmp", NULL };
 	long error;
 
+	/* NAME=VALUE words before the program join its environment */
+	for (size_t used = 4; argc > 2 && used < 8; used++) {
+		size_t i = 0;
+
+		while (argv[1][i] != 0 && argv[1][i] != '=')
+			i++;
+		if (argv[1][i] != '=')
+			break;
+		env[used] = argv[1];
+		env[used + 1] = NULL;
+		argv++;
+		argc--;
+	}
 	if (argc < 2)
 		return 1;
 	long console_fd = syscall6(SYS_open, (long)"/dev/console", 2, 0, 0, 0, 0);
@@ -124,6 +148,33 @@ vulkan_boot_test(unsigned mode)
 	error = syscall6(SYS_mkdir, (long)"/mnt/hakios/lib", 0755, 0, 0, 0, 0);
 	if (error)
 		goto failed;
+	if (mode == 7) {
+		/* Metal finds its plug-in at /System/Library/Extensions/HakiosMetal.bundle, and the runtime disk is
+		 * read-only: a ramfs over that directory holds the bundle (and hides the runtime's own extensions,
+		 * which a process on this GPU has no use for) */
+		/* (the runtime disk lacks /usr/lib/libobjc-trampolines.dylib, which the plug-in's stand-ins need: dyld
+		 * finds it by its leaf name in /hakios/lib) */
+		char *api[] = { "/sbin/launchd", "vkchroot", "DYLD_LIBRARY_PATH=/hakios/lib", "/hakios/metal-api", NULL };
+		step = "mount extensions";
+		error = syscall6(SYS_mount, (long)"ramfs", (long)"/mnt/System/Library/Extensions", 0, (long)"ramfs", 0, 0);
+		if (error)
+			goto failed;
+		step = "HakiosMetal.bundle";
+		error = syscall6(SYS_mkdir, (long)"/mnt/System/Library/Extensions/HakiosMetal.bundle", 0755, 0, 0, 0, 0);
+		if (error)
+			goto failed;
+		if (copy_file("HakiosMetal", "/mnt/System/Library/Extensions/HakiosMetal.bundle/HakiosMetal") ||
+		    copy_file("HakiosMetal.plist", "/mnt/System/Library/Extensions/HakiosMetal.bundle/Info.plist"))
+			goto failed;
+		step = "libobjc-trampolines.dylib";
+		if (copy_file("libobjc-trampolines.dylib", "/mnt/hakios/lib/libobjc-trampolines.dylib"))
+			goto failed;
+		step = "metal-api";
+		if (copy_bundle_file("metal-api") || run_in_runtime(api))
+			goto failed;
+		say("Metal guest: passed\n");
+		return;
+	}
 	if (mode == 6) {
 		char *stereo[] = { "/sbin/launchd", "vkchroot", "/hakios/metal-stereo", NULL };
 		step = "metal-stereo";
@@ -162,7 +213,7 @@ vulkan_boot_test(unsigned mode)
 	say("Vulkan guest: passed\n");
 	return;
 failed:
-	say(mode == 6 ? "Metal guest: failed at " : "Vulkan guest: failed at ");
+	say(mode >= 6 ? "Metal guest: failed at " : "Vulkan guest: failed at ");
 	say(step);
 	if (error) {
 		say(": ");

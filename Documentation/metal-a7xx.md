@@ -194,6 +194,25 @@ Then the 2D engine scales each eye's layer into its half of a 1024×512 linear f
 (`HAKIOS_VGPU_PRESENT`, RGBX) puts the frame on the scanout. `CAPTURE=1` saves it as `display.ppm`, which shows the
 atlas's two halves side by side, as drawn by the Metal driver in the guest.
 
+**The Metal API in the guest.** `tools/guest-metal-api.m` uses only Metal's public API. Inside HakiOS on the Quest,
+`MTLCreateSystemDefaultDevice()` returns `HakiosMetalDevice` "Adreno (hakios-metal, chip 0x43050b00)", and a
+`MTLBlitCommandEncoder` copy and fill of shared buffers checks out byte for byte (2026-12-09). Metal finds the plug-in
+as it finds any driver:
+1. The kernel's `IOAcceleratorES` (`sgx`) carries `MetalPluginName` = HakiosMetal, given boot-arg `metal=1`.
+   `metal_all=1` shows the device to a process other than the window server.
+2. Metal then loads `/System/Library/Extensions/HakiosMetal.bundle`.
+
+The guest's setup, boot mode `virtio_gpu_metal_api_test=1` (`tools/qemu-init/vulkan.c`, mode 7):
+- The runtime disk is read-only, so a ramfs over `/System/Library/Extensions` holds the bundle.
+- The disk also lacks `/usr/lib/libobjc-trampolines.dylib`, which the plug-in's stand-ins need. The guest copies it
+  from the visionOS rootfs into `/hakios/lib`, and the test runs with `DYLD_LIBRARY_PATH=/hakios/lib`. `vkchroot`
+  passes `NAME=VALUE` words before the program into its environment.
+
+The plug-in and the test are arm64e, as the dylib and visionOS's own processes are, and both are signed ad hoc:
+dyld refuses an unsigned bundle. `OUT=DIR components/metal/plugin/tools/guest-metal.sh` builds them, without Mesa so
+far: pipelines are refused. Pack DIR with `HAKIOS_QEMU_GPU_BUNDLE=DIR tools/qemu-root.sh`, and boot with
+`metal=1 metal_all=1 virtio_gpu_user=1 virtio_gpu_metal_api_test=1` and `METAL_TEST=1` for `run-shot.sh`.
+
 ## Bring-up
 
 1. **One table per chip.** Make the chip facts and the moved registers depend on the chip id, keeping the
