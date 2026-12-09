@@ -519,21 +519,22 @@ start_with_stack(long *stack)
 		char *args[WORDS + 1];
 		int count = split(bootargs, args);
 
-		for (int i = 0; i < count; i++)
-			if (same(args[i], "virtio_gpu_vulkan_test=1") ||
-			    same(args[i], "virtio_gpu_vulkan_test=2") ||
-			    same(args[i], "virtio_gpu_vulkan_test=3") ||
-			    same(args[i], "virtio_gpu_vulkan_test=4")) {
-				vulkan_boot_test(same(args[i], "virtio_gpu_vulkan_test=1") ? 1 :
-				    same(args[i], "virtio_gpu_vulkan_test=2") ? 2 :
-				    same(args[i], "virtio_gpu_vulkan_test=3") ? 3 : 4);
-				break;
+		const char vulkan_arg[] = "virtio_gpu_vulkan_test=";
+		for (int i = 0; i < count; i++) {
+			if (length(args[i]) == sizeof(vulkan_arg) &&
+			    bytes_same(args[i], vulkan_arg, sizeof(vulkan_arg) - 1)) {
+				char mode = args[i][sizeof(vulkan_arg) - 1];
+				if (mode >= '1' && mode <= '5') {
+					vulkan_boot_test((unsigned)(mode - '0'));
+					break;
+				}
 			} else if (same(args[i], "virtio_gpu_user_test=1")) {
 				int failed = spawn_gpu_probe("gpufill", "present") ||
 				    spawn_gpu_probe("gputriangle", NULL);
 				say(failed ? "GPU user transport: failed\n" : "GPU user transport: passed\n");
 				break;
 			}
+		}
 	}
 	say("a shell on the console: help lists what it can do\n");
 	for (;;) {

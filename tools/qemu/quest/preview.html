@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>HakiOS scanout</title>
+<style>
+ html,body { margin:0; background:#111; color:white; height:100%; }
+ body { display:grid; place-items:center; font:16px system-ui; }
+ canvas { width:min(100vw, 133vh); height:auto; max-height:100vh; object-fit:contain; }
+ [hidden] { display:none }
+</style>
+<canvas hidden></canvas><p>Waiting for guest scanout</p>
+<script>
+const canvas = document.querySelector("canvas");
+const status = document.querySelector("p");
+const context = canvas.getContext("2d");
+const decoder = new TextDecoder();
+let image;
+let etag;
+let interval = 250;
+let unchanged = 0;
+
+async function frame() {
+  const start = performance.now();
+  try {
+    const headers = etag ? {"If-None-Match":etag} : {};
+    const response = await fetch("/frame", {cache:"no-store", headers});
+    const requestedInterval = Number(response.headers.get("X-Preview-Interval-Ms"));
+    if (requestedInterval >= 34 && requestedInterval <= 250)
+      interval = requestedInterval;
+    if (response.status === 304) {
+      unchanged++;
+    } else if (response.ok) {
+      const pixels = new Uint8Array(await response.arrayBuffer());
+      const header = decoder.decode(pixels.subarray(0,64)).match(/^P6\n(\d+) (\d+)\n255\n/);
+      if (!header) throw new Error("Invalid frame");
+      const [,w,h] = header.map(Number);
+      if (pixels.length !== header[0].length + w*h*3) throw new Error("Incomplete frame");
+      if (!image || image.width !== w || image.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+        image = context.createImageData(w,h);
+      }
+      for (let s=header[0].length,d=0; s<pixels.length; s+=3,d+=4) {
+        image.data[d]=pixels[s]; image.data[d+1]=pixels[s+1]; image.data[d+2]=pixels[s+2];
+        image.data[d+3]=255;
+      }
+      context.putImageData(image,0,0);
+      canvas.hidden = false;
+      status.hidden = true;
+      etag = response.headers.get("ETag");
+      unchanged = 0;
+    } else {
+      unchanged++;
+    }
+  } catch (error) {
+    unchanged++;
+    console.debug(error);
+  } finally {
+    const delay = unchanged >= 4 ? 250 : interval;
+    setTimeout(frame, Math.max(0, delay - (performance.now() - start)));
+  }
+}
+frame();
+</script>

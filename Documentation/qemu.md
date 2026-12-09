@@ -239,6 +239,46 @@ command-line entry point enabled for the guest. The launcher runs
 `vkcube --wsi display --c 90 --suppress_popups`. The Quest run completed all 90
 800×600 presents and restored the console.
 
+### On-device browser preview
+
+The Quest can serve QEMU's preview from Android loopback without an ADB reverse
+mapping or a server on the computer. Build the ARM64 server in the existing
+Docker image and copy it with the shared browser page into the preview run
+directory. Use a payload built with `virtio_gpu_vulkan_test=5` and the optional
+`vkcube` bundle for a 900-frame demonstration.
+
+```sh
+mkdir -p build/quest/preview-local
+kiri run --rm -v "$PWD/tools/qemu/quest:/src:ro" \
+  -v "$PWD/build/quest/preview-local:/out" mesa-sid-build \
+  cc -std=c11 -O2 -Wall -Wextra -Werror -static -o /out/preview-local /src/preview-local.c
+adb push build/quest/preview-local/preview-local tools/qemu/quest/preview.html \
+  /data/local/tmp/hakios-virgl-preview/
+adb shell 'cd /data/local/tmp/hakios-virgl-preview &&
+  chmod 755 preview-local &&
+  (nohup ./preview-local preview.html preview.ppm >preview-server.log 2>&1 </dev/null &
+    echo $! >preview-server.pid)'
+```
+
+Stage the mode 5 payload and `run-shot.sh` in the same directory. Open
+`http://127.0.0.1:8796/` in Quest Browser, then start the demonstration:
+
+```sh
+adb shell 'cd /data/local/tmp/hakios-virgl-preview &&
+  (PREVIEW=1 VULKAN_TEST=1 RUN=180 RUN_DIR=$PWD \
+    RUNTIME_DISK=/data/local/tmp/hakios/visionos-disk.apfs \
+    nohup sh ./run-shot.sh >preview-run.log 2>&1 </dev/null &)'
+```
+
+The on-device page requests the latest complete capture every 34 ms during
+playback. It skips drawing when the server returns HTTP 304 and slows to 250 ms
+after four responses without a fresh frame. The USB fallback keeps its 250 ms
+interval. The browser holds the last frame after the demo stops.
+To stop the server, go to the preview run directory and run
+`kill "$(cat preview-server.pid)"` in the Quest shell.
+
+### QEMU virtio-mmio support
+
 Stock QEMU 11.1.4 cannot do this over mmio, for two reasons, both patched in
 `tools/qemu/quest/qemu-virtio-gpu-gl-hostmem.patch` (apply it to a v11.1.4 tree, build only the one module,
 and replace Debian's `hw-display-virtio-gpu-gl.so` with it, keeping the Debian file as `.so.debian`):

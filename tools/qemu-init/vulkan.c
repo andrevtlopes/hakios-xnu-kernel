@@ -106,7 +106,7 @@ vulkan_boot_test(unsigned mode)
 	char *present[] = { "/sbin/launchd", "vkchroot", "/hakios/vkdisplay", "--present", NULL };
 	char *preview[] = { "/sbin/launchd", "vkchroot", "/hakios/vkdisplay", "--preview", NULL };
 	char *cube[] = { "/sbin/launchd", "vkchroot", "/hakios/vkcube", "--wsi", "display",
-	    "--c", "90", "--suppress_popups", NULL };
+	    "--c", mode == 5 ? "900" : "90", "--suppress_popups", NULL };
 	char *triangle[] = { "/sbin/launchd", "vkchroot", "/hakios/vk-triangle",
 	    "/hakios/triangle.vert.spv", "/hakios/triangle.frag.spv", "--present-alternating", NULL };
 	const char *step = "mount runtime";
@@ -140,6 +140,7 @@ vulkan_boot_test(unsigned mode)
 		failed = run_in_runtime(preview);
 		break;
 	case 4:
+	case 5:
 		step = "vkcube";
 		failed = copy_bundle_file("vkcube") || run_in_runtime(cube);
 		break;
