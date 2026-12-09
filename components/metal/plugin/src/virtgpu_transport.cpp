@@ -52,6 +52,12 @@ public:
         return invoke(fd_, HAKIOS_VGPU_MAP, &m) ? nullptr : reinterpret_cast<void*>(uintptr_t(m.address));
     }
     void unmap(uint32_t, void*) override {} // HAKIOS_VGPU_CLOSE releases the mapping.
+    int present(uint32_t handle, uint32_t width, uint32_t height) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!valid(handle)) return ENOENT;
+        hakios_vgpu_present p{handle, width, height, HAKIOS_VGPU_RGBX};
+        return invoke(fd_, HAKIOS_VGPU_PRESENT, &p);
+    }
 
     int call(uint32_t request, void* arg, size_t bytes) override {
         std::lock_guard<std::mutex> lock(mutex_);

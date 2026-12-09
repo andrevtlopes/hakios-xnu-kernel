@@ -190,6 +190,10 @@ framebuffer fetches across seven tiles, and checks the resolved image.
 (`METAL_TEST=1 tools/qemu/quest/run-shot.sh`). On 2026-12-09 it passed in HakiOS on the Quest, as the `stereo` kgsl-probe
 stage does on Android.
 
+Then the 2D engine scales each eye's layer into its half of a 1024×512 linear frame. `Gpu::present`
+(`HAKIOS_VGPU_PRESENT`, RGBX) puts the frame on the scanout. `CAPTURE=1` saves it as `display.ppm`, which shows the
+atlas's two halves side by side, as drawn by the Metal driver in the guest.
+
 ## Bring-up
 
 1. **One table per chip.** Make the chip facts and the moved registers depend on the chip id, keeping the

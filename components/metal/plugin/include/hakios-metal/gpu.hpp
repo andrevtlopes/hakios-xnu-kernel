@@ -9,6 +9,7 @@
 #pragma once
 
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -114,6 +115,9 @@ public:
     virtual void unmap(uint32_t handle, void* address) = 0;
     // now, in nanoseconds of the clock the driver's deadlines are in (mach_continuous_time on the phone)
     virtual int64_t nowNs() = 0;
+    // HANDLE's first WIDTH x HEIGHT pixels (RGBX, rows WIDTH*4 bytes) on the display; ENOTSUP where there is none to put
+    // them on (only the guest's virtio-gpu has one: virtgpu_transport.cpp)
+    virtual int present(uint32_t handle, uint32_t width, uint32_t height) { (void)handle, (void)width, (void)height; return ENOTSUP; }
 };
 
 // HakiosGPU's user client (Darwin only: src/iokit_transport.cpp). nullptr when there is no such service: no gpu=1,
@@ -184,6 +188,8 @@ public:
 
     // what the driver says about the GPU (kParam...): 0 and *value, or an errno
     int param(uint32_t which, uint64_t* value);
+    // BO's first WIDTH x HEIGHT RGBX pixels on the display (Transport::present): 0, or an errno
+    int present(const Bo& bo, uint32_t width, uint32_t height) { return t_->present(bo.handle(), width, height); }
     // the chip id without the speed bin above it: 0x06030500 on the phone, 0 if the driver does not say
     uint32_t chipId();
     // how many times the kernel has reset a hung GPU in this run (0 when it cannot say)

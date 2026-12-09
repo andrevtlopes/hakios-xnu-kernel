@@ -6,7 +6,8 @@
 #include "hakios-metal/texture.hpp"
 
 namespace hakios::metal {
-inline bool stereoPass(Gpu& gpu, const Program& program, std::string& why) {
+// EYES_OUT, when given, gets the rendered 2-layer target
+inline bool stereoPass(Gpu& gpu, const Program& program, std::string& why, std::shared_ptr<Texture>* eyesOut = nullptr) {
     auto queue = CommandQueue::make(gpu, &why);
     if (!queue) return false;
     TextureDesc desc;
@@ -60,6 +61,7 @@ inline bool stereoPass(Gpu& gpu, const Program& program, std::string& why) {
             }
         }
     }
+    if (eyesOut) *eyesOut = eyes;
     printf("stereo   ok chip %#x, stereo atlas composite, 4096 exact pixels per eye\n", gpu.chipId());
     return true;
 }
