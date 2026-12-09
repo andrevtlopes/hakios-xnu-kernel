@@ -1908,6 +1908,11 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             fault("stencil state with no separate stencil buffer beside a depth buffer: what this GPU model runs is the S8 plane of a Depth32Float_Stencil8 texture");
             return false;
         }
+        if ((stencilInfo & A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL) != 0 && isA7xx(chipId_) &&
+            ((stencilInfo >> a7xx::RB_STENCIL_INFO_TILEMODE_SHIFT) & 3u) != a7xx::kTile6_3) {
+            fault("an A7XX stencil buffer whose RB_STENCIL_INFO.TILEMODE is not TILE6_3: the plane is laid out TILE6_3");
+            return false;
+        }
         if ((stencilInfo & A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL) != 0) {
             const uint64_t spitch = uint64_t(reg(REG_A6XX_RB_STENCIL_INFO + 1) & 0xfff) << 6, sbase = reg64(REG_A6XX_RB_STENCIL_INFO + 3);
             const uint32_t br = reg(REG_A6XX_GRAS_SC_WINDOW_SCISSOR_BR);
@@ -1928,6 +1933,11 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             if (depthFormat != DEPTH6_32 || fieldOf(reg(REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO), A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__MASK, 0) != depthFormat) {
                 fault(text("depth format %llu in RB_DEPTH_BUFFER_INFO and %llu in GRAS_SU_DEPTH_BUFFER_INFO: DEPTH6_32 in both is what this GPU model runs", depthFormat,
                            fieldOf(reg(REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO), A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__MASK, 0)));
+                return false;
+            }
+            // (A7XX: the tile mode is the register's; anything but TILE6_3 reads the tiled plane as something else)
+            if (isA7xx(chipId_) && ((reg(REG_A6XX_RB_DEPTH_BUFFER_INFO) >> a7xx::RB_DEPTH_BUFFER_INFO_TILEMODE_SHIFT) & 3u) != a7xx::kTile6_3) {
+                fault("an A7XX depth buffer whose RB_DEPTH_BUFFER_INFO.TILEMODE is not TILE6_3: the plane is laid out TILE6_3");
                 return false;
             }
             for (uint32_t r : {REG_A6XX_RB_DEPTH_BUFFER_INFO, REG_A6XX_RB_DEPTH_BUFFER_PITCH, REG_A6XX_RB_DEPTH_BUFFER_BASE, REG_A6XX_RB_DEPTH_CNTL, REG_A6XX_GRAS_SU_DEPTH_CNTL}) {

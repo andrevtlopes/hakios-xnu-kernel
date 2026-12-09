@@ -7456,6 +7456,72 @@ TEST(amplified_draws_and_layered_passes_outside_what_is_served_are_refused) {
     }
 }
 
+// a layered pass's depth: a Depth32Float 2D array of as many layers, RB_DEPTH_BUFFER_ARRAY_PITCH its layer, the Clear
+// filling each layer; a plain depth, too few layers and a stencil beside it refused
+TEST(a_layered_pass_takes_a_depth_array_of_its_layers) {
+    using namespace a6xx;
+    Rig r(0x43050b00);
+    auto t = arrayTarget(r, 2);
+    auto depthArray = [&](uint32_t layers) {
+        TextureDesc d;
+        d.type = TextureType::k2DArray;
+        d.format = PixelFormat::kDepth32Float;
+        d.width = 64;
+        d.height = 64;
+        d.depth = layers;
+        d.usage = kTextureUsageRenderTarget;
+        std::string why;
+        auto z = Texture::make(*r.gpu, d, &why);
+        CHECK(z != nullptr);
+        if (z == nullptr) std::printf("       %s\n", why.c_str());
+        return z;
+    };
+    auto z = depthArray(2);
+    if (z == nullptr) return;
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.layers = 2;
+    pass.depth = z.get();
+    pass.depthLoad = LoadAction::kClear;
+    pass.depthStore = StoreAction::kStore;
+    pass.clearDepth = 1.0;
+    Draw dr = wholeDraw();
+    dr.views = 2;
+    dr.depth = DepthState{1, true};   // Less, write
+    render::Options o;
+    o.gen = 7;
+    Encoded e(r, colorProgram(), pass, dr, o);
+    CHECK(e.ok);
+    if (!e.ok) std::printf("       %s\n", e.error.c_str());
+    CHECK_EQ(e.reg(REG_A6XX_RB_DEPTH_BUFFER_INFO), 4u | 3u << 5);   // DEPTH6_32, A7XX's TILEMODE TILE6_3
+    CHECK_EQ(e.reg(REG_A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH), uint32_t(z->sliceBytes() >> 6));
+    CHECK_EQ(uint64_t(e.reg(REG_A6XX_RB_DEPTH_BUFFER_BASE)) | uint64_t(e.reg(REG_A6XX_RB_DEPTH_BUFFER_BASE + 1)) << 32, z->gpuAddress());
+    // the Clear: one CP_BLIT a layer, the second at the second layer
+    size_t b0 = e.find(CP_BLIT), b1 = b0 == size_t(-1) ? b0 : e.find(CP_BLIT, b0 + 1);
+    CHECK(b0 != size_t(-1) && b1 != size_t(-1) && e.find(CP_BLIT, b1 + 1) == size_t(-1));
+    CHECK_EQ(uint64_t(e.reg(REG_A6XX_RB_2D_DST)) | uint64_t(e.reg(REG_A6XX_RB_2D_DST + 1)) << 32, z->gpuAddress() + z->sliceBytes());
+    auto cb = drawOnce(r, colorProgram(), pass, dr, o);
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    CHECK_EQ(r.fake->stats().tiledFills, 2u);
+    {   // a plain depth texture
+        auto flat = depthTarget(r);
+        RenderPass p = pass;
+        p.depth = flat.get();
+        Encoded f(r, colorProgram(), p, dr, o);
+        CHECK(!f.ok);
+        CHECK(has(f.error, "a single-sample depth 2D array holding all of them"));
+    }
+    {   // a depth array of one layer
+        auto one = depthArray(1);
+        RenderPass p = pass;
+        p.depth = one.get();
+        Encoded f(r, colorProgram(), p, dr, o);
+        CHECK(!f.ok);
+        CHECK(has(f.error, "a single-sample depth 2D array holding all of them"));
+    }
+}
+
 TEST(a_layered_clear_fills_every_layer) {
     Rig r(0x43050b00);
     auto t = arrayTarget(r, 2);

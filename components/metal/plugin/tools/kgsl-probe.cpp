@@ -25,6 +25,9 @@
 //   ampfs    the view index in the FS: tri_color_vs with tri_amp_fs (the VS's colours for view 0, blue for view 1) with 2
 //            views into a 2-layer target cleared to transparent black: as many pixels drawn in each layer, every one of
 //            layer 1 blue, layer 0 in the VS's colours (some red); then 1 view: layer 0 again in the colours, not blue
+//   zviews   a depth array in a layered pass: tri_amp_vs with 2 views (Less, writing) over a 2-layer Depth32Float array
+//            cleared to 1, then tri_color joining the pass at the same z: Less refuses all of it, layer 0 stays red and
+//            layer 1 blue; each layer's depth plane holds as many 0.0 as its layer has pixels drawn
 //   tex      the whole 64x64 quad (six vertices) with tri_tex's FS sampling a 4x4 texture nearest/clamp at tri_color's
 //            varying: every pixel must be one of the 16 texels, and exactly the ten reachable ones must be seen (the FS prefetch and the
 //            texture and sampler state on this GPU)
@@ -649,6 +652,92 @@ bool ampFsStage(Gpu& gpu) {
     return true;
 }
 
+bool zViewsRun(Gpu& gpu, uint32_t L) {
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    if (!queue) return fail("zviews", "no queue: " + why);
+    TextureDesc d;
+    d.type = TextureType::k2DArray;
+    d.width = 64;
+    d.height = 64;
+    d.depth = 2;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto t = Texture::make(gpu, d, &why);
+    if (!t) return fail("zviews", "no 2D array: " + why);
+    TextureDesc zd = d;
+    zd.format = PixelFormat::kDepth32Float;
+    zd.usage = kTextureUsageRenderTarget;
+    auto z = Texture::make(gpu, zd, &why);
+    if (!z) return fail("zviews", "no depth array: " + why);
+    memset(t->contents(), 0xa5, t->buffer()->length());
+    memset(z->contents(), 0xa5, z->buffer()->length());
+    const Program amp{kernels::tri_amp_vs_air, kernels::tri_color_fs_air, Linkage{}, "tri_amp"};
+    const Program plain{kernels::tri_color_vs_air, kernels::tri_color_fs_air, Linkage{}, "tri_color"};
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.layers = L;
+    pass.load = LoadAction::kClear;
+    pass.clearColor[1] = 1.0;
+    pass.clearColor[3] = 1.0;
+    pass.depth = z.get();
+    pass.depthLoad = LoadAction::kClear;
+    pass.depthStore = StoreAction::kStore;
+    pass.clearDepth = 1.0;
+    Draw draw;
+    draw.vertexCount = 3;
+    draw.views = L;
+    draw.viewport = Viewport{0, 0, 64, 64, 0, 1};
+    draw.depth = DepthState{1, true};   // Less, write
+    auto cb = queue->commandBuffer();
+    if (!cb->draw(amp, pass, draw, Bindings{}, Bindings{})) return fail("zviews", "refused: " + cb->error());
+    RenderPass join = pass;   // the second draw joins the pass: Load, not a Clear that would begin another
+    join.load = LoadAction::kLoad;
+    join.depthLoad = LoadAction::kLoad;
+    if (!cb->draw(plain, join, draw, Bindings{}, Bindings{})) return fail("zviews", "second draw refused: " + cb->error());
+    cb->commit();
+    cb->waitUntilCompleted();
+    if (cb->status() != CommandBuffer::kCompleted) return fail("zviews", "status " + std::to_string(int(cb->status())) + ": " + cb->error());
+    const uint8_t green[4] = {0x00, 0xff, 0x00, 0xff}, want[2][4] = {{0xff, 0x00, 0x00, 0xff}, {0x00, 0x00, 0xff, 0xff}};
+    uint32_t drawn[2] = {};
+    char m[200];
+    for (uint32_t layer = 0; layer < L; layer++) {
+        for (uint32_t y = 0; y < 64; y++) {
+            for (uint32_t x = 0; x < 64; x++) {
+                const uint8_t* p = static_cast<const uint8_t*>(t->contents()) + layer * t->sliceBytes() + y * t->bytesPerRow() + x * 4;
+                if (memcmp(p, green, 4) == 0) continue;
+                drawn[layer]++;
+                if (memcmp(p, want[layer], 4) != 0) {
+                    snprintf(m, sizeof m, "layer %u pixel (%u,%u) is %02x%02x%02x%02x, not %02x%02x%02x%02x (the second draw passed the depth test?)", layer, x, y,
+                             p[0], p[1], p[2], p[3], want[layer][0], want[layer][1], want[layer][2], want[layer][3]);
+                    return fail("zviews", m);
+                }
+            }
+        }
+    }
+    // (the whole triangle: 2016 pixels, as the draw stage counts it without depth -- a depth test reading what the Clear did
+    // not leave there drops pixels, as a 740 depth buffer without its TILEMODE did)
+    if (drawn[0] != 2016 || (L == 2 && drawn[0] != drawn[1])) return fail("zviews", "layers drew " + std::to_string(drawn[0]) + " and " + std::to_string(drawn[1]) + " pixels");
+    // the depth planes (tiled: positions scrambled, counts kept): as many 0.0 as pixels drawn, the rest of 64x64 1.0
+    for (uint32_t layer = 0; layer < L; layer++) {
+        const auto* f = reinterpret_cast<const float*>(static_cast<const uint8_t*>(z->contents()) + layer * z->sliceBytes());
+        uint32_t zeros = 0, ones = 0;
+        for (uint64_t i = 0; i < z->sliceBytes() / 4; i++) {
+            if (f[i] == 0.0f) zeros++;
+            else if (f[i] == 1.0f) ones++;
+        }
+        if (zeros != drawn[layer] || ones < 64 * 64 - drawn[layer]) {
+            snprintf(m, sizeof m, "%u layer(s): depth layer %u: %u at 0.0 and %u at 1.0 (want %u and at least %u)", L, layer, zeros, ones, drawn[layer], 64 * 64 - drawn[layer]);
+            return fail("zviews", m);
+        }
+    }
+    printf("zviews   ok a %u-layer depth array in a %u-view pass: %u pixels a layer at depth 0, the second draw refused by Less in both, %.3f ms on the GPU\n",
+           L, L, drawn[0], cb->gpuNanoseconds() / 1e6);
+    return true;
+}
+
+// one layer and one view first (the depth attachment on the A7XX at all), then two
+bool zViewsStage(Gpu& gpu) { return zViewsRun(gpu, 1) && zViewsRun(gpu, 2); }
+
 bool texStage(Gpu& gpu) {
     std::string why;
     auto queue = CommandQueue::make(gpu, &why);
@@ -736,7 +825,7 @@ int main(int argc, char** argv) {
     }
     Gpu gpu(std::move(t));
     struct Stage { const char* name; bool (*fn)(Gpu&); };
-    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage}, {"views", viewsStage}, {"amp", ampStage}, {"ampfs", ampFsStage}};
+    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"blend", blendStage}, {"tex", texStage}, {"views", viewsStage}, {"amp", ampStage}, {"ampfs", ampFsStage}, {"zviews", zViewsStage}};
     std::vector<const Stage*> chosen;
     for (int i = 1; i < argc; i++) {
         for (const Stage& s : stages) if (!strcmp(argv[i], s.name)) chosen.push_back(&s);

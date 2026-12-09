@@ -77,6 +77,7 @@ The driver runs on the Quest 3 as a plain Android program, through `src/kgsl_tra
 | views | hardware multiview: `tri_color` with `Draw::views` 2 into a 2-layer `RenderPass::layers` 2D array cleared green; then 1 view | both layers hold the same 2016-pixel triangle; with 1 view layer 1 stays green; 0.33 ms on the GPU |
 | amp | `tri_amp_vs` reads `[[amplification_id]]` (red for view 0, blue otherwise), 2 views into 2 layers; then 1 view | layer 0's triangle red and layer 1's blue; with 1 view red (view 0); 0.32 ms on the GPU |
 | ampfs | `tri_color_vs` with `tri_amp_fs`, which reads `[[amplification_id]]` (the VS's colours for view 0, blue otherwise), 2 views into 2 layers; then 1 view | as many pixels in each layer, layer 1's all blue, layer 0's the VS's colours; with 1 view the colours (view 0); 0.36 ms on the GPU |
+| zviews | a Depth32Float 2D array in the pass (Less, writing): `tri_amp_vs` then `tri_color` at the same z; 1 layer and 1 view, then 2 and 2 | the whole triangle (2016 pixels) a layer in the first draw's colour, the second refused everywhere; each depth plane 2016 at 0.0, the rest 1.0; 0.33 ms on the GPU |
 
 The A7xx compute stream is computerator's A7XX path (`include/hakios-metal/a7xx.hpp`, `compute::Options::gen`): the
 moved registers, `SP_CS_WGE_CNTL` and `SP_CS_WIE_CNTL_0/1` in place of the HLSQ pair, `SP_CS_NDRANGE_7`, the A7XX cache
@@ -131,7 +132,12 @@ plus `python3-venv`/`python3-packaging`, with `XNUDEPS` the repository's `build/
 (`make tests/fixtures/NAME_air.hpp MESA_BUILD=... MESA_SRC=... LLVM_AS=llvm-as-22`); this build reproduces the committed
 `tri_color_vs_air.hpp` word for word.
 
-Next: GMEM on A7XX; depth in a layered pass.
+Depth on A7XX: `RB_DEPTH_BUFFER_INFO` gained `TILEMODE` (bits 5-6) and `RB_STENCIL_INFO` its own (bits 2-3); turnip writes
+`TILE6_3`. Left 0, the 740 tested and wrote depth as linear over the tiled plane the 2D engine clears: a draw over a
+cleared depth kept 120 of its 2016 pixels. A layered pass takes a single-sample depth 2D array of at least its layers
+(`RB_DEPTH_BUFFER_ARRAY_PITCH` its layer, the Clear filling each); a stencil or resolve beside it is still refused.
+
+Next: GMEM on A7XX; stencil in a layered pass.
 
 ## Bring-up
 

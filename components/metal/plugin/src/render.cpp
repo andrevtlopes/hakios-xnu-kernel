@@ -1057,12 +1057,13 @@ void clearStream(pm4::Stream& stream, const Texture& target, const ClearWords& c
 // the depth's float bits in SOLID_C0; the 2D engine sees FMT6_32_FLOAT, TILE6_3 as the image is laid out), then what
 // tu_clear_sysmem_attachment does after a depth clear (tu_clear_blit.cc:4480-4483): the colour CCU cleaned -- the 2D
 // engine writes through it -- and the depth CCU cleaned and invalidated, so the draw's depth test reads the fill
+// (LAYERS: a layered pass's depth, each of its layers filled from SLICE on, then the one flush)
 void depthClearStream(pm4::Stream& stream, const Texture& depth, double clearDepth, uint64_t table, uint32_t level = 0, uint32_t slice = 0,
-                      uint32_t gen = 6) {
+                      uint32_t gen = 6, uint32_t layers = 1) {
     ClearWords c{};
     c.ifmt = R2D_FLOAT32;
     c.value[0] = fui(float(clearDepth));
-    fillStream(stream, depth, c, TILE6_3, level, slice, gen);
+    for (uint32_t l = 0; l < layers; l++) fillStream(stream, depth, c, TILE6_3, level, slice + l, gen);
     ccuFlushFor(stream, gen, PC_CCU_FLUSH_COLOR_TS, table + kTableDepthClearFlushAt, kDepthClearFlushValue);
     ccuFlushFor(stream, gen, PC_CCU_FLUSH_DEPTH_TS, table + kTableDepthClearDepthFlushAt, kDepthClearDepthFlushValue);
     eventFor(stream, gen, PC_CCU_INVALIDATE_DEPTH);
@@ -1103,7 +1104,7 @@ void stencilClearStream(pm4::Stream& stream, const Texture& t, uint32_t value, u
 // (SKIP's bits kGmemClearDepthBit and kGmemClearStencilBit: cleared in the tiles instead, encodeGmem)
 void zsClears(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint32_t skip = 0, uint32_t gen = 6) {
     if (pass.depth != nullptr && pass.depthLoad == LoadAction::kClear && !((skip >> kGmemClearDepthBit) & 1)) {
-        depthClearStream(stream, *pass.depth, pass.clearDepth, table, pass.depthLevel, pass.depthSlice, gen);
+        depthClearStream(stream, *pass.depth, pass.clearDepth, table, pass.depthLevel, pass.depthSlice, gen, pass.layers);
     }
     if (pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear && !((skip >> kGmemClearStencilBit) & 1)) {
         stencilClearStream(stream, *pass.stencil, pass.clearStencil, table, gen);
@@ -1223,6 +1224,15 @@ bool checkTarget(const RenderPass& pass, std::string* why) {
         const uint32_t depthLayers = d.type() == TextureType::k2DArray ? d.depth() : 1;
         if (pass.depthSlice >= depthLayers) {
             return refuse(why, "depth slice " + n(pass.depthSlice) + " of a depth texture of " + n(depthLayers) + " layer(s)");
+        }
+        // a layered pass's depth: as many layers of a single-sample depth array as the colour has, RB_DEPTH_BUFFER_ARRAY_PITCH
+        // apart (a depth array's layer is one tiled plane: Texture::sliceBytes); the stencil plane has one layer alone
+        if (pass.layers != 1) {
+            if (d.type() != TextureType::k2DArray || d.samples() != 1 || uint64_t(pass.depthSlice) + pass.layers > depthLayers) {
+                return refuse(why, "a pass of " + n(pass.layers) + " layers with depth slice " + n(pass.depthSlice) + " of a depth texture of type " +
+                                       n(uint32_t(d.type())) + " and " + n(depthLayers) + " layer(s): a single-sample depth 2D array holding all of them is served");
+            }
+            if (pass.stencil != nullptr) return refuse(why, "a layered pass with a stencil attachment: the stencil plane is laid out for one layer");
         }
         if (pass.depthLoad != LoadAction::kLoad && pass.depthLoad != LoadAction::kDontCare && pass.depthLoad != LoadAction::kClear) {
             return refuse(why, "depth load action " + n(uint32_t(pass.depthLoad)) + ": MTLLoadAction is DontCare (0), Load (1) or Clear (2)");
@@ -1776,8 +1786,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (draw.views == 0 || draw.views > pass.layers) {
         return refuse(why, "a draw amplified to " + n(draw.views) + " views in a pass of " + n(pass.layers) + " layers: 1 to the layers, one a layer");
     }
-    if (pass.layers != 1 && (pass.depth != nullptr || pass.stencil != nullptr || pass.resolve != nullptr)) {
-        return refuse(why, "a layered pass with a depth, stencil or resolve attachment: not served yet");
+    if (pass.layers != 1 && (pass.stencil != nullptr || pass.resolve != nullptr)) {
+        return refuse(why, "a layered pass with a stencil or resolve attachment: not served yet");
     }
     if (draw.visibilityMode > 2) {
         return refuse(why, "visibility result mode " + n(draw.visibilityMode) + ": MTLVisibilityResultMode is Disabled (0), Boolean (1) or Counting (2)");
@@ -1964,15 +1974,15 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         const uint64_t depthAt = d.levelAddress(pass.depthLevel) + uint64_t(pass.depthSlice) * d.sliceBytes();
         // (in a tile the depths are in their bin, BASE_GMEM the plan's: tu6_emit_zs's tu_attachment_gmem_offset)
         regs(sZs, REG_A6XX_RB_DEPTH_BUFFER_INFO,
-             {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_32), A6XX_RB_DEPTH_BUFFER_PITCH(uint32_t(d.level(pass.depthLevel).pitch)),
-              A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(uint32_t(d.depthPlaneBytes())), uint32_t(depthAt), uint32_t(depthAt >> 32), gmem != nullptr ? gmem->depthBase : 0u});
+             {A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_32) | a7xx::depthTileMode(o.gen), A6XX_RB_DEPTH_BUFFER_PITCH(uint32_t(d.level(pass.depthLevel).pitch)),
+              A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH(uint32_t(pass.layers != 1 ? d.sliceBytes() : d.depthPlaneBytes())), uint32_t(depthAt), uint32_t(depthAt >> 32), gmem != nullptr ? gmem->depthBase : 0u});
         reg(sZs, REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH6_32));
         regs(sZs, REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, {0, 0, 0});
         if (pass.stencil != nullptr) {
             // the S8 plane as a separate stencil buffer (tu6_emit_zs's D32_SFLOAT_S8_UINT branch): SEPARATE_STENCIL, its
             // pitch and layer, its base, BASE_GMEM 0; A6XX's RB_STENCIL_INFO has no tile field -- stencil is TILE6_3, as laid out
             const uint64_t sb = d.gpuAddress() + d.stencilOffset();
-            regs(sZs, REG_A6XX_RB_STENCIL_INFO, {A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL, uint32_t(d.stencilPitch() >> 6), uint32_t(d.stencilPlaneBytes() >> 6),
+            regs(sZs, REG_A6XX_RB_STENCIL_INFO, {A6XX_RB_STENCIL_INFO_SEPARATE_STENCIL | a7xx::stencilTileMode(o.gen), uint32_t(d.stencilPitch() >> 6), uint32_t(d.stencilPlaneBytes() >> 6),
                                                     uint32_t(sb), uint32_t(sb >> 32), gmem != nullptr ? gmem->stencilBase : 0u});
         } else {
             reg(sZs, REG_A6XX_RB_STENCIL_INFO, 0);

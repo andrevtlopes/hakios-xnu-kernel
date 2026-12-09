@@ -131,6 +131,14 @@ inline constexpr uint32_t REG_TPL1_A2D_WINDOW_OFFSET = 0xb2d1;        // a6xx.xm
 inline constexpr uint32_t REG_TPL1_A2D_BLT_CNTL = 0xb2d2;             // a6xx.xml, RAW_COPY bit 0, TYPE bits 29..31 (TEX_2D = 1)
 inline constexpr uint32_t REG_VPC_STEREO_RENDERING_VIEWMASK = 0x910b;  // a6xx.xml, A7XX only
 inline constexpr uint32_t REG_VPC_STEREO_RENDERING_CNTL = 0x910c;      // a6xx.xml, A7XX only (a6xx_stereo_rendering_cntl, as PC's)
+// A7XX's RB_DEPTH_BUFFER_INFO and RB_STENCIL_INFO carry the buffer's tile mode (a6xx.xml's A7XX- variants: TILEMODE at
+// bits 5-6 and 2-3); A6XX's have none and the RB reads TILE6_3 alone. turnip writes TILE6_3 (tu6_emit_zs): left 0 the 740
+// tests and writes depth as linear over the tiled plane the 2D engine clears (kgsl-probe's zviews saw it)
+inline constexpr uint32_t kTile6_3 = 3;
+inline constexpr uint32_t RB_DEPTH_BUFFER_INFO_TILEMODE_SHIFT = 5;
+inline constexpr uint32_t RB_STENCIL_INFO_TILEMODE_SHIFT = 2;
+constexpr uint32_t depthTileMode(uint32_t gen) { return gen >= 7 ? kTile6_3 << RB_DEPTH_BUFFER_INFO_TILEMODE_SHIFT : 0u; }
+constexpr uint32_t stencilTileMode(uint32_t gen) { return gen >= 7 ? kTile6_3 << RB_STENCIL_INFO_TILEMODE_SHIFT : 0u; }
 inline constexpr uint32_t REG_PC_STEREO_RENDERING_VIEWMASK = 0x9b08;   // a6xx.xml, A6XX-A7XX (supports_multiview_mask parts)
 inline constexpr uint32_t REG_TPL1_A2D_SRC_TEXTURE_INFO = 0xb2c0;     // a6xx.xml, was SP_PS_2D_SRC_INFO 0xb4c0: the whole
                                                                        // source block (INFO, SIZE, BASE, PITCH, FLAG_BASE at
