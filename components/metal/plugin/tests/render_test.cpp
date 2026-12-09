@@ -7310,3 +7310,50 @@ TEST(an_a6xx_draw_still_writes_the_a6xx_registers) {
     CHECK(e.reg(REG_A6XX_RB_RENDER_CNTL) != Encoded::kNone);
 }
 
+
+// The 2D engine's copies on A7XX: the source block at TPL1_A2D_SRC_TEXTURE_* (0xb2c0, the A6XX SP_PS_2D_SRC_* 0x200
+// down) and the output format at SP_A2D_OUTPUT_INFO, which the fake reads there on a 740 (and faults on a write to the
+// A6XX home). A texture copy and an unaligned buffer copy, texel and byte exact.
+TEST(an_a7xx_texture_copy_reads_the_source_at_its_a7xx_home) {
+    Rig r(0x43050b00);
+    auto t = target(r), u = target(r);
+    auto* p = static_cast<uint8_t*>(t->contents());
+    for (uint32_t i = 0; i < t->buffer()->length(); i++) p[i] = uint8_t(i * 7 + 3);
+    seed(*u);
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->blit(*t, 0, render::BlitRect{4, 8, 16, 16}, *u, 0, render::BlitRect{20, 2, 16, 16}, false));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    if (r.fake->stats().faults) std::printf("       %s\n", r.fake->stats().lastFault.c_str());
+    const auto* q = static_cast<const uint8_t*>(u->contents());
+    bool same = true;
+    for (uint32_t y = 0; y < 16; y++) {
+        same = same && memcmp(q + (2 + y) * u->bytesPerRow() + 20 * 4, p + (8 + y) * t->bytesPerRow() + 4 * 4, 16 * 4) == 0;
+    }
+    CHECK(same);
+    CHECK_EQ(q[0], 0xa5);   // outside the rectangle: as seeded
+}
+
+TEST(an_a7xx_unaligned_buffer_copy_goes_through_the_a7xx_2d_engine) {
+    Rig r(0x43050b00);
+    std::string why;
+    auto a = newBuffer(*r.gpu, 65536, &why), b = newBuffer(*r.gpu, 65536, &why);
+    CHECK(a != nullptr && b != nullptr);
+    if (a == nullptr || b == nullptr) return;
+    auto* pa = static_cast<uint8_t*>(a->contents());
+    auto* pb = static_cast<uint8_t*>(b->contents());
+    for (uint32_t i = 0; i < 65536; i++) pa[i] = uint8_t(i % 251 + 1);
+    memset(pb, 0xee, 65536);
+    auto cb = r.queue->commandBuffer();
+    CHECK(cb->copy(*a, 3, *b, 1029, 20000));   // longer than one row of the engine
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+    if (r.fake->stats().faults) std::printf("       %s\n", r.fake->stats().lastFault.c_str());
+    CHECK(memcmp(pb + 1029, pa + 3, 20000) == 0);
+    CHECK_EQ(pb[1028], 0xee);
+    CHECK_EQ(pb[21029], 0xee);
+}

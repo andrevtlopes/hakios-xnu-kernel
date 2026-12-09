@@ -648,7 +648,9 @@ bool CommandBuffer::copy(const Buffer& from, uint64_t fromOffset, const Buffer& 
             return fail(std::string("no memory for the copy's table: ") + why);
         }
         pm4::Stream added;
-        render::encodeBytes(added, from.gpuAddress() + fromOffset, to.gpuAddress() + toOffset, length, table.gpuAddress(), table.contents());
+        render::Options o;
+        o.gen = uint8_t(queue_.gpu().generation());   // the 2D engine's registers are the chip's generation's
+        render::encodeBytes(added, from.gpuAddress() + fromOffset, to.gpuAddress() + toOffset, length, table.gpuAddress(), table.contents(), o);
         appendStream(stream_, added);
         use(from, false);
         use(to, true);

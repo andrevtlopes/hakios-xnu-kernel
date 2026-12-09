@@ -13,6 +13,11 @@
 //            colour, every pixel must be it
 //   draw     one sysmem draw of tri_color into the same target over a green clear: some pixels must differ from the
 //            clear (the triangle landed), the centre among them
+//   copy     the 2D engine's copies: a 16x16 rectangle between two 64x64 RGBA8 textures and an unaligned buffer
+//            copy of 20000 bytes (CommandBuffer::blit and ::copy): texel and byte exact, the rest untouched
+//   tex      the whole 64x64 quad (six vertices) with tri_tex's FS sampling a 4x4 texture nearest/clamp at tri_color's
+//            varying: every pixel must be one of the 16 texels, and exactly the ten reachable ones must be seen (the FS prefetch and the
+//            texture and sampler state on this GPU)
 //
 // Every stage prints one line, `ok` or `FAIL` with why. A hang ends in the watchdog's line and exit status 3.
 #include <csignal>
@@ -30,6 +35,7 @@
 #include "../tests/fixtures/fill_id.hpp"
 #include "../tests/fixtures/tri_color_fs_air.hpp"
 #include "../tests/fixtures/tri_color_vs_air.hpp"
+#include "../tests/fixtures/tri_tex_fs_air.hpp"
 
 using namespace hakios::metal;
 
@@ -209,6 +215,37 @@ const uint8_t* pixelAt(const Texture& t, uint32_t x, uint32_t y) {
     return static_cast<const uint8_t*>(t.contents()) + y * t.bytesPerRow() + x * 4;
 }
 
+// the 64x64 target T as a 24-bit BMP at PATH, for pulling back over adb and looking at (rows bottom-up, BGR)
+void writeBmp(const Texture& t, const char* path) {
+    FILE* f = fopen(path, "wb");
+    if (f == nullptr) return;
+    const uint32_t rowBytes = 64 * 3, imageBytes = rowBytes * 64;
+    uint8_t header[54] = {};
+    header[0] = 'B';
+    header[1] = 'M';
+    uint32_t total = 54 + imageBytes;
+    memcpy(header + 2, &total, 4);
+    uint32_t offset = 54;
+    memcpy(header + 10, &offset, 4);
+    uint32_t infoSize = 40, width = 64, height = 64;
+    uint16_t planes = 1, bpp = 24;
+    memcpy(header + 14, &infoSize, 4);
+    memcpy(header + 18, &width, 4);
+    memcpy(header + 22, &height, 4);
+    memcpy(header + 26, &planes, 2);
+    memcpy(header + 28, &bpp, 2);
+    memcpy(header + 34, &imageBytes, 4);
+    fwrite(header, 1, sizeof header, f);
+    for (int y = 63; y >= 0; y--) {
+        for (uint32_t x = 0; x < 64; x++) {
+            const uint8_t* px = pixelAt(t, x, uint32_t(y));
+            uint8_t bgr[3] = {px[2], px[1], px[0]};
+            fwrite(bgr, 1, 3, f);
+        }
+    }
+    fclose(f);
+}
+
 bool clearStage(Gpu& gpu) {
     std::string why;
     auto queue = CommandQueue::make(gpu, &why);
@@ -287,42 +324,136 @@ bool drawStage(Gpu& gpu) {
     if (drawn == 0) {
         return fail("draw", "every pixel is still the clear colour (the triangle did not land)");
     }
-    // the target as a 24-bit BMP beside the binary, for pulling back and looking at (rows bottom-up, BGR)
-    {
-        FILE* f = fopen("/data/local/tmp/hakios-metal/draw.bmp", "wb");
-        if (f != nullptr) {
-            const uint32_t rowBytes = 64 * 3, imageBytes = rowBytes * 64;
-            uint8_t header[54] = {};
-            header[0] = 'B';
-            header[1] = 'M';
-            uint32_t total = 54 + imageBytes;
-            memcpy(header + 2, &total, 4);
-            uint32_t offset = 54;
-            memcpy(header + 10, &offset, 4);
-            uint32_t infoSize = 40, width = 64, height = 64;
-            uint16_t planes = 1, bpp = 24;
-            memcpy(header + 14, &infoSize, 4);
-            memcpy(header + 18, &width, 4);
-            memcpy(header + 22, &height, 4);
-            memcpy(header + 26, &planes, 2);
-            memcpy(header + 28, &bpp, 2);
-            memcpy(header + 34, &imageBytes, 4);
-            fwrite(header, 1, sizeof header, f);
-            for (int y = 63; y >= 0; y--) {
-                for (uint32_t x = 0; x < 64; x++) {
-                    const uint8_t* px = pixelAt(*t, x, uint32_t(y));
-                    uint8_t bgr[3] = {px[2], px[1], px[0]};
-                    fwrite(bgr, 1, 3, f);
-                }
-            }
-            fclose(f);
-        }
-    }
+    writeBmp(*t, "/data/local/tmp/hakios-metal/draw.bmp");
     const uint8_t* centre = pixelAt(*t, 32, 32);
     printf("draw     ok tri_color sysmem over a clear, %u pixels drawn in (%u,%u)-(%u,%u), first %02x%02x%02x%02x centre %02x%02x%02x%02x, "
            "gen %u stream, %.3f ms on the GPU\n",
            drawn, x0, y0, x1, y1, first[0], first[1], first[2], first[3], centre[0], centre[1], centre[2], centre[3],
            gpu.generation(), cb->gpuNanoseconds() / 1e6);
+    return true;
+}
+
+bool copyStage(Gpu& gpu) {
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    if (!queue) return fail("copy", "no queue: " + why);
+    auto t = probeTarget(gpu, &why), u = probeTarget(gpu, &why);
+    if (!t || !u) return fail("copy", "no texture: " + why);
+    auto* p = static_cast<uint8_t*>(t->contents());
+    for (uint64_t i = 0; i < t->buffer()->length(); i++) p[i] = uint8_t(i * 7 + 3);
+    auto a = newBuffer(gpu, 65536, &why), b = newBuffer(gpu, 65536, &why);
+    if (!a || !b) return fail("copy", "no buffer: " + why);
+    auto* pa = static_cast<uint8_t*>(a->contents());
+    auto* pb = static_cast<uint8_t*>(b->contents());
+    for (uint32_t i = 0; i < 65536; i++) pa[i] = uint8_t(i % 251 + 1);
+    memset(pb, 0xee, 65536);
+    auto cb = queue->commandBuffer();
+    if (!cb->blit(*t, 0, render::BlitRect{4, 8, 16, 16}, *u, 0, render::BlitRect{20, 2, 16, 16}, false)) {
+        return fail("copy", "texture copy refused: " + cb->error());
+    }
+    if (!cb->copy(*a, 3, *b, 1029, 20000)) return fail("copy", "buffer copy refused: " + cb->error());
+    cb->commit();
+    cb->waitUntilCompleted();
+    if (cb->status() != CommandBuffer::kCompleted) {
+        return fail("copy", "status " + std::to_string(int(cb->status())) + ": " + cb->error());
+    }
+    const auto* q = static_cast<const uint8_t*>(u->contents());
+    for (uint32_t y = 0; y < 64; y++) {
+        for (uint32_t x = 0; x < 64; x++) {
+            const bool in = x >= 20 && x < 36 && y >= 2 && y < 18;
+            const uint8_t* want = in ? p + (y - 2 + 8) * t->bytesPerRow() + (x - 20 + 4) * 4 : nullptr;
+            const uint8_t seeded[4] = {0xa5, 0xa5, 0xa5, 0xa5};
+            if (memcmp(q + y * u->bytesPerRow() + x * 4, in ? want : seeded, 4) != 0) {
+                char m[128];
+                snprintf(m, sizeof m, "texture copy: texel (%u,%u) %s", x, y, in ? "is not the source's" : "outside the rectangle changed");
+                return fail("copy", m);
+            }
+        }
+    }
+    if (memcmp(pb + 1029, pa + 3, 20000) != 0) {
+        uint32_t i = 0;
+        while (pb[1029 + i] == pa[3 + i]) i++;
+        return fail("copy", "buffer copy: byte " + std::to_string(i) + " differs");
+    }
+    if (pb[1028] != 0xee || pb[21029] != 0xee) return fail("copy", "buffer copy: a byte beside the range changed");
+    printf("copy     ok a 16x16 texture rectangle and 20000 unaligned bytes through the 2D engine, gen %u stream, %.3f ms on the GPU\n",
+           gpu.generation(), cb->gpuNanoseconds() / 1e6);
+    return true;
+}
+
+bool texStage(Gpu& gpu) {
+    std::string why;
+    auto queue = CommandQueue::make(gpu, &why);
+    if (!queue) return fail("tex", "no queue: " + why);
+    auto t = probeTarget(gpu, &why);
+    if (!t) return fail("tex", "no target: " + why);
+    TextureDesc sd;
+    sd.format = PixelFormat::kRGBA8Unorm;
+    sd.width = 4;
+    sd.height = 4;
+    sd.usage = kTextureUsageRead;
+    auto src = Texture::make(gpu, sd, &why);
+    if (!src) return fail("tex", "no source texture: " + why);
+    // texel (i, j): red i*64+32, green j*64+32, blue 0x80: sixteen colours, none of them the clear's
+    uint8_t texels[16][4];
+    for (uint32_t j = 0; j < 4; j++) {
+        for (uint32_t i = 0; i < 4; i++) {
+            uint8_t* p = static_cast<uint8_t*>(src->contents()) + j * src->bytesPerRow() + i * 4;
+            p[0] = uint8_t(i * 64 + 32);
+            p[1] = uint8_t(j * 64 + 32);
+            p[2] = 0x80;
+            p[3] = 0xff;
+            memcpy(texels[j * 4 + i], p, 4);
+        }
+    }
+    Sampler smp;
+    if (!makeSampler(SamplerDesc{}, &smp, &why)) return fail("tex", "no sampler: " + why);
+    const Program program{kernels::tri_color_vs_air, kernels::tri_tex_fs_air, Linkage{}, "tri_tex"};
+    RenderPass pass;
+    pass.color0 = t.get();
+    pass.load = LoadAction::kClear;
+    pass.clearColor[1] = 1.0;
+    pass.clearColor[3] = 1.0;
+    Draw draw;
+    draw.vertexCount = 6;
+    draw.viewport = Viewport{0, 0, 64, 64, 0, 1};
+    Bindings fsb;
+    fsb.textures = {src.get()};
+    fsb.samplers = {&smp};
+    auto cb = queue->commandBuffer();
+    if (!cb->draw(program, pass, draw, Bindings{}, fsb)) return fail("tex", "refused: " + cb->error());
+    cb->commit();
+    cb->waitUntilCompleted();
+    if (cb->status() != CommandBuffer::kCompleted) {
+        return fail("tex", "status " + std::to_string(int(cb->status())) + ": " + cb->error());
+    }
+    writeBmp(*t, "/data/local/tmp/hakios-metal/tex.bmp");
+    uint32_t seen = 0;
+    for (uint32_t y = 0; y < 64; y++) {
+        for (uint32_t x = 0; x < 64; x++) {
+            const uint8_t* p = pixelAt(*t, x, y);
+            int k = -1;
+            for (int n = 0; n < 16; n++) if (memcmp(p, texels[n], 4) == 0) k = n;
+            if (k < 0) {
+                char m[160];
+                snprintf(m, sizeof m, "pixel (%u,%u) is %02x%02x%02x%02x, no texel's colour", x, y, p[0], p[1], p[2], p[3]);
+                return fail("tex", m);
+            }
+            seen |= 1u << k;
+        }
+    }
+    // the coordinate is tri_color's (red, green), and red + green + blue = 1 across the triangle: only texels with
+    // i + j <= 3 are reachable, and nearest/clamp must reach every one of them (ten)
+    uint32_t reachable = 0;
+    for (uint32_t j = 0; j < 4; j++) for (uint32_t i = 0; i + j <= 3; i++) reachable |= 1u << (j * 4 + i);
+    const int distinct = __builtin_popcount(seen);
+    if (seen != reachable) {
+        char m[96];
+        snprintf(m, sizeof m, "texels seen %04x, not the reachable %04x", seen, reachable);
+        return fail("tex", m);
+    }
+    printf("tex      ok 64x64 quad sampling a 4x4 texture at a varying, %d of 16 texels seen, gen %u stream, %.3f ms on the GPU\n",
+           distinct, gpu.generation(), cb->gpuNanoseconds() / 1e6);
     return true;
 }
 
@@ -337,7 +468,7 @@ int main(int argc, char** argv) {
     }
     Gpu gpu(std::move(t));
     struct Stage { const char* name; bool (*fn)(Gpu&); };
-    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}};
+    const Stage stages[] = {{"params", params}, {"write", memWrite}, {"memcpy", memCopy}, {"blit", blit}, {"compute", fillId}, {"clear", clearStage}, {"draw", drawStage}, {"copy", copyStage}, {"tex", texStage}};
     std::vector<const Stage*> chosen;
     for (int i = 1; i < argc; i++) {
         for (const Stage& s : stages) if (!strcmp(argv[i], s.name)) chosen.push_back(&s);

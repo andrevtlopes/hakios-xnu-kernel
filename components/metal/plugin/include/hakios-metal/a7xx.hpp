@@ -129,6 +129,11 @@ inline constexpr uint32_t REG_VPC_UNKNOWN_CNTL = 0x930a;              // a6xx.xm
 inline constexpr uint32_t REG_SP_A2D_OUTPUT_INFO = 0xa9bf;            // a6xx.xml:4359, was SP_2D_DST_FORMAT 0xacc0 (same layout)
 inline constexpr uint32_t REG_TPL1_A2D_WINDOW_OFFSET = 0xb2d1;        // a6xx.xml, tu6_emit_window_offset's A7XX fifth
 inline constexpr uint32_t REG_TPL1_A2D_BLT_CNTL = 0xb2d2;             // a6xx.xml, RAW_COPY bit 0, TYPE bits 29..31 (TEX_2D = 1)
+inline constexpr uint32_t REG_TPL1_A2D_SRC_TEXTURE_INFO = 0xb2c0;     // a6xx.xml, was SP_PS_2D_SRC_INFO 0xb4c0: the whole
+                                                                       // source block (INFO, SIZE, BASE, PITCH, FLAG_BASE at
+                                                                       // +0xa, FLAG_PITCH +0xc) moved 0x200 down, same layout
+// REG, one of the A6XX SP_PS_2D_SRC_* registers (0xb4c0..0xb4cc), at its home on generation GEN
+constexpr uint32_t a2dSrcReg(uint32_t gen, uint32_t reg) { return gen >= 7 ? reg - 0xb4c0u + REG_TPL1_A2D_SRC_TEXTURE_INFO : reg; }
 inline constexpr uint32_t REG_SP_WINDOW_OFFSET = 0xab21;              // a6xx.xml, was 0xb4d1
 inline constexpr uint32_t REG_SP_VS_CONST_CONFIG = 0xa827;            // a6xx.xml, was HLSQ_VS_CNTL 0xb800 (same layout)
 inline constexpr uint32_t REG_SP_HS_CONST_CONFIG = 0xa83f;            // a6xx.xml, was HLSQ_HS_CNTL 0xb801

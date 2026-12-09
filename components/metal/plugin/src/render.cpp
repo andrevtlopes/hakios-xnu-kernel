@@ -983,6 +983,17 @@ bool blendWords(const ColorBlend& b, const FormatInfo& f, BlendWords* out, std::
 // tu_clear_sysmem_attachment does after it (:4480-4489): the colour CCU cleaned (PC_CCU_FLUSH_COLOR_TS in the
 // 4-word form, waited for, as the tail does it) and invalidated, a WFI -- so that the draw's colour writes, which go
 // through the same CCU, start after the fill landed.
+// the 2D engine's output format: SP_2D_DST_FORMAT on A6XX; on A7XX SP_A2D_OUTPUT_INFO (same layout) after
+// TPL1_A2D_BLT_CNTL's TEX_2D (r2d_setup_common)
+void a2dOutput(pm4::Stream& stream, uint32_t gen, uint32_t value) {
+    if (gen >= 7) {
+        reg(stream, a7xx::REG_TPL1_A2D_BLT_CNTL, a7xx::tpl1A2dBltCntl());
+        reg(stream, a7xx::REG_SP_A2D_OUTPUT_INFO, value);
+    } else {
+        reg(stream, REG_A6XX_SP_2D_DST_FORMAT, value);
+    }
+}
+
 void fillStream(pm4::Stream& stream, const Texture& target, const ClearWords& c, a6xx_tile_mode tile, uint32_t level = 0, uint32_t slice = 0,
                 uint32_t gen = 6) {
     const FormatInfo& f = target.info();
@@ -3211,7 +3222,7 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     reg(stream, REG_A6XX_RB_2D_UNKNOWN_8C01, 0);
     reg(stream, REG_A6XX_RB_2D_BLIT_CNTL, blit);
     reg(stream, REG_A6XX_GRAS_2D_BLIT_CNTL, blit);
-    reg(stream, REG_A6XX_SP_2D_DST_FORMAT, sp2dDstFormat(dstFmt, dstInt, dstUint, srgb));
+    a2dOutput(stream, o.gen, sp2dDstFormat(dstFmt, dstInt, dstUint, srgb));
     // the source rectangle then the destination one: six consecutive registers (BR inclusive in both)
     regs(stream, REG_A6XX_GRAS_2D_SRC_TL_X, {gras2dSrc(s.x), gras2dSrc(s.x + s.w - 1), gras2dSrc(s.y), gras2dSrc(s.y + s.h - 1), regXY(d.x, d.y),
                                             regXY(d.x + d.w - 1, d.y + d.h - 1)});
@@ -3226,12 +3237,12 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
         const uint32_t tiled = (srcInfo & ~(A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK | A6XX_SP_PS_2D_SRC_INFO_COLOR_SWAP__MASK)) |
                                field(TILE6_3, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK) |
                                field(WZYX, A6XX_SP_PS_2D_SRC_INFO_COLOR_SWAP__SHIFT, A6XX_SP_PS_2D_SRC_INFO_COLOR_SWAP__MASK) | A6XX_SP_PS_2D_SRC_INFO_FLAGS;
-        regs(stream, REG_A6XX_SP_PS_2D_SRC_INFO, {tiled, sp2dSrcSize(SL.width, SL.height), uint32_t(from), uint32_t(from >> 32), sp2dSrcPitch(uint32_t(SL.pitch))});
-        regs(stream, REG_A6XX_SP_PS_2D_SRC_FLAGS, {uint32_t(src.flagAddress()), uint32_t(src.flagAddress() >> 32), A6XX_SP_PS_2D_SRC_FLAGS_PITCH(src.flagPitch())});
+        regs(stream, a7xx::a2dSrcReg(o.gen, REG_A6XX_SP_PS_2D_SRC_INFO), {tiled, sp2dSrcSize(SL.width, SL.height), uint32_t(from), uint32_t(from >> 32), sp2dSrcPitch(uint32_t(SL.pitch))});
+        regs(stream, a7xx::a2dSrcReg(o.gen, REG_A6XX_SP_PS_2D_SRC_FLAGS), {uint32_t(src.flagAddress()), uint32_t(src.flagAddress() >> 32), A6XX_SP_PS_2D_SRC_FLAGS_PITCH(src.flagPitch())});
     } else {
-        regs(stream, REG_A6XX_SP_PS_2D_SRC_INFO, {srcInfo, sp2dSrcSize(SL.width, SL.height), uint32_t(from),
+        regs(stream, a7xx::a2dSrcReg(o.gen, REG_A6XX_SP_PS_2D_SRC_INFO), {srcInfo, sp2dSrcSize(SL.width, SL.height), uint32_t(from),
                                                   uint32_t(from >> 32), sp2dSrcPitch(uint32_t(SL.pitch))});
-        regs(stream, REG_A6XX_SP_PS_2D_SRC_FLAGS, {0, 0, 0});
+        regs(stream, a7xx::a2dSrcReg(o.gen, REG_A6XX_SP_PS_2D_SRC_FLAGS), {0, 0, 0});
     }
     if (dst.compressed()) {
         // into a UBWC layout (r2d_dst over a UBWC view, tu_clear_blit.cc; fdl6_view_init's RB_2D_DST_INFO): TILE6_3, WZYX
@@ -3245,9 +3256,8 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
     }
     command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
     // what a Clear's fill does after it, and then the pass's tail: the copy is in memory when the next thing reads it
-    eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue, false);
-    waitForWord(stream, table + kTableClearFlushAt, kClearFlushValue);
-    event(stream, PC_CCU_INVALIDATE_COLOR);
+    ccuFlushFor(stream, o.gen, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue);
+    eventFor(stream, o.gen, PC_CCU_INVALIDATE_COLOR);
     stream.waitForIdle();
     passTail(stream, table, o, false);
     return true;
@@ -3261,7 +3271,7 @@ void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t lengt
     reg(stream, REG_A6XX_RB_2D_UNKNOWN_8C01, 0);
     reg(stream, REG_A6XX_RB_2D_BLIT_CNTL, blit);
     reg(stream, REG_A6XX_GRAS_2D_BLIT_CNTL, blit);
-    reg(stream, REG_A6XX_SP_2D_DST_FORMAT, sp2dDstFormat(FMT6_8_UNORM, false, false, false));
+    a2dOutput(stream, o.gen, sp2dDstFormat(FMT6_8_UNORM, false, false, false));
     while (length != 0) {
         const uint32_t sx = uint32_t(from & 63), dx = uint32_t(to & 63);
         const uint32_t w = uint32_t(std::min<uint64_t>(length, kRow - std::max(sx, dx)));
@@ -3270,9 +3280,9 @@ void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t lengt
         // still says how wide a row is)
         const uint32_t spitch = (sx + w + 63) & ~63u, dpitch = (dx + w + 63) & ~63u;
         regs(stream, REG_A6XX_GRAS_2D_SRC_TL_X, {gras2dSrc(sx), gras2dSrc(sx + w - 1), gras2dSrc(0), gras2dSrc(0), regXY(dx, 0), regXY(dx + w - 1, 0)});
-        regs(stream, REG_A6XX_SP_PS_2D_SRC_INFO, {sp2dSrcInfo(FMT6_8_UNORM, WZYX, false, false), sp2dSrcSize(sx + w, 1), uint32_t(sbase),
+        regs(stream, a7xx::a2dSrcReg(o.gen, REG_A6XX_SP_PS_2D_SRC_INFO), {sp2dSrcInfo(FMT6_8_UNORM, WZYX, false, false), sp2dSrcSize(sx + w, 1), uint32_t(sbase),
                                                   uint32_t(sbase >> 32), sp2dSrcPitch(spitch)});
-        regs(stream, REG_A6XX_SP_PS_2D_SRC_FLAGS, {0, 0, 0});
+        regs(stream, a7xx::a2dSrcReg(o.gen, REG_A6XX_SP_PS_2D_SRC_FLAGS), {0, 0, 0});
         regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(FMT6_8_UNORM, TILE6_LINEAR, WZYX, false), uint32_t(dbase), uint32_t(dbase >> 32), A6XX_RB_2D_DST_PITCH(dpitch)});
         regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
         command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
@@ -3280,9 +3290,8 @@ void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t lengt
         to += w;
         length -= w;
     }
-    eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue, false);
-    waitForWord(stream, table + kTableClearFlushAt, kClearFlushValue);
-    event(stream, PC_CCU_INVALIDATE_COLOR);
+    ccuFlushFor(stream, o.gen, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue);
+    eventFor(stream, o.gen, PC_CCU_INVALIDATE_COLOR);
     stream.waitForIdle();
     passTail(stream, table, o, false);
 }
@@ -4326,10 +4335,13 @@ bool CommandBuffer::freshen(const Bindings& b, const render::Options& options) {
 }
 
 bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::BlitRect s, const Texture& dst, uint32_t dstLevel, render::BlitRect d, bool linear,
-                             const render::Options& options) {
+                             const render::Options& optionsIn) {
     if (status_ > kEnqueued) {
         return fail("blit after commit");
     }
+    // the generation is the chip's, as a draw's: the 2D source and output registers moved on A7XX
+    render::Options options = optionsIn;
+    options.gen = uint8_t(queue_.gpu().generation());
     closePass();   // the copy reads what the draws before it wrote: their pass's tail first
     std::string why;
     // A copy of a level onto itself. Metal leaves it to the GPU, and an Apple GPU does it -- VectorKit (MapKit's snapshot

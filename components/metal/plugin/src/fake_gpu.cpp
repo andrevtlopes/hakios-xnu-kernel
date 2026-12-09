@@ -1111,7 +1111,15 @@ bool FakeGpu::execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, u
         fault("a copy into a tiled image: not modelled");
         return false;
     }
-    const uint32_t info = reg(REG_A6XX_SP_PS_2D_SRC_INFO), size = reg(REG_A6XX_SP_PS_2D_SRC_SIZE);
+    // the source block at the chip's home: SP_PS_2D_SRC_* on A6XX, TPL1_A2D_SRC_TEXTURE_* (0x200 down) on A7XX, where
+    // the A6XX offsets are something else and a write there is a stream written for the wrong generation
+    const uint32_t gen = isA7xx(chipId_) ? 7 : 6;
+    auto src2d = [gen](uint32_t r) { return a7xx::a2dSrcReg(gen, r); };
+    if (gen >= 7 && reg(REG_A6XX_SP_PS_2D_SRC_INFO) != 0) {
+        fault("a copy on A7XX with SP_PS_2D_SRC_INFO (0xb4c0) written: the source is TPL1_A2D_SRC_TEXTURE_INFO (0xb2c0) there");
+        return false;
+    }
+    const uint32_t info = reg(src2d(REG_A6XX_SP_PS_2D_SRC_INFO)), size = reg(src2d(REG_A6XX_SP_PS_2D_SRC_SIZE));
     const uint32_t sfmt = info & A6XX_SP_PS_2D_SRC_INFO_COLOR_FORMAT__MASK;
     const uint32_t stile = fieldOf(info, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT);
     const uint32_t sswap = fieldOf(info, A6XX_SP_PS_2D_SRC_INFO_COLOR_SWAP__MASK, A6XX_SP_PS_2D_SRC_INFO_COLOR_SWAP__SHIFT);
@@ -1131,8 +1139,8 @@ bool FakeGpu::execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, u
         return false;
     }
     const uint32_t sw = size & A6XX_SP_PS_2D_SRC_SIZE_WIDTH__MASK, sh = fieldOf(size, A6XX_SP_PS_2D_SRC_SIZE_HEIGHT__MASK, A6XX_SP_PS_2D_SRC_SIZE_HEIGHT__SHIFT);
-    const uint64_t sbase = reg64(REG_A6XX_SP_PS_2D_SRC);
-    const uint64_t spitch = uint64_t(fieldOf(reg(REG_A6XX_SP_PS_2D_SRC_PITCH), A6XX_SP_PS_2D_SRC_PITCH_PITCH__MASK, A6XX_SP_PS_2D_SRC_PITCH_PITCH__SHIFT)) << 6;
+    const uint64_t sbase = reg64(src2d(REG_A6XX_SP_PS_2D_SRC));
+    const uint64_t spitch = uint64_t(fieldOf(reg(src2d(REG_A6XX_SP_PS_2D_SRC_PITCH)), A6XX_SP_PS_2D_SRC_PITCH_PITCH__MASK, A6XX_SP_PS_2D_SRC_PITCH_PITCH__SHIFT)) << 6;
     // a multisample source (a resolve): NS samples side by side in each pixel of its rows
     const uint32_t ns = 1u << fieldOf(info, A6XX_SP_PS_2D_SRC_INFO_SAMPLES__MASK, A6XX_SP_PS_2D_SRC_INFO_SAMPLES__SHIFT);
     const bool average = (info & A6XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE) != 0;
@@ -1166,7 +1174,7 @@ bool FakeGpu::execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, u
     if (subwc) {
         // ...decompressed: through the flag buffer its writers named (the 2D source's pitch field has no layer), zeros
         // where nothing has written it
-        Ubwc* from = ubwcImage(sbase, reg64(REG_A6XX_SP_PS_2D_SRC_FLAGS), (reg(REG_A6XX_SP_PS_2D_SRC_FLAGS + 2) & 0xffu) << 6, 0, spitch,
+        Ubwc* from = ubwcImage(sbase, reg64(src2d(REG_A6XX_SP_PS_2D_SRC_FLAGS)), (reg(src2d(REG_A6XX_SP_PS_2D_SRC_FLAGS) + 2) & 0xffu) << 6, 0, spitch,
                                "a copy out of a UBWC image");
         if (from == nullptr) return false;
         if (from->written) ubwcCode(sbase, sbase, source.data(), source.size() - spitch + srcRow);

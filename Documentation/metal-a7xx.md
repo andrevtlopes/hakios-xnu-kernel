@@ -71,6 +71,8 @@ The driver runs on the Quest 3 as a plain Android program, through `src/kgsl_tra
 | compute | the driver's dispatch of `fill_id` (16 groups of 64), with the A7xx stream | all 1024 words; 0.35 ms on the GPU |
 | clear | a pass with no draw (`CommandBuffer::clear`): the 2D engine fills a 64x64 RGBA8 target | every pixel the clear colour; 0.34 ms on the GPU |
 | draw | one sysmem draw of `tri_color` over a green clear, with the A7xx stream | 2016 pixels drawn (the triangle's half), gradient colours; 0.34 ms on the GPU |
+| copy | the 2D engine's copies: a 16x16 rectangle between two RGBA8 textures (`CommandBuffer::blit`) and 20000 unaligned bytes (`CommandBuffer::copy`) | every texel and byte, the rest untouched; 0.35 ms on the GPU |
+| tex | the whole quad with `tri_tex`'s FS sampling a 4x4 texture nearest/clamp at the varying (the FS prefetch, texture and sampler state) | every pixel a texel, exactly the ten reachable texels; 0.41 ms on the GPU |
 
 The A7xx compute stream is computerator's A7XX path (`include/hakios-metal/a7xx.hpp`, `compute::Options::gen`): the
 moved registers, `SP_CS_WGE_CNTL` and `SP_CS_WIE_CNTL_0/1` in place of the HLSQ pair, `SP_CS_NDRANGE_7`, the A7XX cache
@@ -99,11 +101,12 @@ colour 6 x 64 KiB after it), the chip's magic registers, `RB_BUFFER_CNTL`/`RB_CL
 (turnip writes none on A7XX), and the seqno-less CCU cleans with `CACHE_FLUSH7` in the tail. `CommandBuffer` sets
 `gen` from the chip id, as for compute; GMEM stays A6XX-only (a gen-7 pass is drawn in sysmem). The fake GPU learned
 the A7XX spellings (`FakeGpu::setChipId`), and `make test` covers the clear's pixels and the draw's stream on it
-(325 tests). Not yet ported: GMEM tiling and binning, the 2D copy's source registers (`TPL1_A2D_SRC_TEXTURE_*` in
-`encodeBlit`), a compressed target's flag handling (there is no `FLAG_MRTS` bit to set on A7XX), and the shading-rate
+(325 tests). The 2D copies (`encodeBlit`, `encodeBytes`) take the source at `TPL1_A2D_SRC_TEXTURE_*` (the A6XX
+`SP_PS_2D_SRC_*` block 0x200 down, `a7xx::a2dSrcReg`) and the output at `SP_A2D_OUTPUT_INFO`; `make test` covers both on
+the fake (327 tests). Not yet ported: GMEM tiling and binning, a compressed target's flag handling (there is no `FLAG_MRTS` bit to set on A7XX), and the shading-rate
 lookup table in the static writes (no stage here reads a shading rate).
 
-Next: the CoreAnimation passes (several draws in one pass, textures sampled in the FS), then GMEM.
+Next: the CoreAnimation passes (several draws in one pass, blending), then GMEM and multiview (the two eyes in one pass).
 
 ## Bring-up
 
