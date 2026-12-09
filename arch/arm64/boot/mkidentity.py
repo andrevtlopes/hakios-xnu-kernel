@@ -141,17 +141,40 @@ WIDTHS = {1334: 750, 1792: 828, 2208: 1242, 2340: 1080, 2436: 1125, 2532: 1170, 
 PLACEHOLDER_SCREEN = (1125, 2436, 3)    # the iPhone X's, which the display had before it was the identity's
 
 
-def screen(product):
-    """(width, height, scale) of the iPhone's screen, from its /product."""
+def u32(props, name):
+    return int.from_bytes(props[name][:4], 'little') if name in props else None
+
+
+def screen(product, override=None):
+    """(width, height, scale) of the device's screen, from its /product.
+
+    An iPhone's comes from WIDTHS. A device whose artwork-device-subtype is not a screen height (the Vision Pro's
+    3648: it has two panels, not one screen) gets /product's screen-capture-width/-height, the size its screen
+    recordings are, until it is known what its display server wants. OVERRIDE (--screen WxHxS) wins over both."""
+    if override:
+        return override
     props = dict(product)
+    height, scale = u32(props, 'artwork-device-subtype'), u32(props, 'artwork-scale-factor')
+    if height is None or scale is None:
+        raise SystemExit('mkidentity.py: /product has no artwork-device-subtype or artwork-scale-factor: '
+                         'not an Apple device\'s device tree?')
+    if height in WIDTHS:
+        return WIDTHS[height], height, scale
+    capture = u32(props, 'screen-capture-width'), u32(props, 'screen-capture-height')
+    if None not in capture:
+        print(f'mkidentity.py: artwork-device-subtype {height} is not an iPhone screen: the screen is '
+              f'/product\'s screen-capture size, {capture[0]}x{capture[1]} (--screen WxHxS to choose)', file=sys.stderr)
+        return capture[0], capture[1], scale
+    raise SystemExit(f'mkidentity.py: a screen {height} pixels high (artwork-device-subtype) is not in WIDTHS, '
+                     f'and /product has no screen-capture size: give --screen WxHxS')
+
+
+def parse_screen(text):
     try:
-        height = int.from_bytes(props['artwork-device-subtype'][:4], 'little')
-        scale = int.from_bytes(props['artwork-scale-factor'][:4], 'little')
-    except KeyError as missing:
-        raise SystemExit(f'mkidentity.py: /product has no {missing}: not an iPhone\'s device tree?')
-    if height not in WIDTHS:
-        raise SystemExit(f'mkidentity.py: a screen {height} pixels high (artwork-device-subtype) is not in WIDTHS')
-    return WIDTHS[height], height, scale
+        width, height, scale = (int(n) for n in text.lower().split('x'))
+    except ValueError:
+        raise SystemExit(f'mkidentity.py: --screen {text}: not WIDTHxHEIGHTxSCALE')
+    return width, height, scale
 
 
 def print_screen(width, height, scale):
@@ -175,15 +198,21 @@ ROOT_SKIP = ('name', '#address-cells', '#size-cells', 'AAPL,phandle', 'clock-fre
 NODE_SKIP = ('name', 'AAPL,phandle')
 
 
-def identity(raw):
-    """(platform, (width, height, scale), [(label, properties)] of the root, /product, its haptics, its camera)"""
+def identity(raw, screen_override=None):
+    """(platform, (width, height, scale), [(label, properties)] of the root, /product, its haptics, its camera)
+
+    A node the device does not have (the Vision Pro has no /product/haptics) is an empty section: the loader
+    then leaves that node out of the device tree it builds."""
     root, _ = parse(unwrap(raw))
     children = {name_of(c): c for c in root[1]}
     product = {name_of(c): c for c in children['product'][1]}
+
+    def sub(name):
+        return kept(product[name][0], NODE_SKIP) if name in product else []
     # (the camera's: the loader takes from it what the hardware here has, the flash so far)
-    return platform_name(children), screen(children['product'][0]), [
+    return platform_name(children), screen(children['product'][0], screen_override), [
         ('identity_root', kept(root[0], ROOT_SKIP)), ('identity_product', kept(children['product'][0], NODE_SKIP)),
-        ('identity_haptics', kept(product['haptics'][0], NODE_SKIP)), ('identity_camera', kept(product['camera'][0], NODE_SKIP))]
+        ('identity_haptics', sub('haptics')), ('identity_camera', sub('camera'))]
 
 
 BLOB_MAGIC = b'IDNT'
@@ -210,25 +239,37 @@ def blob(platform, size, sections):
 
 
 def main():
-    if sys.argv[1:] == ['--placeholder']:
+    argv = sys.argv[1:]
+    screen_override = None
+    if argv[:1] == ['--screen']:
+        if len(argv) < 2:
+            sys.exit('usage: mkidentity.py --screen WxHxS ...')
+        screen_override = parse_screen(argv[1])
+        argv = argv[2:]
+    if argv == ['--placeholder']:
         placeholder()
         return
-    if sys.argv[1:2] == ['--blob']:
-        if len(sys.argv) != 4:
-            sys.exit('usage: mkidentity.py --blob OUT DeviceTree.<board>.im4p|.bin')
-        data = blob(*identity(open(sys.argv[3], 'rb').read()))
-        with open(sys.argv[2], 'wb') as out:
+    if argv[:1] == ['--blob']:
+        if len(argv) != 3:
+            sys.exit('usage: mkidentity.py [--screen WxHxS] --blob OUT DeviceTree.<board>.im4p|.bin')
+        data = blob(*identity(open(argv[2], 'rb').read(), screen_override))
+        with open(argv[1], 'wb') as out:
             out.write(data)
-        print(f'{sys.argv[2]}: {len(data)} bytes, the identity for the payload ("identity" entry): Apple\'s data, '
-              f'for your own phone, not for passing around', file=sys.stderr)
+        print(f'{argv[1]}: {len(data)} bytes, the identity for the payload ("identity" entry): Apple\'s data, '
+              f'for your own device, not for passing around', file=sys.stderr)
         return
-    platform, size, sections = identity(open(sys.argv[1], 'rb').read())
+    if len(argv) != 1:
+        sys.exit('usage: mkidentity.py [--screen WxHxS] DeviceTree.<board>.im4p|.bin > identity.h')
+    platform, size, sections = identity(open(argv[0], 'rb').read(), screen_override)
     print('/* Generated by mkidentity.py from the device tree of the Darwin firmware. Do not edit. */')
     print('struct identity_prop { const char *name; unsigned offset, length; };\n')
     print(f'#define IDENTITY_PLATFORM_NAME "{platform}"     /* the SoC (/arm-io compatible) */\n')
     print_screen(*size)
     for label, props in sections:
-        emit(label, props, ())
+        if props:
+            emit(label, props, ())
+        else:
+            emit_empty(label)
 
 
 if __name__ == '__main__':

@@ -576,9 +576,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * hands them to the kernel's motor driver); without it Darwin looks for an IOKit vibration motor
 	 * that the iPhone X does not have, and nothing vibrates.
 	 */
-	dt_begin(&w, "haptics");
-	dt_identity(&w, id.haptics.props, id.haptics.count, id.haptics.data);
-	dt_end(&w);
+	if (!(id.haptics.count == 1 && str_eq(id.haptics.props[0].name, "hakios-placeholder"))) {
+		/* (a device with no haptics, the Vision Pro, has no such node: its section is the placeholder alone) */
+		dt_begin(&w, "haptics");
+		dt_identity(&w, id.haptics.props, id.haptics.count, id.haptics.data);
+		dt_end(&w);
+	}
 	/*
 	 * and of its camera what is here: with torch=N the flash (MobileGestalt's camera-flash; without
 	 * it Control Center has no flashlight); with cam=5 the node itself, for a camera there is (with it

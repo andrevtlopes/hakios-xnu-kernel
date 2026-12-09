@@ -1,0 +1,130 @@
+# Roadmap: spatial visionOS on the Quest 3
+
+The goal is Apple's visionOS 27 userland, running on the HakiOS XNU kernel, in a QEMU guest on a Meta Quest 3, drawn by
+the headset's Adreno 740 and shown as spatial content (a pair of eye images with head tracking), not as a flat window.
+
+The physical-device path is closed: a Meta OTA patched the root exploit, the bootloader is locked and the anti-rollback
+fuse blocks a downgrade. The Quest is therefore a host for a VM. There is no `/dev/kvm`, so the guest runs under QEMU's
+TCG (about 1.6 times slower than the same boot on a Mac), and its GPU reaches the Adreno through the host's `/dev/kgsl-3d0`.
+
+Status words: **done** (verified on a Quest), **in progress**, **open** (nothing started), **unknown** (needs a look first).
+
+## The path of a frame
+
+```
+visionOS app → RealityKit / CoreAnimation → Metal → HakiosGPU (IOKit, msm interface)
+  → XNU virtio-gpu driver → QEMU virtio-gpu (native context) → virglrenderer kgsl backend → /dev/kgsl-3d0 → Adreno 740
+  → scanout → OpenXR layer → the headset's eyes
+```
+
+Vulkan (Turnip) enters at the Metal-free side: it uses the same driver and host path. It is the first thing to run on it
+because it needs no Apple graphics stack.
+
+## Phases
+
+| # | Phase | Status |
+| --- | --- | --- |
+| 0 | Feasibility: kgsl reachable from an unrooted app; QEMU runs on the Quest | done |
+| 1 | The full visionOS boot (Apple launchd, root on a virtio disk) fits and runs on the Quest | done |
+| 2 | XNU virtio-gpu driver: native-context transport, buffers, submit, fence, scanout | done as a one-client probe; see [Driver gaps](#xnu-virtio-gpu-driver-gaps) |
+| 3 | Vulkan through Turnip in the guest, standard WSI | in progress, tracked in [quest-vulkan-plan.md](quest-vulkan-plan.md) |
+| 4 | Host side: QEMU with our virglrenderer and its kgsl backend | working; its source is outside the repository, see [Host backend](#host-backend) |
+| 5 | Device identity: report a Vision Pro, not an iPhone | in progress, see [Identity](#device-identity) |
+| 6 | Make the boot a usable system (crashes, disk, ABI drift, RAM) | open, see [System health](#system-health) |
+| 7 | Spatial feasibility: what visionOS needs to render stereo and to know the head's pose | open, **do this before phase 8** |
+| 8 | Metal: the Adreno driver on the Quest's GPU generation | open, see [Metal](#metal) |
+| 9 | OpenXR presentation and input | open, see [OpenXR](#openxr-and-spatial-output) |
+| 10 | Performance | open, measured by Vulkan milestone 4 |
+
+Order: 3 and 5 now (independent of each other), then 7, then 6 and the many-client driver work, then 8, then 9, with 10
+decided by measurement.
+
+## XNU virtio-gpu driver gaps
+
+`drivers/board/virtio_gpu.c` and `virtio_gpu_user.inc` give `/dev/hakios-virtgpu`. It is built for one test program at a
+time. What a whole userland needs:
+
+| Today | Needed |
+| --- | --- |
+| One client; another opener gets `EBUSY` | A GPU context for each process |
+| One submit queue; one fence outstanding; every request waits for its answer | Several jobs in flight, completion by interrupt |
+| 32 buffers of at most 4 MB, in fixed slots | An allocator over the 512 MB host window; a full-screen buffer is larger than 4 MB |
+| Not connected to `HakiosGPU` (`drivers/iokit/BoardGPU.cpp`), which the Metal driver speaks to | `HakiosGPU` with a virtio backend, so the msm interface works in the VM |
+| No sharing of buffers between processes | Sharing, so an IOSurface drawn by one process can be composited by another |
+| Scanout 0 only, the console by a timed copy | Two eyes' outputs, mode setting, a signal when a frame is shown |
+| No hang recovery or cleanup when a process dies | Both |
+
+## Host backend
+
+QEMU asks virglrenderer for a DRM native context. Debian's build has no DRM renderers, so the Quest runs our virglrenderer
+1.3.0 with a new `src/drm/kgsl` backend (about 950 lines) that speaks the msm protocol on kgsl. It is the only thing
+serving the guest's GPU commands, and every Turnip result so far ran on it. It lives in `build/quest/virgl/` (gitignored,
+a local git repository). To do: turn it into a patch under `tools/qemu/quest/`, as `turnip-kgsl.patch` was, so a fresh
+clone can rebuild it.
+
+## Device identity
+
+The loader tells Darwin which device it runs on, from a real device tree (`arch/arm64/boot/mkidentity.py`, default
+`../ios27/DeviceTree.bin`: the iPhone 11). The visionOS firmware's tree is at `build/visionos27/firmware/DeviceTree.bin`
+(root `RealityDevice14,1` / `N301AP`, SoC `t8110`, `/product` "Apple Vision Pro").
+
+Done in this branch: `mkidentity.py` accepts a tree whose `artwork-device-subtype` is not an iPhone's screen height, and
+one with no `/product/haptics` or `/product/camera`; the loader leaves out the `haptics` node when there is none; `--screen
+WxHxS` sets the screen size.
+
+Open:
+- **Which screen size to report.** The Vision Pro has two panels, not one screen. The tool falls back on `/product`'s
+  `screen-capture-width/height` (1920x1080), which is a guess. Read what visionOS's device-info code (MobileGestalt,
+  the display server) asks for, and set it.
+- Other iPhone assumptions: `darwin/tools/select-system.py` and `fips26.py` name iPhone12,1; `run.c` writes
+  iPhone-specific nodes (buttons, camera). Check each against a Vision Pro boot.
+- Make the Vision Pro tree the default in the Quest and headless scripts.
+- Compare which daemons start or crash with the Vision Pro identity. Crashes that name sensors or tracking are the first
+  evidence for the pose question below.
+
+## System health
+
+Found in the headless boot (`build/visionos27/original-path/headless`): ReportCrash cannot produce reports (osanalyticshelper
+is denied, MiniAppleKeyStore selector 0x8e is missing, the sandbox refuses privilege 1002), so crashes show only as
+"Failed to send exception EXC_CORPSE_NOTIFY"; `host_statistics64` returns 62 words where userland expects 104 (the kernel
+and userland ABI differ); the data ramdisk filled after about 4 minutes on the Mac (not seen in a 15-minute Quest run); the
+loader hands the kernel only the largest contiguous RAM block (1.375 GB of 3 GB); FCMA, SHA3 and FHM instructions in the
+visionOS shared cache need QEMU's `cortex-a710` (the default of `build.config.qemu` is still the older core).
+
+## Metal
+
+The Metal driver (`components/metal/plugin`, [metal-plugin.md](metal-plugin.md)) draws iOS 27 on an Adreno 642L at 60 to 80
+frames a second. For the Quest it needs:
+
+1. **The 7xx generation.** The driver programs the 6xx registers directly (about 690 references to them) and refuses any
+   other chip (`hakios_metal_chip_known`). The 740 needs its register and command-stream differences ported; Mesa's Turnip,
+   which already runs on the 740 in the guest, is the reference. The alternative is Metal over Vulkan (as UniXNU's
+   AdrenoMetal does), faster to start and with a translation layer to pay for. The first choice keeps the CoreAnimation
+   work already done.
+2. **A virtio transport.** The driver talks to the GPU through `iokit_transport.cpp` and `HakiosGPU`; the virtio backend
+   (see driver gaps) is what makes it work in the VM.
+3. **What visionOS adds to iOS.** RealityKit and the visionOS compositor likely need layered or stereo rendering and
+   foveation. Unknown until it runs.
+4. **The graphics daemons.** IOSurface, CoreAnimation, backboardd and SurfBoard are left out of the headless boot; the first
+   graphical daemon to start is expected to hit the first hard blocker.
+
+## OpenXR and spatial output
+
+OpenXR takes an image for each eye and the head pose each was drawn with, and reprojects, which covers the guest's latency.
+QEMU must run as a VR application (an activity), not from `adb shell`; kgsl access from inside an app was already checked.
+
+The risk is on the visionOS side, not OpenXR's:
+- **Stereo output.** The compositor expects the Vision Pro's two panels. A display configuration it accepts has to be found.
+- **Head pose.** visionOS gets it from its own tracking hardware. Which service consumes it, and how to feed it the Quest's
+  pose, has not been worked out. Without it the spatial interface may not render at all.
+- **Input.** visionOS is driven by eye gaze and pinch; the Quest 3 has no eye tracking. Head gaze or a controller ray stands
+  in, delivered as HID events.
+
+Phase 7 exists to answer these by reading the visionOS system libraries, before any GPU work for them. If pose or display
+cannot be provided, the target falls back to a flat visionOS window in the headset (see the last milestone of the Vulkan
+roadmap).
+
+## Decisions
+
+- 2026-12-09: the end goal is real spatial visionOS, not a flat 2D panel.
+- 2026-12-09: the virglrenderer kgsl backend stays; it is the host side of the guest's GPU.

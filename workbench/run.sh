@@ -83,6 +83,7 @@ python3 "$HERE/qupclocks_test.py" 2>&1 | tail -3 || failed=1
 
 echo "== a phone's identity (tools/identity.py)"
 python3 "$HERE/identity_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/mkidentity_test.py" 2>&1 | tail -3 || failed=1
 
 echo "== the Darwin image tool's helpers (darwin/tools/mkimage26.py)"
 python3 "$HERE/darwin_tools_test.py" 2>&1 | tail -3 || failed=1
