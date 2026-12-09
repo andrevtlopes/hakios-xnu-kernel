@@ -162,13 +162,17 @@ matched the expected fill and the earlier Turnip reference image.
 
 #### Live Turnip in the XNU guest
 
+The [Quest Vulkan roadmap](quest-vulkan-plan.md) tracks the verified hardware baseline and the remaining work toward standard application presentation.
+
 The visionOS build of Turnip uses a Mesa `vdrm` backend for `/dev/hakios-virtgpu`. The
 backend waits for the native GPU fence before completing a Vulkan queue submission and
 signaling its in-process synchronization objects. The guest maps the virtio GPU blob slots
 as normal non-cacheable memory so Turnip can use ordinary loads and stores for shader uploads
 and readback. The presentation probe calls a private ICD hook with its linear readback BO.
-The transport supports one client and one submit queue. Window system integration and external
-semaphore or memory file descriptors are outside the probe's scope.
+The transport supports one client and one submit queue. `VK_KHR_display` exposes scanout 0
+as a fixed-size surface. The `VK_KHR_swapchain` backend copies images to linear buffers on
+the GPU before presenting them. It paces FIFO presentations in software because QEMU's
+headless scanout does not expose vblank events.
 
 Build with the visionOS SDK, a Mesa 26.2.8 checkout (the checkout from `mk-turnip.sh` works),
 Homebrew LLVM, CMake, Ninja, `glslc`, and Docker. The bundle builder reuses `mesa-sid-build`
@@ -207,6 +211,33 @@ the guest readback check. QEMU recorded three full flushes following the buffer 
 `0x25`, `0x26`, `0x25`, then a console restore. Both resources were released and the next
 allocation reused the first resource ID. Pass `--present` as the last argument to
 `vk-triangle` to exercise repeated flushes of a single scanout buffer.
+
+Use `virtio_gpu_vulkan_test=2` in the payload command line to run the standard Vulkan
+swapchain probe twice in fresh processes. Keep `VULKAN_TEST=1 CAPTURE=2` in the runner.
+`vkdisplay` creates a replacement swapchain while the old image is visible, presents
+the replacement, and reports the time from queue submit through present in the serial
+log. On the Quest's 800×600 mode, the QEMU captures for the first two frames are solid
+red and green.
+
+For a browser preview, build the updated EGL capture module, stage it in the run
+directory, and set `PREVIEW=1` in `run-shot.sh`. Use
+`virtio_gpu_vulkan_test=3` to run the longer animation. From the computer connected
+to the Quest over USB, run the loopback server with the path used by `RUN_DIR`.
+
+```sh
+python3 tools/qemu/quest/preview.py \
+  --frame /data/local/tmp/hakios-virgl-preview/preview.ppm
+```
+
+Open `http://127.0.0.1:8795/` in the Quest browser while the animation runs. The
+server uses ADB reverse and removes its port mapping on Ctrl-C. This preview shows
+the most recent frame from QEMU and samples the display at roughly four frames per second.
+
+For the independent application test, build the bundle with `BUILD_VKCUBE=1` and use
+`virtio_gpu_vulkan_test=4`. This builds Khronos Vulkan-Tools at tag `v1.4.335` with its
+command-line entry point enabled for the guest. The launcher runs
+`vkcube --wsi display --c 90 --suppress_popups`. The Quest run completed all 90
+800×600 presents and restored the console.
 
 Stock QEMU 11.1.4 cannot do this over mmio, for two reasons, both patched in
 `tools/qemu/quest/qemu-virtio-gpu-gl-hostmem.patch` (apply it to a v11.1.4 tree, build only the one module,

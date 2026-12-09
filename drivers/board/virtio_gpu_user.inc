@@ -299,6 +299,15 @@ gpu_user_ioctl(__unused dev_t dev, u_long request_code, caddr_t data, __unused i
 		goto out;
 	}
 	switch (request_code) {
+	case HAKIOS_VGPU_DISPLAY: {
+		struct hakios_vgpu_display *display = (void *)data;
+
+		if (!gpu_user.fallback)
+			error = ENXIO;
+		else
+			*display = (struct hakios_vgpu_display){ d->width, d->height, gpu_hz * 1000 };
+		break;
+	}
 	case HAKIOS_VGPU_CAPS: {
 		struct hakios_vgpu_caps *caps = (void *)data;
 

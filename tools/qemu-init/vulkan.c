@@ -95,13 +95,18 @@ run_in_runtime(char **args)
 }
 
 void
-vulkan_boot_test(void)
+vulkan_boot_test(unsigned mode)
 {
 	static const char *const files[] = {
 		"lib/libvulkan.1.dylib", "lib/libvulkan_freedreno.dylib", "icd.json",
-		"vkfill", "vk-triangle", "triangle.vert.spv", "triangle.frag.spv"
+		"vkfill", "vkdisplay", "vk-triangle", "triangle.vert.spv", "triangle.frag.spv"
 	};
 	char *fill[] = { "/sbin/launchd", "vkchroot", "/hakios/vkfill", NULL };
+	char *display[] = { "/sbin/launchd", "vkchroot", "/hakios/vkdisplay", NULL };
+	char *present[] = { "/sbin/launchd", "vkchroot", "/hakios/vkdisplay", "--present", NULL };
+	char *preview[] = { "/sbin/launchd", "vkchroot", "/hakios/vkdisplay", "--preview", NULL };
+	char *cube[] = { "/sbin/launchd", "vkchroot", "/hakios/vkcube", "--wsi", "display",
+	    "--c", "90", "--suppress_popups", NULL };
 	char *triangle[] = { "/sbin/launchd", "vkchroot", "/hakios/vk-triangle",
 	    "/hakios/triangle.vert.spv", "/hakios/triangle.frag.spv", "--present-alternating", NULL };
 	const char *step = "mount runtime";
@@ -126,7 +131,24 @@ vulkan_boot_test(void)
 		}
 	}
 	step = "Vulkan probes";
-	if (run_in_runtime(fill) || run_in_runtime(fill) || run_in_runtime(triangle))
+	int failed;
+	switch (mode) {
+	case 2:
+		failed = run_in_runtime(present) || run_in_runtime(present);
+		break;
+	case 3:
+		failed = run_in_runtime(preview);
+		break;
+	case 4:
+		step = "vkcube";
+		failed = copy_bundle_file("vkcube") || run_in_runtime(cube);
+		break;
+	default:
+		failed = run_in_runtime(display) || run_in_runtime(fill) ||
+		    run_in_runtime(fill) || run_in_runtime(triangle);
+		break;
+	}
+	if (failed)
 		goto failed;
 	say("Vulkan guest: passed\n");
 	return;

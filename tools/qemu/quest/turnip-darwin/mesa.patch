@@ -15,7 +15,7 @@ index f4505ca..34056e2 100644
    pre_args += '-DHAVE_LIBDRM'
    if with_dri_platform == 'drm' and with_dri
 diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
-index b019710..98abff8 100644
+index b019710..fed8a43 100644
 --- a/src/freedreno/vulkan/meson.build
 +++ b/src/freedreno/vulkan/meson.build
 @@ -146,7 +146,13 @@ if freedreno_kmds.contains('virtio')
@@ -26,7 +26,7 @@ index b019710..98abff8 100644
 +  if host_machine.system() == 'darwin'
 +    tu_flags += '-DTU_HAS_HAKIOS'
 +    tu_deps += idep_hakios_virtgpu
-+    libtu_files += files('vk_sync_hakios.c')
++    libtu_files += files('vk_sync_hakios.c', 'tu_wsi.cc', 'tu_wsi_hakios.cc')
 +  else
 +    tu_deps += dep_libdrm
 +  endif
@@ -55,10 +55,57 @@ index b019710..98abff8 100644
    install : true,
  )
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
-index e8ef940..8da37e5 100644
+index e8ef940..a3a32e7 100644
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
-@@ -346,7 +346,9 @@ get_device_extensions(const struct tu_physical_device *device,
+@@ -124,7 +124,7 @@ tu_EnumerateInstanceVersion(uint32_t *pApiVersion)
+ 
+ static const struct vk_instance_extension_table tu_instance_extensions_supported = { .table = {
+    .KHR_device_group_creation           = true,
+-#ifdef VK_USE_PLATFORM_DISPLAY_KHR
++#if defined(VK_USE_PLATFORM_DISPLAY_KHR) || defined(TU_HAS_HAKIOS)
+    .KHR_display                         = true,
+ #endif
+    .KHR_external_fence_capabilities     = true,
+@@ -161,7 +161,7 @@ static const struct vk_instance_extension_table tu_instance_extensions_supported
+    .EXT_direct_mode_display             = true,
+    .EXT_display_surface_counter         = true,
+ #endif
+-#ifndef VK_USE_PLATFORM_WIN32_KHR
++#if !defined(VK_USE_PLATFORM_WIN32_KHR) && !defined(TU_HAS_HAKIOS)
+    .EXT_headless_surface                = true,
+ #endif
+ #ifdef TU_USE_WSI_PLATFORM
+@@ -234,7 +234,7 @@ get_device_extensions(const struct tu_physical_device *device,
+       .KHR_global_priority = tu_is_vk_1_1(device),
+       .KHR_image_format_list = true,
+       .KHR_imageless_framebuffer = true,
+-#ifdef TU_USE_WSI_PLATFORM
++#if defined(TU_USE_WSI_PLATFORM) && !defined(TU_HAS_HAKIOS)
+       .KHR_incremental_present = true,
+ #endif
+       .KHR_index_type_uint8 = true,
+@@ -255,7 +255,7 @@ get_device_extensions(const struct tu_physical_device *device,
+       .KHR_performance_query = (TU_DEBUG(PERFC) || TU_DEBUG(PERFCRAW)) && device->is_perf_cntr_selectable,
+       .KHR_pipeline_executable_properties = true,
+       .KHR_pipeline_library = true,
+-#ifdef TU_USE_WSI_PLATFORM
++#if defined(TU_USE_WSI_PLATFORM) && !defined(TU_HAS_HAKIOS)
+       .KHR_present_id = true,
+       .KHR_present_id2 = true,
+       .KHR_present_wait = true,
+@@ -287,8 +287,10 @@ get_device_extensions(const struct tu_physical_device *device,
+       .KHR_storage_buffer_storage_class = true,
+ #ifdef TU_USE_WSI_PLATFORM
+       .KHR_swapchain = true,
++#ifndef TU_HAS_HAKIOS
+       .KHR_swapchain_maintenance1 = true,
+       .KHR_swapchain_mutable_format = true,
++#endif
+ #endif
+       .KHR_synchronization2 = true,
+       .KHR_timeline_semaphore = true,
+@@ -346,7 +348,9 @@ get_device_extensions(const struct tu_physical_device *device,
        .EXT_legacy_vertex_attributes = true,
        .EXT_line_rasterization = true,
        .EXT_load_store_op_none = true,
@@ -68,7 +115,43 @@ index e8ef940..8da37e5 100644
        .EXT_memory_budget = true,
        .EXT_multi_draw = true,
        .EXT_multisampled_render_to_single_sampled = true,
-@@ -779,9 +781,11 @@ tu_get_features(struct tu_physical_device *pdevice,
+@@ -356,7 +360,7 @@ get_device_extensions(const struct tu_physical_device *device,
+       .EXT_physical_device_drm = !is_kgsl(device->instance),
+       .EXT_pipeline_creation_cache_control = true,
+       .EXT_pipeline_creation_feedback = true,
+-#ifdef TU_USE_WSI_PLATFORM
++#if defined(TU_USE_WSI_PLATFORM) && !defined(TU_HAS_HAKIOS)
+       .EXT_present_timing = device->info->props.has_persistent_counter,
+ #endif
+       .EXT_primitive_restart_index = true,
+@@ -380,7 +384,7 @@ get_device_extensions(const struct tu_physical_device *device,
+       .EXT_shader_uniform_buffer_unsized_array = true,
+       .EXT_shader_viewport_index_layer = tu_has_multiview(device),
+       .EXT_subgroup_size_control = tu_is_vk_1_1(device),
+-#ifdef TU_USE_WSI_PLATFORM
++#if defined(TU_USE_WSI_PLATFORM) && !defined(TU_HAS_HAKIOS)
+       .EXT_swapchain_maintenance1 = true,
+ #endif
+       .EXT_texel_buffer_alignment = true,
+@@ -397,7 +401,7 @@ get_device_extensions(const struct tu_physical_device *device,
+       .ANDROID_native_buffer = has_gralloc,
+       .ARM_rasterization_order_attachment_access = true,
+       .GOOGLE_decorate_string = true,
+-#ifdef TU_USE_WSI_PLATFORM
++#if defined(TU_USE_WSI_PLATFORM) && !defined(TU_HAS_HAKIOS)
+       .GOOGLE_display_timing = wsi_instance_supports_google_display_timing(&device->instance->vk, &device->instance->drirc.options),
+ #endif
+       .GOOGLE_hlsl_functionality1 = true,
+@@ -623,7 +627,7 @@ tu_get_features(struct tu_physical_device *pdevice,
+    /* VK_KHR_pipeline_executable_properties */
+    features->pipelineExecutableInfo = true;
+ 
+-#ifdef TU_USE_WSI_PLATFORM
++#if defined(TU_USE_WSI_PLATFORM) && !defined(TU_HAS_HAKIOS)
+    /* VK_KHR_present_id */
+    features->presentId = true;
+ 
+@@ -779,9 +783,11 @@ tu_get_features(struct tu_physical_device *pdevice,
     features->legacyDithering = true;
  
     /* VK_EXT_map_memory_placed */
@@ -80,7 +163,25 @@ index e8ef940..8da37e5 100644
  
     /* VK_EXT_multi_draw */
     features->multiDraw = true;
-@@ -1758,7 +1762,12 @@ tu_physical_device_init(struct tu_physical_device *device,
+@@ -854,7 +860,7 @@ tu_get_features(struct tu_physical_device *pdevice,
+    /* VK_EXT_shader_uniform_buffer_unsized_array */
+    features->shaderUniformBufferUnsizedArray = true;
+ 
+-#ifdef TU_USE_WSI_PLATFORM
++#if defined(TU_USE_WSI_PLATFORM) && !defined(TU_HAS_HAKIOS)
+    /* VK_KHR_swapchain_maintenance1 */
+    features->swapchainMaintenance1 = true;
+ 
+@@ -915,7 +921,7 @@ tu_get_features(struct tu_physical_device *pdevice,
+    /* QCOM_multiview_per_view_render_areas */
+    features->multiviewPerViewRenderAreas = true;
+ 
+-#ifdef TU_USE_WSI_PLATFORM
++#if defined(TU_USE_WSI_PLATFORM) && !defined(TU_HAS_HAKIOS)
+    /* VK_EXT_present_timing */
+    features->presentTiming = true;
+    features->presentAtRelativeTime = true;
+@@ -1758,7 +1764,12 @@ tu_physical_device_init(struct tu_physical_device *device,
  
     device->expose_double_threadsize = info.props.supports_double_threadsize && !instance->drirc.misc.restrict_subgroup_size_64;
  
@@ -93,7 +194,7 @@ index e8ef940..8da37e5 100644
     device->has_cached_non_coherent_memory =
        device->level1_dcache_size > 0 && !DETECT_ARCH_ARM;
     device->preferred_uncached_as_cached_index = -1;
-@@ -3174,6 +3183,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -3174,6 +3185,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                                   "pthread condattr init");
        goto fail_timeline_cond;
     }
@@ -101,7 +202,7 @@ index e8ef940..8da37e5 100644
     if (pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC) != 0) {
        pthread_condattr_destroy(&condattr);
        result = vk_startup_errorf(physical_device->instance,
-@@ -3181,6 +3191,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -3181,6 +3193,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                                   "pthread condattr clock setup");
        goto fail_timeline_cond;
     }
@@ -109,21 +210,37 @@ index e8ef940..8da37e5 100644
     if (pthread_cond_init(&device->timeline_cond, &condattr) != 0) {
        pthread_condattr_destroy(&condattr);
        result = vk_startup_errorf(physical_device->instance,
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index 4ed479c..496a649 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -106,6 +106,10 @@ struct tu_physical_device
+    int64_t local_major;
+    int64_t local_minor;
+    int master_fd;
++#ifdef TU_HAS_HAKIOS
++   VkExtent2D hakios_display_extent;
++   uint32_t hakios_display_refresh;
++#endif
+    bool has_master;
+    int64_t master_major;
+    int64_t master_minor;
 diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
-index ab27798..7c64775 100644
+index ab27798..dcd77f2 100644
 --- a/src/freedreno/vulkan/tu_knl.cc
 +++ b/src/freedreno/vulkan/tu_knl.cc
-@@ -25,6 +25,9 @@
+@@ -25,6 +25,10 @@
  #include "tu_device.h"
  #include "tu_knl.h"
  #include "tu_queue.h"
 +#ifdef TU_HAS_HAKIOS
++#include <sys/ioctl.h>
 +#include "virtio_gpu_user.h"
 +#endif
  #include "tu_rmv.h"
  
  VkResult
-@@ -151,6 +154,11 @@ tu_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
+@@ -151,6 +155,11 @@ tu_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
  
     TU_RMV(bo_unmap, dev, bo);
  
@@ -135,7 +252,7 @@ index ab27798..7c64775 100644
     if (reserve) {
        void *map = mmap(bo->map, bo->size, PROT_NONE,
                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-@@ -160,6 +168,7 @@ tu_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
+@@ -160,6 +169,7 @@ tu_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
     } else {
        munmap(bo->map, bo->size);
     }
@@ -143,7 +260,7 @@ index ab27798..7c64775 100644
  
     bo->map = NULL;
  
-@@ -336,7 +345,31 @@ tu_queue_submit(struct tu_queue *queue, void *submit,
+@@ -336,7 +346,36 @@ tu_queue_submit(struct tu_queue *queue, void *submit,
  VkResult
  tu_enumerate_devices(struct vk_instance *vk_instance)
  {
@@ -158,6 +275,11 @@ index ab27798..7c64775 100644
 +      return vk_startup_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
 +                               "cannot open %s: %m", HAKIOS_VGPU_PATH);
 +   VkResult result = tu_knl_drm_virtio_load(instance, fd, &version, &device);
++   struct hakios_vgpu_display display;
++   if (result == VK_SUCCESS && !ioctl(fd, HAKIOS_VGPU_DISPLAY, &display)) {
++      device->hakios_display_extent = { display.width, display.height };
++      device->hakios_display_refresh = display.refresh_millihz;
++   }
 +   close(fd);
 +   if (result != VK_SUCCESS)
 +      return result;
@@ -176,7 +298,7 @@ index ab27798..7c64775 100644
     struct tu_instance *instance =
        container_of(vk_instance, struct tu_instance, vk);
  
-@@ -375,6 +408,9 @@ tu_physical_device_try_create(struct vk_instance *vk_instance,
+@@ -375,6 +414,9 @@ tu_physical_device_try_create(struct vk_instance *vk_instance,
                                struct _drmDevice *drm_device,
                                struct vk_physical_device **out)
  {
@@ -186,7 +308,7 @@ index ab27798..7c64775 100644
     struct tu_instance *instance =
        container_of(vk_instance, struct tu_instance, vk);
  
-@@ -490,4 +526,5 @@ out:
+@@ -490,4 +532,5 @@ out:
     drmFreeVersion(version);
  
     return result;
@@ -461,6 +583,19 @@ index b8d72db..e2b8f14 100644
 +   return ioctl(dev->fd, HAKIOS_VGPU_UNPRESENT, &handle) ? errno : 0;
 +}
 +#endif
+diff --git a/src/freedreno/vulkan/tu_wsi.h b/src/freedreno/vulkan/tu_wsi.h
+index db9de56..643db8b 100644
+--- a/src/freedreno/vulkan/tu_wsi.h
++++ b/src/freedreno/vulkan/tu_wsi.h
+@@ -15,7 +15,7 @@
+ #if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
+     defined(VK_USE_PLATFORM_XCB_KHR) || \
+     defined(VK_USE_PLATFORM_XLIB_KHR) || \
+-    defined(VK_USE_PLATFORM_DISPLAY_KHR)
++    defined(VK_USE_PLATFORM_DISPLAY_KHR) || defined(TU_HAS_HAKIOS)
+ #define TU_USE_WSI_PLATFORM
+ #endif
+ 
 diff --git a/src/virtio/vdrm/meson.build b/src/virtio/vdrm/meson.build
 index 941e23c..985f539 100644
 --- a/src/virtio/vdrm/meson.build
@@ -532,4 +667,303 @@ index d09df9b..63420dc 100644
 +#endif
     if (!vdev)
        return NULL;
+ 
+diff --git a/src/vulkan/wsi/meson.build b/src/vulkan/wsi/meson.build
+index 80925d1..9f96ef1 100644
+--- a/src/vulkan/wsi/meson.build
++++ b/src/vulkan/wsi/meson.build
+@@ -65,6 +65,7 @@ libvulkan_wsi = static_library(
+   ],
+   link_with: links_vulkan_wsi,
+   gnu_symbol_visibility : 'hidden',
++  c_args : host_machine.system() == 'darwin' and with_freedreno_vk and freedreno_kmds.contains('virtio') ? ['-DHAKIOS_WSI'] : [],
+   build_by_default : false,
+ )
+ 
+diff --git a/src/vulkan/wsi/wsi_common_headless.c b/src/vulkan/wsi/wsi_common_headless.c
+index 23b375f..f5fc1a0 100644
+--- a/src/vulkan/wsi/wsi_common_headless.c
++++ b/src/vulkan/wsi/wsi_common_headless.c
+@@ -33,6 +33,14 @@
+ 
+ #include "drm-uapi/drm_fourcc.h"
+ 
++#ifdef HAKIOS_WSI
++#include "util/cnd_monotonic.h"
++#include "util/os_time.h"
++extern int hakios_turnip_present(VkDeviceMemory memory, uint32_t width, uint32_t height);
++extern int hakios_turnip_unpresent(VkDeviceMemory memory);
++extern uint64_t hakios_turnip_display_period(VkPhysicalDevice physical);
++#endif
++
+ struct wsi_headless {
+    struct wsi_interface base;
+ };
+@@ -75,6 +83,17 @@ wsi_headless_surface_get_capabilities(VkIcdSurfaceBase *surface,
+       wsi_device->maxImageDimension2D,
+    };
+ 
++#ifdef HAKIOS_WSI
++   if (surface->platform == VK_ICD_WSI_PLATFORM_DISPLAY) {
++      const VkIcdSurfaceDisplay *display = (const VkIcdSurfaceDisplay *)surface;
++      caps->surfaceCapabilities.currentExtent = display->imageExtent;
++      caps->surfaceCapabilities.minImageExtent = display->imageExtent;
++      caps->surfaceCapabilities.maxImageExtent = display->imageExtent;
++      caps->surfaceCapabilities.minImageCount = 2;
++      caps->surfaceCapabilities.maxImageCount = 3;
++   }
++#endif
++
+    caps->surfaceCapabilities.supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    caps->surfaceCapabilities.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    caps->surfaceCapabilities.maxImageArrayLayers = 1;
+@@ -82,6 +101,10 @@ wsi_headless_surface_get_capabilities(VkIcdSurfaceBase *surface,
+    caps->surfaceCapabilities.supportedCompositeAlpha =
+       VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR |
+       VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
++#ifdef HAKIOS_WSI
++   if (surface->platform == VK_ICD_WSI_PLATFORM_DISPLAY)
++      caps->surfaceCapabilities.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
++#endif
+ 
+    VkImageUsageFlags image_usage = wsi_caps_get_image_usage();
+ 
+@@ -181,6 +204,15 @@ wsi_headless_surface_get_formats(VkIcdSurfaceBase *icd_surface,
+ {
+    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, pSurfaceFormats, pSurfaceFormatCount);
+ 
++#ifdef HAKIOS_WSI
++   if (icd_surface->platform == VK_ICD_WSI_PLATFORM_DISPLAY) {
++      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, entry) {
++         *entry = (VkSurfaceFormatKHR){ VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
++      }
++      return vk_outarray_status(&out);
++   }
++#endif
++
+    if (wsi_device->force_bgra8_unorm_first) {
+       vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
+          out_fmt->format = VK_FORMAT_B8G8R8A8_UNORM;
+@@ -229,6 +261,15 @@ wsi_headless_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
+ {
+    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, pSurfaceFormats, pSurfaceFormatCount);
+ 
++#ifdef HAKIOS_WSI
++   if (icd_surface->platform == VK_ICD_WSI_PLATFORM_DISPLAY) {
++      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, entry) {
++         entry->surfaceFormat = (VkSurfaceFormatKHR){ VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
++      }
++      return vk_outarray_status(&out);
++   }
++#endif
++
+    if (wsi_device->force_bgra8_unorm_first) {
+       vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
+          out_fmt->surfaceFormat.format = VK_FORMAT_B8G8R8A8_UNORM;
+@@ -274,6 +315,15 @@ wsi_headless_surface_get_present_modes(VkIcdSurfaceBase *surface,
+                                        uint32_t* pPresentModeCount,
+                                        VkPresentModeKHR* pPresentModes)
+ {
++#ifdef HAKIOS_WSI
++   if (surface->platform == VK_ICD_WSI_PLATFORM_DISPLAY) {
++      VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, out, pPresentModes, pPresentModeCount);
++      vk_outarray_append_typed(VkPresentModeKHR, &out, entry) {
++         *entry = VK_PRESENT_MODE_FIFO_KHR;
++      }
++      return vk_outarray_status(&out);
++   }
++#endif
+    if (pPresentModes == NULL) {
+       *pPresentModeCount = ARRAY_SIZE(present_modes);
+       return VK_SUCCESS;
+@@ -325,6 +375,16 @@ struct wsi_headless_image {
+ 
+ struct wsi_headless_swapchain {
+    struct wsi_swapchain base;
++#ifdef HAKIOS_WSI
++   VkExtent2D display_extent;
++   mtx_t display_lock;
++   struct u_cnd_monotonic display_ready;
++   uint32_t displayed_image;
++   uint64_t display_period;
++   uint64_t next_display_time;
++   bool display_failed;
++   bool retired;
++#endif
+    struct wsi_headless_image images[0];
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_headless_swapchain, base.base, VkSwapchainKHR,
+@@ -363,6 +423,38 @@ wsi_headless_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+ {
+    struct wsi_headless_swapchain *chain =
+       (struct wsi_headless_swapchain *)wsi_chain;
++#ifdef HAKIOS_WSI
++   if (chain->display_extent.width) {
++      uint64_t now = os_time_get_nano();
++      struct timespec deadline;
++      timespec_from_nsec(&deadline, now + MIN2(info->timeout, UINT64_MAX - now));
++      mtx_lock(&chain->display_lock);
++      while (!chain->display_failed && !chain->retired) {
++         for (uint32_t i = 0; i < wsi_chain->image_count; i++) {
++            if (i != chain->displayed_image && !chain->images[i].busy_on_host) {
++               chain->images[i].busy_on_host = true;
++               *image_index = i;
++               mtx_unlock(&chain->display_lock);
++               return VK_SUCCESS;
++            }
++         }
++         if (!info->timeout) {
++            mtx_unlock(&chain->display_lock);
++            return VK_NOT_READY;
++         }
++         int status = info->timeout == UINT64_MAX ?
++            u_cnd_monotonic_wait(&chain->display_ready, &chain->display_lock) :
++            u_cnd_monotonic_timedwait(&chain->display_ready, &chain->display_lock, &deadline);
++         if (status != thrd_success) {
++            mtx_unlock(&chain->display_lock);
++            return status == thrd_timedout ? VK_TIMEOUT : VK_ERROR_SURFACE_LOST_KHR;
++         }
++      }
++      VkResult result = chain->retired ? VK_ERROR_OUT_OF_DATE_KHR : VK_ERROR_SURFACE_LOST_KHR;
++      mtx_unlock(&chain->display_lock);
++      return result;
++   }
++#endif
+    struct timespec start_time, end_time;
+    struct timespec rel_timeout;
+ 
+@@ -408,6 +500,35 @@ wsi_headless_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+ 
+    assert(image_index < chain->base.image_count);
+ 
++#ifdef HAKIOS_WSI
++   if (chain->display_extent.width) {
++      VkResult result = wsi_chain->wsi->WaitForFences(wsi_chain->device, 1,
++         &wsi_chain->fences[image_index], VK_TRUE, UINT64_MAX);
++      if (result != VK_SUCCESS)
++         return result;
++      mtx_lock(&chain->display_lock);
++      VkDeviceMemory memory = chain->images[image_index].base.blit.memory;
++      /* QEMU's headless scanout has no vblank events. Pace FIFO presents
++       * with the scanout's configured refresh interval. */
++      uint64_t now = os_time_get_nano();
++      if (chain->next_display_time > now)
++         os_time_sleep((chain->next_display_time - now + 999) / 1000);
++      if (chain->display_failed || hakios_turnip_present(memory, chain->display_extent.width,
++                                                         chain->display_extent.height)) {
++         hakios_turnip_unpresent(memory);
++         chain->display_failed = true;
++         result = VK_ERROR_SURFACE_LOST_KHR;
++      } else {
++         chain->displayed_image = image_index;
++         chain->next_display_time = os_time_get_nano() + chain->display_period;
++      }
++      chain->images[image_index].busy_on_host = false;
++      u_cnd_monotonic_broadcast(&chain->display_ready);
++      mtx_unlock(&chain->display_lock);
++      return result;
++   }
++#endif
++
+    chain->images[image_index].busy_on_host = false;
+ 
+    return VK_SUCCESS;
+@@ -429,6 +550,15 @@ wsi_headless_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+    struct wsi_headless_swapchain *chain =
+       (struct wsi_headless_swapchain *)wsi_chain;
+ 
++#ifdef HAKIOS_WSI
++   if (chain->display_extent.width) {
++      if (chain->displayed_image != UINT32_MAX)
++         hakios_turnip_unpresent(chain->images[chain->displayed_image].base.blit.memory);
++      u_cnd_monotonic_destroy(&chain->display_ready);
++      mtx_destroy(&chain->display_lock);
++   }
++#endif
++
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+       if (chain->images[i].base.image != VK_NULL_HANDLE)
+          wsi_destroy_image(&chain->base, &chain->images[i].base);
+@@ -454,6 +584,17 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+ 
+    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
+ 
++#ifdef HAKIOS_WSI
++   bool scanout = icd_surface->platform == VK_ICD_WSI_PLATFORM_DISPLAY;
++   if (scanout && pCreateInfo->oldSwapchain != VK_NULL_HANDLE) {
++      VK_FROM_HANDLE(wsi_headless_swapchain, old, pCreateInfo->oldSwapchain);
++      mtx_lock(&old->display_lock);
++      old->retired = true;
++      u_cnd_monotonic_broadcast(&old->display_ready);
++      mtx_unlock(&old->display_lock);
++   }
++#endif
++
+    int num_images = pCreateInfo->minImageCount;
+ 
+    size_t size = sizeof(*chain) + num_images * sizeof(chain->images[0]);
+@@ -490,7 +631,11 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    struct wsi_base_image_params *image_params = NULL;
+    struct wsi_cpu_image_params cpu_params;
+    struct wsi_drm_image_params drm_params;
+-   if (wsi_device->sw) {
++   bool cpu_image = wsi_device->sw;
++#ifdef HAKIOS_WSI
++   cpu_image |= scanout;
++#endif
++   if (cpu_image) {
+       cpu_params = (struct wsi_cpu_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_CPU,
+       };
+@@ -515,6 +660,27 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    if (result != VK_SUCCESS)
+       goto fail_free_chain;
+ 
++#ifdef HAKIOS_WSI
++   if (scanout) {
++      if (chain->base.image_info.linear_stride != pCreateInfo->imageExtent.width * 4) {
++         result = VK_ERROR_FORMAT_NOT_SUPPORTED;
++         goto fail_finish_chain;
++      }
++      if (mtx_init(&chain->display_lock, mtx_plain) != thrd_success) {
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++         goto fail_finish_chain;
++      }
++      if (u_cnd_monotonic_init(&chain->display_ready) != thrd_success) {
++         mtx_destroy(&chain->display_lock);
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++         goto fail_finish_chain;
++      }
++      chain->display_extent = pCreateInfo->imageExtent;
++      chain->displayed_image = UINT32_MAX;
++      chain->display_period = hakios_turnip_display_period(wsi_device->pdevice);
++   }
++#endif
++
+    chain->base.destroy = wsi_headless_swapchain_destroy;
+    chain->base.get_wsi_image = wsi_headless_swapchain_get_wsi_image;
+    chain->base.acquire_next_image = wsi_headless_swapchain_acquire_next_image;
+@@ -542,6 +708,13 @@ wsi_headless_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+ fail_destroy_images:
+    for (uint32_t i = 0; i < image; i++)
+       wsi_destroy_image(&chain->base, &chain->images[i].base);
++#ifdef HAKIOS_WSI
++   if (scanout) {
++      u_cnd_monotonic_destroy(&chain->display_ready);
++      mtx_destroy(&chain->display_lock);
++   }
++fail_finish_chain:
++#endif
+    wsi_swapchain_finish(&chain->base);
+ fail_free_chain:
+    vk_free(pAllocator, chain);
+@@ -573,6 +746,9 @@ wsi_headless_init_wsi(struct wsi_device *wsi_device,
+    wsi->base.create_swapchain = wsi_headless_surface_create_swapchain;
+ 
+    wsi_device->wsi[VK_ICD_WSI_PLATFORM_HEADLESS] = &wsi->base;
++#ifdef HAKIOS_WSI
++   wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY] = &wsi->base;
++#endif
+ 
+    return VK_SUCCESS;
  

@@ -11,6 +11,10 @@ cd "${RUN_DIR:-/data/local/tmp/hakios-virgl-hw}"
 base=/data/local/tmp/hakios
 export QEMU_MODULE_DIR="$PWD/modules" LIBGL_DRIVERS_PATH="$PWD/dri" GBM_BACKENDS_PATH="$PWD/gbm" __EGL_VENDOR_LIBRARY_FILENAMES="$PWD/50_mesa.json"
 export XDG_RUNTIME_DIR="$PWD" MESA_SHADER_CACHE_DIR="$PWD/cache"
+if [ "${PREVIEW:-0}" = 1 ]; then
+  rm -f preview.ppm
+  export HAKIOS_EGL_PREVIEW="$PWD/preview.ppm"
+fi
 export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink VK_ICD_FILENAMES=$base/turnip/turnip_icd.json TU_DEBUG=startup TU_KGSL_LOG=1 VIRGL_LOG_LEVEL=info
 [ -n "${SOFT:-}" ] && export LIBGL_ALWAYS_SOFTWARE=1
 mkdir -p esp/EFI/BOOT cache

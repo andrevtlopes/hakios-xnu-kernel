@@ -57,6 +57,12 @@ struct hakios_vgpu_present {
 	uint32_t format;
 };
 
+struct hakios_vgpu_display {
+	uint32_t width;
+	uint32_t height;
+	uint32_t refresh_millihz;
+};
+
 #define HAKIOS_VGPU_BGRX 2u
 #define HAKIOS_VGPU_RGBX 134u
 
@@ -72,5 +78,6 @@ struct hakios_vgpu_present {
 #define HAKIOS_VGPU_PRESENT HAKIOS_VGPU_IOCTL(5, struct hakios_vgpu_present)
 /* Release scanout if this handle is still on display. */
 #define HAKIOS_VGPU_UNPRESENT HAKIOS_VGPU_IOCTL(6, uint32_t)
+#define HAKIOS_VGPU_DISPLAY HAKIOS_VGPU_IOCTL(7, struct hakios_vgpu_display)
 
 #endif

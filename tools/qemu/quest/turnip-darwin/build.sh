@@ -29,6 +29,7 @@ mkdir -p "$work/mesa/src/hakios-virtgpu"
 cp "$repo/include/board/virtio_gpu_user.h" "$work/mesa/src/hakios-virtgpu/"
 cp "$here/vdrm_hakios.c" "$work/mesa/src/virtio/vdrm/"
 cp "$here/vk_sync_hakios.c" "$work/mesa/src/freedreno/vulkan/"
+cp "$here/tu_wsi_hakios.cc" "$work/mesa/src/freedreno/vulkan/"
 
 if [ ! -x "$work/venv/bin/meson" ]; then
   python3 -m venv "$work/venv"
@@ -105,8 +106,8 @@ cmake -G Ninja -S "$work/Vulkan-Loader" -B "$work/loader-visionos" \
 cmake --build "$work/loader-visionos" -j "$jobs"
 cp -L "$work/loader-visionos/loader/libvulkan.1.dylib" "$work/bundle/lib/libvulkan.1.dylib"
 
-for name in vkfill vk-triangle; do
-  source="$here/vkfill.c"
+for name in vkfill vkdisplay vk-triangle; do
+  source="$here/$name.c"
   if [ "$name" = vk-triangle ]; then source="$here/../triangle/triangle.c"; fi
   xcrun --sdk xros clang -target arm64-apple-xros1.0 -O2 -Wall -Wextra -Werror \
     -I"$work/headers/include" "$source" "$work/bundle/lib/libvulkan.1.dylib" \
@@ -118,5 +119,18 @@ done
 printf '%s\n' '{"file_format_version":"1.0.0","ICD":{"library_path":"/hakios/lib/libvulkan_freedreno.dylib","api_version":"1.4.335"}}' \
   > "$work/bundle/icd.json"
 codesign -f -s - "$work/bundle/lib/libvulkan.1.dylib" "$work/bundle/lib/libvulkan_freedreno.dylib" \
-  "$work/bundle/vkfill" "$work/bundle/vk-triangle"
+  "$work/bundle/vkfill" "$work/bundle/vkdisplay" "$work/bundle/vk-triangle"
+if [ "${BUILD_VKCUBE:-0}" = 1 ]; then
+  if [ ! -d "$work/Vulkan-Tools/.git" ]; then
+    git clone --depth 1 --branch "$version" https://github.com/KhronosGroup/Vulkan-Tools.git "$work/Vulkan-Tools"
+  fi
+  # Enable the upstream command-line entry point on the guest's Mach-O target.
+  sed '/^#elif defined(__linux__) || defined(__FreeBSD__)/s/$/ || defined(__APPLE__)/' \
+    "$work/Vulkan-Tools/cube/cube.c" > "$work/vkcube-display.c"
+  xcrun --sdk xros clang -target arm64-apple-xros1.0 -O2 -DVK_USE_PLATFORM_DISPLAY_KHR \
+    -I"$work/headers/include" -I"$work/Vulkan-Tools/cube" "$work/vkcube-display.c" \
+    -Wl,-needed_library,"$work/bundle/lib/libvulkan.1.dylib" -Wl,-rpath,/hakios/lib \
+    -o "$work/bundle/vkcube"
+  codesign -f -s - "$work/bundle/vkcube"
+fi
 printf 'Guest Vulkan bundle: %s\n' "$work/bundle"

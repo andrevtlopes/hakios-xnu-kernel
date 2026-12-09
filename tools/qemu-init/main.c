@@ -520,8 +520,13 @@ start_with_stack(long *stack)
 		int count = split(bootargs, args);
 
 		for (int i = 0; i < count; i++)
-			if (same(args[i], "virtio_gpu_vulkan_test=1")) {
-				vulkan_boot_test();
+			if (same(args[i], "virtio_gpu_vulkan_test=1") ||
+			    same(args[i], "virtio_gpu_vulkan_test=2") ||
+			    same(args[i], "virtio_gpu_vulkan_test=3") ||
+			    same(args[i], "virtio_gpu_vulkan_test=4")) {
+				vulkan_boot_test(same(args[i], "virtio_gpu_vulkan_test=1") ? 1 :
+				    same(args[i], "virtio_gpu_vulkan_test=2") ? 2 :
+				    same(args[i], "virtio_gpu_vulkan_test=3") ? 3 : 4);
 				break;
 			} else if (same(args[i], "virtio_gpu_user_test=1")) {
 				int failed = spawn_gpu_probe("gpufill", "present") ||
