@@ -142,6 +142,28 @@ int main(int argc, char** argv) {
             fprintf(stderr, "Metal guest: queue %p, buffers %p %p\n", (void*)queue, (void*)from, (void*)to);
             return 1;
         }
+        // the guest CPU over a GPU buffer (the host window, mapped write-combined and non-cacheable) and over its own RAM
+        {
+            void* own = malloc(size);
+            void* places[2] = {to.contents, own};
+            const char* names[2] = {"GPU buffer (host window)", "malloc'd guest RAM"};
+            for (int k = 0; k < 2; k++) {
+                memset(places[k], 1, size);   // (first touch)
+                CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+                for (int r = 0; r < 4; r++) memset(places[k], r, size);
+                CFAbsoluteTime t1 = CFAbsoluteTimeGetCurrent();
+                volatile uint64_t sum = 0;
+                for (int r = 0; r < 4; r++) for (NSUInteger j = 0; j < size / 8; j++) sum += ((const uint64_t*)places[k])[j];
+                CFAbsoluteTime t2 = CFAbsoluteTimeGetCurrent();
+                CFAbsoluteTime t3 = t2;
+                for (int r = 0; r < 4; r++) memcpy(places[1 - k], places[k], size);
+                t3 = CFAbsoluteTimeGetCurrent();
+                printf("metal-api cpu %-26s write %5.0f MB/s, read %5.0f MB/s, copy out %5.0f MB/s\n", names[k],
+                       4 * size / 1e6 / (t1 - t0), 4 * size / 1e6 / (t2 - t1), 4 * size / 1e6 / (t3 - t2));
+                (void)sum;
+            }
+            free(own);
+        }
         uint32_t* words = from.contents;
         for (NSUInteger i = 0; i < size / 4; i++) words[i] = (uint32_t)(i * 2654435761u);
         memset(to.contents, 0, size);

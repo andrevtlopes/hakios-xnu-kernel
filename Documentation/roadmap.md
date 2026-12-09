@@ -55,6 +55,45 @@ time. What a whole userland needs:
 | Scanout 0 only, the console by a timed copy | Two eyes' outputs, mode setting, a signal when a frame is shown |
 | No hang recovery or cleanup when a process dies | Both |
 
+### IOSurfaces in the VM: measured, decided (2026-12-09)
+
+Under the window server, CoreAnimation draws into IOSurfaces, and apps draw into them with the CPU. On the phone, the
+kernel's `HakiosGPU` makes a surface's own memory a GPU buffer on request (0x7e). In the VM there were two candidate
+designs:
+1. Surfaces allocated from GPU buffers in the host window.
+2. Surfaces left in guest RAM, which the host imports for the GPU.
+
+Measured on the Quest (`tools/qemu/quest/kgsl-import-bench.c` on the host; `guest-metal-api`'s `metal-api cpu` lines in
+the guest):
+
+| | Option 1: GPU buffer in the host window | Option 2: guest RAM imported |
+| --- | --- | --- |
+| Host, 8 MiB: make + free | 0.55 ms (dma-heap alloc, map, import, clear) | 0.19 ms (kgsl import by address) |
+| Host: flags kgsl kept | IO-coherent, write-back | IO-coherent, write-back |
+| GPU sees CPU writes, and the reverse, with no cache maintenance | yes / yes | yes / yes |
+| Guest CPU, 16 MB: write / read | 1837–1880 / 919–937 MB/s | 2299–2362 / 885–927 MB/s |
+| Guest CPU, 16 MB: `memcpy` out of it | **345–354 MB/s** | 1600–2029 MB/s |
+| Capacity | the host window (448 MB, shared with every GPU buffer) | guest RAM |
+
+Copying out of the host window is 4.5–6× slower in the guest. Mapping the window cacheable in the guest changed
+nothing (354 MB/s), so the cost is not the guest's cache attributes, and QEMU maps the window as RAM. Its cause is
+not found yet.
+
+**Decision: option 2.**
+- GPU access is the same either way.
+- The guest CPU keeps full speed on surfaces.
+- Surfaces need no new allocator and no cap.
+- It is the phone's design: a surface's own memory becomes a GPU buffer when the GPU needs it.
+
+It needs no new protocol message:
+- The guest makes a `VIRTIO_GPU_BLOB_MEM_GUEST` blob over the surface's pages and attaches it to its GPU context.
+  QEMU already passes such a blob to virglrenderer as host iovecs.
+- `kgsl_renderer_attach_resource` (`tools/qemu/quest/virgl-kgsl.patch`), which today imports only dma-bufs, imports
+  the iovecs by address, IO-coherent.
+- `MSM_CCMD_GEM_SET_IOVA`, which the guest kernel already allows, gives the buffer its GPU address.
+- The surface's pages are scattered in guest memory, so either it is imported a run at a time and stitched
+  together in a VBO window (shown to work in Phase 0), or a surface the GPU uses is allocated contiguous.
+
 ## Host backend
 
 QEMU asks virglrenderer for a DRM native context. Debian's build has no DRM renderers, so the Quest runs our virglrenderer
