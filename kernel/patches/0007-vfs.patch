@@ -30,7 +30,18 @@ diff --git a/bsd/dev/memdev.c b/bsd/dev/memdev.c
  	}
  
  	status = uiomove64(mdata, count, uio);     /* Move the data */
-@@ -450,8 +454,8 @@ mdevioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+@@ -426,6 +430,10 @@ mdevioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		mdev[devid].mdSecsize = *f;                                             /* set the new block size */
+ 		break;
+ 
++	case DKIOCSYNCHRONIZE:
++		/* mdevstrategy completes writes in RAM before reporting completion. */
++		return (mdev[devid].mdFlags & mdInited) ? 0 : ENXIO;
++
+ 	case DKIOCISWRITABLE:
+ 		*f = 1;
+ 		break;
+@@ -450,8 +458,8 @@ mdevioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
  		}
  		memdev_info->mi_mdev = TRUE;
  		memdev_info->mi_phys = (mdev[devid].mdFlags & mdPhys) ? TRUE : FALSE;
@@ -41,7 +52,7 @@ diff --git a/bsd/dev/memdev.c b/bsd/dev/memdev.c
  		break;
  
  	default:
-@@ -537,7 +541,7 @@ mdevinit(__unused int the_cnt)
+@@ -537,7 +545,7 @@ mdevinit(__unused int the_cnt)
  			}
  		}
  
@@ -50,7 +61,7 @@ diff --git a/bsd/dev/memdev.c b/bsd/dev/memdev.c
  	}
  
  #endif /* CONFIG_MEMDEV_INSECURE */
-@@ -720,6 +724,26 @@ mdevlookup(int devid)
+@@ -720,6 +728,26 @@ mdevlookup(int devid)
  	return mdev[devid].mdBDev;                                                      /* Return the device number */
  }
  
