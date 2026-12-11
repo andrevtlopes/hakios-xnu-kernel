@@ -9261,7 +9261,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 			[older release];
 		}
 	}
-	[self hakiosDeliverScheduled];
+	[self hakiosDeliverScheduledOnThisThread:YES];
 }
 
 /* abstract in _MTLCommandBuffer (its body is doesNotRecognizeSelector:), so inheriting it aborts. The deadline is
@@ -9334,6 +9334,19 @@ hm_completed(hakios_metal_cb *cb, void *context)
 
 - (void)hakiosDeliverScheduled
 {
+	[self hakiosDeliverScheduledOnThisThread:NO];
+}
+
+/*
+ * HERE: the commit ran on the thread that called -commit (not held for an event, not on the queue's serial queue), and
+ * the scheduled handlers are run on it, once the commit has reached the kernel -- as Metal on Apple's GPUs does, whose
+ * commit submits on the calling thread. RealityKit counts on it: its scheduled handler (re::RenderFrameWorkload::
+ * scheduled, then RealitySimulation's -[RSXRRenderLoop _updateHeadPose:...]) starts the next interval of the render
+ * thread's os_workgroup, which only a member thread may do; on a thread of the global queue it traps, "Thread is not a
+ * member of the workgroup" (backboardd under QEMU with hvf, 11.12).
+ */
+- (void)hakiosDeliverScheduledOnThisThread:(BOOL)here
+{
 	NSArray *scheduled;
 
 	@synchronized (self) {
@@ -9345,6 +9358,14 @@ hm_completed(hakios_metal_cb *cb, void *context)
 		return;
 	}
 	if (hm_sched_old()) {
+		for (id handler in scheduled) {
+			[self hakiosDeliver:(MTLCommandBufferHandler)handler];
+		}
+		[scheduled release];
+		return;
+	}
+	if (here) {
+		hakios_metal_cb_wait_scheduled(_cb);
 		for (id handler in scheduled) {
 			[self hakiosDeliver:(MTLCommandBufferHandler)handler];
 		}
