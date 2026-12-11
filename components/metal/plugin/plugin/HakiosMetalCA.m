@@ -100,6 +100,7 @@
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <os/workgroup.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2198,6 +2199,7 @@ HM_REFUSES_OUT_LOUD
 	struct hm_canary *_canary;               /* metal_canary: the draws' buffer bytes, fingerprinted at commit (hm_canary_*) */
 	unsigned _canaryCount;
 	uint64_t _commitSeq;                     /* (metal_canary) this process's commits, in order */
+	os_workgroup_t _wg;                      /* a held commit: the committing thread's workgroup (retained), for its handlers */
 	BOOL _wasHeld;                           /* (metal_canary) its commit was held for an event */
 }
 - (instancetype)initWithHakiosQueue:(HakiosMetalCommandQueue *)queue;
@@ -7334,6 +7336,57 @@ static unsigned hm_depth_at;
 static unsigned hm_depth_waits;
 static double hm_depth_waited;
 
+/* a boot-arg named NAME given as NAME=1 */
+static BOOL
+hm_bootarg_on(const char *name)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	const size_t n = strlen(name);
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return NO;
+	}
+	for (const char *at = strstr(args, name); at != NULL; at = strstr(at + 1, name)) {
+		if ((at == args || at[-1] == ' ') && strncmp(at + n, "=1", 2) == 0 && (at[n + 2] == 0 || at[n + 2] == ' ')) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
+/* (a test: boot-arg metal_hold_all=1 holds every commit as one waiting for an event is held, committed to the GPU from the
+ * queue's serial queue -- the path the Quest's slow GPU puts RealityKit's frames on, which a guest with no GPU, where
+ * every event has already come, never takes) */
+static BOOL
+hm_hold_all(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		on = hm_bootarg_on("metal_hold_all");
+		if (on) {
+			HM_ONCE("every commit held, as one waiting for an event is (metal_hold_all=1)\n");
+		}
+	}
+	return on;
+}
+
+/* The workgroup the calling thread is in, or NULL: libdispatch keeps it in the thread's TSD slot that
+ * os_workgroup_interval_start compares its argument with (ldr [tpidrro_el0, #0x3a0], visionOS 27.2.1's libdispatch) */
+static os_workgroup_t
+hm_current_workgroup(void)
+{
+#if defined(__arm64__)
+	uintptr_t tsd;
+
+	__asm__ volatile ("mrs %0, tpidrro_el0" : "=r"(tsd));
+	return tsd != 0 ? *(os_workgroup_t *)(tsd + 0x3a0) : NULL;
+#else
+	return NULL;
+#endif
+}
+
 /* (an A/B on the phone: /private/var/tmp/hakios-sched-old present -- -waitUntilScheduled and the scheduled handlers as
  * before 30.11, at once after the commit call, whether the commit has reached the kernel or not) */
 static BOOL
@@ -7542,6 +7595,9 @@ HM_REFUSES_OUT_LOUD
 	[_waits release];
 	if (_sent != NULL) {
 		dispatch_release(_sent);
+	}
+	if (_wg != NULL) {
+		os_release(_wg);
 	}
 	[_error release];
 	[_queue release];
@@ -9159,13 +9215,18 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	for (NSArray *w in _waits) {
 		met = met && [[w objectAtIndex:0] hakiosReached:[[w objectAtIndex:1] unsignedLongLongValue]];
 	}
-	hm_fps_encoded(_committedAt - _createdAt, !met || [_queue hakiosDeferring]);
-	if (!met || [_queue hakiosDeferring]) {
+	hm_fps_encoded(_committedAt - _createdAt, !met || [_queue hakiosDeferring] || hm_hold_all());
+	if (!met || [_queue hakiosDeferring] || hm_hold_all()) {
 		/* held: committed to the GPU from the queue's own serial queue once every value it waits for has come */
 		NSArray *waits = [_waits copy];
 
 		_sent = dispatch_semaphore_create(0);
 		_wasHeld = YES;
+		/* its scheduled handlers run off this thread: in its workgroup, as if here (hakiosDeliverScheduledOnThisThread) */
+		_wg = hm_current_workgroup();
+		if (_wg != NULL) {
+			os_retain(_wg);
+		}
 		[self retain];
 		const double heldAt = hm_now();
 		const BOOL ownWait = !met;
@@ -9374,11 +9435,47 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	}
 	/* (once the commit has reached the kernel, as -waitUntilScheduled waits for: off this thread, which a deferred
 	 * recording leaves free to go on, and in order with whatever the handlers tell) */
+	/* A held commit's handlers run here, off the thread that committed: RealityKit's would trap there as on the global
+	 * queue, so this thread joins the committing thread's workgroup for them (os_workgroup_join, which the kernel's
+	 * work_interval join backs), and leaves it after. Where the join is refused, the thread is put in it the way
+	 * libdispatch's join does, in its TSD slot, which is all os_workgroup_interval_start looks at. */
 	[self retain];
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+		os_workgroup_t wg = _wg;
+		os_workgroup_join_token_s token = {0};
+		os_workgroup_t *slot = NULL, before = NULL;
+		int joined = -1;
+
 		hakios_metal_cb_wait_scheduled(_cb);
+		static int nojoin = -1;   /* (the control of that test: boot-arg metal_wg_nojoin=1, the handlers as before) */
+		if (nojoin < 0) nojoin = hm_bootarg_on("metal_wg_nojoin");
+		if (wg != NULL && !nojoin && hm_current_workgroup() == NULL) {
+			joined = os_workgroup_join(wg, &token);
+			if (joined != 0) {
+				static unsigned refused;
+				const unsigned n = __atomic_add_fetch(&refused, 1, __ATOMIC_RELAXED);
+				if (n <= 4 || (n & (n - 1)) == 0) {
+					hm_print("workgroup: a held commit's scheduled handlers could not join its committer's workgroup (%d, %u so); "
+						 "put in it by its TSD slot\n", joined, n);
+				}
+#if defined(__arm64__)
+				uintptr_t tsd;
+				__asm__ volatile ("mrs %0, tpidrro_el0" : "=r"(tsd));
+				slot = (os_workgroup_t *)(tsd + 0x3a0);
+				before = *slot;
+				*slot = wg;
+#endif
+			} else {
+				HM_ONCE("workgroup: a held commit's scheduled handlers run in its committer's workgroup (joined)\n");
+			}
+		}
 		for (id handler in scheduled) {
 			[self hakiosDeliver:(MTLCommandBufferHandler)handler];
+		}
+		if (joined == 0) {
+			os_workgroup_leave(wg, &token);
+		} else if (slot != NULL) {
+			*slot = before;
 		}
 		[scheduled release];
 		[self release];

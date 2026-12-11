@@ -15,7 +15,12 @@
 #include <IOSurface/IOSurfaceRef.h>
 
 #include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
 #include <map>
 #include <mutex>
 #include <sys/mman.h>
@@ -107,6 +112,7 @@ public:
         case kGemSubmit: {
             auto& s = *static_cast<MsmGemSubmit*>(arg);
             s.fence = ++fence_ ? fence_ : ++fence_;   // finished already: every wait on it ends at once
+            noteSurfaces(s);
             return 0;
         }
         case kWaitFence: return 0;
@@ -124,6 +130,40 @@ private:
         IOSurfaceRef surface;   // a surface's buffer: its pages, held while the buffer is (else the memory is ours)
         uint32_t surfaceId = 0;
     };
+
+    // Nothing is drawn, so what a frame would be is told instead: each submission that names a surface's buffer (the
+    // display's surfaces among them, whose IDs MiniIOMobileFramebuffer's swap lines give), on the console as
+    // "HakiosMetal[PROCESS PID]: nogpu: ...". A surface's 1st to 4th submissions are told, then its 8th, 16th, 32nd, ...
+    void noteSurfaces(const MsmGemSubmit& s) {
+        const auto* list = reinterpret_cast<const MsmSubmitBo*>(uintptr_t(s.bos));
+        for (uint32_t i = 0; list && i < s.nr_bos; i++) {
+            auto bo = bos_.find(list[i].handle);
+            if (bo == bos_.end() || !bo->second.surface) continue;
+            const uint32_t n = ++submits_[bo->second.surfaceId];
+            if (n > 4 && (n & (n - 1))) continue;
+            IOSurfaceRef ref = bo->second.surface;
+            const uint32_t f = IOSurfaceGetPixelFormat(ref);
+            say("nogpu: submit %u (queue %u, %u cmds, %u buffers) names surface %u (%zux%zu '%c%c%c%c', flags 0x%x): its "
+                "submission %u\n", s.fence, s.queueid, s.nr_cmds, s.nr_bos, bo->second.surfaceId, IOSurfaceGetWidth(ref),
+                IOSurfaceGetHeight(ref), char(f >> 24), char(f >> 16), char(f >> 8), char(f), list[i].flags, n);
+        }
+    }
+    static void say(const char* fmt, ...) {
+        static int fd = -1;
+        static char who[96];
+        if (fd < 0) {
+            fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+            if (fd < 0) fd = 2;
+            snprintf(who, sizeof(who), "HakiosMetal[%s %d]: ", getprogname(), getpid());
+        }
+        char line[512];
+        const int n = snprintf(line, sizeof(line), "%s", who);
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(line + n, sizeof(line) - size_t(n), fmt, ap);
+        va_end(ap);
+        (void)!write(fd, line, strlen(line));
+    }
 
     uint64_t place(uint64_t size) {
         const uint64_t at = nextVa_;
@@ -180,6 +220,7 @@ private:
     std::mutex mutex_;
     std::map<uint32_t, Bo> bos_;
     std::map<uint32_t, uint32_t> byId_;   // an open surface's handle, by its ID
+    std::map<uint32_t, uint32_t> submits_;   // submissions that named a surface, by its ID
     uint32_t handles_ = 0, queues_ = 0, fence_ = 0;
     uint64_t nextVa_ = kVaStart;
 };
