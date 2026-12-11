@@ -30,17 +30,41 @@ The image for all of these from v18i on: `system-metal-var-surfboard-nocvc.apfs`
   IOSurfaces read all zero, alpha included, with every command buffer completed (status 4). That covers 131 of
   wakeboardd's passes into its presented surfaces 1 and 2 (load action DontCare, drawn over whole) and backboardd's
   layer surfaces 5, 7, 9 and 11 (cleared to (0, 0, 0, 0)).
-- **Two explanations remain.** Zeros alone cannot tell a frame drawn black from GPU writes that never reach the memory
-  the CPU, and so the display, reads.
+- **The frame is drawn black: the display path works** (v21, `metal53`, the control below).
+  - A presented pass cleared magenta with its draws dropped reads back 1024 of 1024 magenta, and at 2200 s the panel is
+    entirely magenta (`build/quest/full-metal/fb21-2200.png`, not in the repository). The GPU's writes reach the IOSurface,
+    and the swap, the framebuffer driver's copy and the panel all work.
+  - With its one draw kept, the same pass reads all zero: wakeboardd's composite writes zeros over the whole frame.
+  - Its inputs are backboardd's layers, and those are zero too: a clear to (0, 0, 0, 0) and one draw, each pass.
+  - So the question is what backboardd draws into its layers (step 1B).
+- **backboardd draws nothing into its layers but a clear** (v22, `metal55`; the probe names each pass's first draw).
+  - Each of backboardd's layer passes (surfaces 5 to 15) has one draw: `vertexShaderClearAll+fragmentShaderClearAll`,
+    a quad of 4 vertices with no textures, to (0, 0, 0, 0).
+  - wakeboardd's composite (`composite_1_layers`, then `composite_2_layers`) samples exactly those surfaces, for example
+    texture 0 surface 11 and texture 1 surface 19.
+  - The black frame is what the system draws today: backboardd has no scene content. The content of visionOS's shell
+    comes from SurfBoard, which gets its Metal device only after the first swap and draws nothing in these boots.
 - **The shared event that arrives nil is probably not the cause.** wakeboardd's `cp_swapchain` carries
   `didAllRenderEvent`, which opens, and `didApplicationOnlyRender`. The latter is nil when it is encoded, because no
   application renders, and Apple's path would receive the same nil.
 
 ### Boot time
 
-- wakeboardd's compositor pipelines are linked by about 567 s of guest uptime, but its HMD thread is still idle at 1160 s.
-  The first swap follows only after SurfBoard gets past LaunchServices' rebuild of its database. `/var` is a RAM disk,
+- Measured on the guest's clock with `tools/qemu/quest/boot-times.py`:
+
+  | Boot | backboardd's device | compositor linked | first swap | linking (backboardd, wakeboardd) |
+  | --- | --- | --- | --- | --- |
+  | v19s | 120 s | 567 s | 1468 s | 83 s, 27 s |
+  | v20 | 123 s | 502 s | 1382 s | 89 s, 17 s |
+  | v21 | 124 s | 629 s | 1624 s | 112 s, 18 s |
+
+  The linking times summed from the plug-in's lines are 100 to 130 s a boot. Not every compile line carries its time,
+  so that is a lower bound, but the warm seed can save minutes at most. The large gap is the 900 to 1000 s from the
+  compositor's link to the first swap.
+- The first swap follows only after SurfBoard gets past LaunchServices' rebuild of its database. `/var` is a RAM disk,
   so lsd rebuilds the database on every boot.
+- In v21 backboardd was started a second time (pid 38, then 116), with no crash line. That happened in none of v19 to
+  v20, which had the same image.
 - In an older trace (v12, `metal37`), backboardd was still registering RealityKit material assets at 410, 530, 650 and
   770 s. It has not been measured in the current build.
 - The stage-cache seed in the payload has 79 stages, of generation `6455b1d1`.
@@ -49,7 +73,7 @@ The image for all of these from v18i on: `system-metal-var-surfboard-nocvc.apfs`
 
 Each boot changes one thing: same image, same boot-args apart from the one under test.
 
-### 0. The control (v21, running)
+### 0. The control (v21: done, the first row of the table below)
 
 v21 (`metal53`) keeps v20's probe and adds two things:
 
@@ -96,7 +120,18 @@ the display. It is worth building only if the test passes and the screen stays b
   - its three refused pipelines: `vsSplatComposite`/`fsSplatComposite`, and `vsMeshSoftShadowReceiver` twice;
   - the application content that is missing.
 
-### 2. The warm seed: an A/B in one boot
+v22 (done, see above) names, for each probed pass, its first draw's program and its fragment textures (size, and
+the IOSurface under each). That leads from wakeboardd's composite back to backboardd's layers.
+
+### 2. The warm seed: an A/B in one boot (v22: done)
+
+Result (`metal55`, against v21): the plug-in's linking time went from 130 s to 39 s (backboardd 112 to 38 s,
+wakeboardd 18 to 1 s). The compositor was linked at 518 s and the first swap came at 1424 s, inside the range of the
+earlier boots. The seed works and is worth keeping, but it does not move the first swap: that is gated by step 3.
+v22's first run stopped after 3 minutes with no error; `metal55` is a second run of the same payload.
+
+v22 has the 144-stage seed (`metal-cache-seed-144`, `build-var.py --seed`), the probe that names draws, and SurfBoard's
+stacks every 100 s from 700 s. None of the three changes what is drawn.
 
 v21 is the A side: the 79-stage seed. v22 is the B side: the same payload with a seed of 144 stages, 65 more than v21's,
 of the same generation. Those 65 were checked for structure and found the same across two boots, once the pointers the
@@ -115,7 +150,11 @@ Measured on the guest's own clock, the `tl:` lines' microseconds beside each eve
 
 ### 3. From the compositor to the first swap
 
-The suspect is LaunchServices' rebuild of its database, not wakeboardd.
+The suspect is LaunchServices' rebuild of its database, not wakeboardd. **Confirmed by v22:** SurfBoard's main thread
+is in the same place at 710, 810, 910, 1010, 1110, 1210 and 1310 s: `FBSApplicationLibrary _load` →
+`-[LSApplicationWorkspace addObserver:]` → `LaunchServices::DMFSupport::reloadAllPolicies` →
+`LaunchServices::Database::Context::_get` → `_LSContextInitCommon`, waiting on a lock while lsd builds the database.
+At 1410 s it has 15 threads and is past it; the first swap follows at 1424 s.
 
 1. **Measure.** In v22, take SurfBoard's stacks from 700 to 1100 s (`ustacks=SurfBoard`) and set them against the first
    swap.
