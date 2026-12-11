@@ -55,6 +55,15 @@ enum air_ptr_class {
     * on (air_to_nir.c, slot_at_zero).
     */
    AIR_PTR_SLOT,
+
+   /* AN ARRAY OF TEXTURES passed as an argument (`array<texture2d<float>, N>`,
+    * air.texture on a parameter that is a plain pointer and not a handle):
+    * .binding is the first element's texture index, .count the elements and
+    * .offset the bytes stepped into it. Metal binds element i at index
+    * .binding + i, so a load of a pointer at a constant byte offset resolves
+    * to that texture (8 bytes an element) and is never memory.
+    */
+   AIR_PTR_TEXTURE_ARRAY,
 };
 
 struct air_ptr {
@@ -63,6 +72,7 @@ struct air_ptr {
    bool is_image;                    /* a texture the shader writes: an image, not a view */
    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
+   unsigned count;                   /* AIR_PTR_TEXTURE_ARRAY: its elements */
 };
 
 enum air_val_kind {
@@ -285,6 +295,7 @@ struct air_ctx {
       unsigned location;      /* gl_varying_slot or gl_frag_result */
       unsigned index;         /* dual-source index */
       nir_variable *var;
+      unsigned clip_array;    /* clip distances: a float[N] (compact), stored an element each; 0 a scalar */
    } *outputs;
 
    unsigned scratch_size;

@@ -11,6 +11,7 @@ struct payload_info {
 	uint64_t checkpoint;
 	uint64_t forced_base;
 	uint64_t resident_rd;           /* size of a root image the host put at the resident address */
+	uint64_t ramdisk_room;          /* "rdsize": the ramdisk's size as the kernel sees it, zeros past its bytes */
 	const uint8_t *identity;        /* which iPhone Darwin is told it runs on (identity_given.c), when the payload says */
 	uint32_t identity_size;
 	int usb_mode;
@@ -199,7 +200,8 @@ parse_payload(struct payload_info *pi, int verbose)
 			print("payload entry '%s' says %x bytes, %x are left: the payload is damaged\n", name, (uint64_t)e->size, left);
 			return payload_damaged(pi);
 		}
-		if ((str_eq(name, "cmdline") || str_eq(name, "physbase") || str_eq(name, "rdres") || str_eq(name, "checkpoint")) &&
+		if ((str_eq(name, "cmdline") || str_eq(name, "physbase") || str_eq(name, "rdres") || str_eq(name, "rdsize") ||
+		     str_eq(name, "checkpoint")) &&
 		    !payload_text(text, e->size)) {
 			print("payload entry '%s' has no end to its text: the payload is damaged\n", name);
 			return payload_damaged(pi);
@@ -216,6 +218,8 @@ parse_payload(struct payload_info *pi, int verbose)
 			pi->forced_base = parse_number(text, 16); /* testing aid; must be free RAM */
 		} else if (str_eq(name, "rdres")) {
 			pi->resident_rd = parse_number(text, 16); /* e.g. loaded there by QEMU; see RESIDENT_RD_OFFSET */
+		} else if (str_eq(name, "rdsize")) {
+			pi->ramdisk_room = parse_number(text, 16); /* a volume with free space: its empty tail not carried */
 		} else if (str_eq(name, "checkpoint")) {
 			pi->checkpoint = parse_number(text, 10);  /* where the kernel should stop and come back */
 		} else if (str_eq(name, "identity")) {

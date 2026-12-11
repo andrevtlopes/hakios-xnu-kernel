@@ -422,18 +422,16 @@ bool Texture::plan(const TextureDesc& desc, const FormatInfo** infoOut, uint64_t
     }
     // (a slice texture is sampled or stored by a kernel, and may be drawn into a slice at a time: the slices are 2D layouts
     // like any target, and a kernel's store reaches slice z through the storage view's ARRAY_PITCH -- a 1D array's
-    // through its rows, storageDescriptor says why. A cube is not stored: a kernel addressing one is refused at its
-    // dispatch, so its usage stays what is served)
-    const uint32_t sliceUsage = desc.type == TextureType::kCube || desc.type == TextureType::kCubeArray
-                                    ? kTextureUsageRead | kTextureUsageRenderTarget
-                                                               : kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
+    // through its rows, storageDescriptor says why. A cube is stored as the 2D array of its faces (a cube array's
+    // six faces a cube, one after the other), the coordinate's z the face the front end computes from the face and
+    // the array index, as RealityKit's environment maps are written -- a 64 x 64 R16Float cube, read and written)
+    const uint32_t sliceUsage = kTextureUsageRead | kTextureUsageWrite | kTextureUsageRenderTarget;
     // Each depth-array layer has a tiled depth plane, followed by a tiled S8 plane for combined formats.
     const bool depthArray = info->depth && desc.type == TextureType::k2DArray && desc.mipLevels == 1 && desc.samples == 1;
     if (slices && !depthArray && (info->depth || info->twoPlane || info->blockW > 1 || (desc.usage & (kTextureUsageRead | kTextureUsageWrite)) == 0 ||
                    (desc.usage & ~sliceUsage) != 0)) {
         refuse(why, std::string("a ") + (desc.type == TextureType::k3D ? "3D " : desc.type == TextureType::kCube ? "cube " : "2D array ") + info->name + " texture with usage " + n(desc.usage) +
-                        ": one of an uncompressed colour format, sampled (1)" + (desc.type == TextureType::kCube ? "" : " or stored by a kernel (2)") +
-                        ", and drawn into a slice at a time too (4), is served");
+                        ": one of an uncompressed colour format, sampled (1) or stored by a kernel (2), and drawn into a slice at a time too (4), is served");
         return false;
     }
     const uint32_t memoryWidth = desc.width * desc.samples;   // the width of its memory: a multisample texture's samples side by side
@@ -1031,11 +1029,12 @@ a6xx::TexConst Texture::storageDescriptor() const {
         return bufferViewDescriptor(image2d(gpuAddress(), 1, 1, uint32_t(pitch_), info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb).dword[0]);
     }
     a6xx::TexConst d = image2d(gpuAddress(), desc_.width, desc_.height, uint32_t(pitch_), info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb);
-    if (desc_.type == TextureType::k2DArray || desc_.type == TextureType::k3D || desc_.type == TextureType::kCube) {
+    if (desc_.type == TextureType::k2DArray || desc_.type == TextureType::k3D || desc_.type == TextureType::kCube ||
+        desc_.type == TextureType::kCubeArray) {
         // fdl6_view_init's storage view (fd6_view.c:172-182, 390-395): ir3 addresses every layered image as 3D (stib.3d,
         // the layer as z), so what tells the TP where layer z lies is ARRAY_PITCH, and DEPTH bounds it. A cube is stored
         // as the 2D array of its six faces (fdl6_tex_type with storage); a 3D view keeps TYPE 3D and MIN_LAYERSZ as the
-        // sampled view does
+        // sampled view does; a cube array is its cubes' faces one after the other, six a cube (DEPTH 6 x cubes)
         const bool is3d = desc_.type == TextureType::k3D;
         d.dword[2] = (d.dword[2] & ~A6XX_TEX_CONST_2_TYPE__MASK) | A6XX_TEX_CONST_2_TYPE(is3d ? A6XX_TEX_3D : A6XX_TEX_2D);
         d.dword[3] = A6XX_TEX_CONST_3_ARRAY_PITCH(uint32_t(sliceBytes())) | (is3d ? A6XX_TEX_CONST_3_MIN_LAYERSZ(uint32_t(sliceBytes())) : 0u);
@@ -1059,7 +1058,11 @@ a6xx::TexConst Texture::storageDescriptor(uint32_t l) const {
 bool Texture::isShaped(const KernelTexture& t) const {
     switch (desc_.type) {
     case TextureType::k1D: return t.dim == kTexDim1D && !t.isArray;
-    case TextureType::k2D: return t.dim == kTexDim2D && !t.isArray;
+    // A 2D texture is also sampled as a one-layer 2D array, as Apple's driver samples it (wakeboardd's
+    // composite_N_layers_frag_func reads each layer through texture2d_array, and a layer that is not stereo is a plain 2D
+    // texture): the array view's descriptor is the 2D one plus ARRAY_PITCH and DEPTH, and the 2D one's DEPTH is 1, so
+    // the TP clamps the layer to 0. Not for a store: an image's coordinates are as many as its view has.
+    case TextureType::k2D: return t.dim == kTexDim2D && (!t.isArray || t.kind != kTexImage);
     case TextureType::k2DArray: return t.dim == kTexDim2D && t.isArray;
     case TextureType::k3D: return t.dim == kTexDim3D;
     case TextureType::kCube: return t.dim == kTexDimCube && !t.isArray;
@@ -1079,8 +1082,29 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
         return nullptr;
     }
     if (info->depth) {
-        refuse(why, std::string("a ") + info->name + " texture over an IOSurface: a depth texture is tiled, a surface's rows are linear");
-        return nullptr;
+        // A depth texture over a surface: the surface is the memory, not rows -- the depth plane is laid out tiled
+        // (TILE6_3, "Linear D/S is not supported by HW") over it as over a buffer of its own, plan's layout, from the
+        // surface's start. Every process that wraps the surface with the same descriptor lays out the same plane over the
+        // same pages, so a depth one draws another reads (a CompositorServices layer's depth, which wakeboardd makes
+        // shared: -newSharedTextureWithDescriptor: sizes such a surface by plan's bytes). The CPU reads no rows of it.
+        const FormatInfo* planned = nullptr;
+        uint64_t pitch = 0, bytes = 0;
+        if (!plan(desc, &planned, &pitch, &bytes, why)) {
+            return nullptr;
+        }
+        SurfaceInfo s;
+        std::shared_ptr<Buffer> buffer = surfaceBuffer(gpu, surfaceId, &s, why);
+        if (buffer == nullptr) {
+            return nullptr;
+        }
+        if (s.offset != 0 || s.planes > 1 || bytes > s.size || bytes > buffer->length()) {
+            forgetSurfaceBuffer(&gpu, buffer);
+            refuse(why, std::string("a ") + info->name + " " + n(desc.width) + " x " + n(desc.height) + " texture over IOSurface " + n(surfaceId) + " of " +
+                            n(s.size) + " bytes from offset " + n(s.offset) + ": its tiled plane is " + n(bytes) +
+                            " bytes, laid from the start of a single-plane surface that holds them");
+            return nullptr;
+        }
+        return adopt(new Texture(std::move(buffer), desc, info, pitch, 0, ~0u, surfaceId));
     }
     if (info->blockW > 1) {
         refuse(why, std::string("a ") + info->name + " texture over an IOSurface: a compressed format is a texture of its own (-replaceRegion: fills it)");

@@ -20,7 +20,7 @@
 namespace hakios::metal {
 namespace {
 
-constexpr uint32_t kHandles = 128;            // the kernel's USER_BO_COUNT (virtio_gpu_user.inc)
+constexpr uint32_t kHandles = 2048;           // the kernel's USER_BO_COUNT (virtio_gpu_user.inc)
 constexpr uint64_t kVaAlign = 64ull << 10;     // where a buffer's GPU address may start
 constexpr uint64_t kPage = 16ull << 10;        // the guest's page: an import is whole ones
 constexpr uint32_t kMsmPipe3D0 = 0x10;

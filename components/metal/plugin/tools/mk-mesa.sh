@@ -13,6 +13,9 @@
 #   THEOS       theos, for iPhoneOS16.5.sdk
 #   MESA_TARGET xros: for the visionOS guest instead (tools/guest-metal.sh), with Xcode's clang and visionOS SDK
 #               (neither the kernel's compiler nor theos is needed then), into build-xros-$IOS_ARCH/
+#               macos: for this Mac itself, the same compiler as the guest's built as a Mac program's archives (the
+#               stage cache's precompiler: clang and libc++, the guest's layout of what the cache holds), into
+#               build-macos-arm64/
 #
 # Mesa's release archive is taken from $XNUDEPS/build/mesa when it is there, else fetched from
 # archive.mesa3d.org; either way it is checked against the hash below. The sources are unpacked and patched
@@ -32,6 +35,14 @@ if [ "${MESA_TARGET:-}" = xros ]; then
 	CROSS=(-target "$IOS_ARCH-apple-xros2.0")
 	FLAVOUR=xros-
 	unset LDFLAGS CPPFLAGS CFLAGS CXXFLAGS   # (a Mac's, for its own programs: Homebrew's "-L /opt/..." breaks meson's link tests)
+elif [ "${MESA_TARGET:-}" = macos ]; then
+	IOS_ARCH=arm64   # (a Mac's own programs: arm64, whatever the guest's are; the layout of the cache's data is the same)
+	SDK=$(xcrun --sdk macosx --show-sdk-path)
+	CC=$(xcrun --sdk macosx -f clang)
+	CROSS=(-target "$IOS_ARCH-apple-macos13.0")
+	FLAVOUR=macos-
+	SUBSYSTEM=macos
+	unset LDFLAGS CPPFLAGS CFLAGS CXXFLAGS
 else
 	: "${THEOS:?set THEOS (source kernel/env.sh)}"
 	CC=$XNUDEPS/host/bin/xnu-clang
@@ -92,7 +103,7 @@ pkg-config = 'false'
 
 [host_machine]
 system = 'darwin'
-subsystem = 'ios'
+subsystem = '${SUBSYSTEM:-ios}'
 cpu_family = 'aarch64'
 cpu = '$IOS_ARCH'
 endian = 'little'

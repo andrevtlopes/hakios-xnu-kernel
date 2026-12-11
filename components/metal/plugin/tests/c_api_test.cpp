@@ -265,7 +265,7 @@ TEST(c_api_deferred_refusals_of_a_missing_argument_keep_their_order) {
     hakios_metal_queue* q = hakios_metal_queue_new(d);
     hakios_metal_queue_set_deferred(q, 1);
     hakios_metal_texture* rt = hakios_metal_texture_new(d, 2, 70, 64, 64, HAKIOS_METAL_TEXTURE_USAGE_RENDER_TARGET | 1);
-    struct hakios_metal_render_pass green = {rt, 2, 1, {0.0, 1.0, 0.0, 0.0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct hakios_metal_render_pass green = {rt, 2, 1, {0.0, 1.0, 0.0, 0.0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     for (int round = 0; round < 4; round++) {
         hakios_metal_cb* cb = hakios_metal_cb_new(q);
         for (int i = 0; i < 16; i++) CHECK_EQ(hakios_metal_cb_clear(cb, &green), 0);
@@ -636,7 +636,7 @@ TEST(c_api_program_and_draw) {
     CHECK(hakios_metal_error()[0] != '\0');
     // one draw: the whole target (NULL viewport and scissor), triangles (3), vertices 0..3, one instance, no buffers
     hakios_metal_queue* q = hakios_metal_queue_new(d);
-    struct hakios_metal_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct hakios_metal_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     hakios_metal_cb* cb = hakios_metal_cb_new(q);
     CHECK_EQ(hakios_metal_cb_draw(cb, p, &pass, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), 0);
     hakios_metal_program_free(p);   // the command buffer keeps what the draw needs
@@ -670,7 +670,7 @@ TEST(c_api_program_and_draw) {
             return true;
         };
         memset(bytes, 0xa5, pitch * 64);
-        struct hakios_metal_render_pass clear = {rt, 2, 1, {1.0, 0.0, 0.5, 1.0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+        struct hakios_metal_render_pass clear = {rt, 2, 1, {1.0, 0.0, 0.5, 1.0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
         cb = hakios_metal_cb_new(q);
         CHECK_EQ(hakios_metal_cb_draw(cb, p, &clear, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), 0);
         hakios_metal_cb_commit(cb, nullptr, nullptr);
@@ -679,7 +679,7 @@ TEST(c_api_program_and_draw) {
         CHECK(everywhere(255, 0, 128, 255));
         hakios_metal_cb_free(cb);
         memset(bytes, 0xa5, pitch * 64);
-        struct hakios_metal_render_pass green = {rt, 2, 1, {0.0, 1.0, 0.0, 0.0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+        struct hakios_metal_render_pass green = {rt, 2, 1, {0.0, 1.0, 0.0, 0.0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
         cb = hakios_metal_cb_new(q);
         CHECK_EQ(hakios_metal_cb_clear(cb, &green), 0);
         hakios_metal_cb_commit(cb, nullptr, nullptr);
@@ -690,7 +690,7 @@ TEST(c_api_program_and_draw) {
         // blending through C: the program's setter and the pass's blend colour reach the registers; the fake runs the draw
         // (it cannot blend, so the bytes stay the clear's: the phone measures the blend)
         hakios_metal_program_set_blend(p, 1, 0, 0, 11, 0, 1, 0, 0xf);   // rgb BlendColor * src + 0, alpha One
-        struct hakios_metal_render_pass blended = {rt, 1, 1, {0, 0, 0, 0}, {0.25f, 0.5f, 0.75f, 1.0f}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+        struct hakios_metal_render_pass blended = {rt, 1, 1, {0, 0, 0, 0}, {0.25f, 0.5f, 0.75f, 1.0f}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
         cb = hakios_metal_cb_new(q);
         CHECK_EQ(hakios_metal_cb_draw(cb, p, &blended, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), 0);
         hakios_metal_cb_commit(cb, nullptr, nullptr);
@@ -730,8 +730,8 @@ TEST(c_api_program_and_draw) {
     hakios_metal_cb_wait(cb);
     CHECK(hakios_metal_cb_status(cb) == HAKIOS_METAL_COMPLETED);
     hakios_metal_cb_free(cb);
-    // a fragment stage reading `constant float4& c [[buffer(0)]]` (tri_cflat_fs): refused by name with nothing bound there,
-    // drawn with the buffer bound, which the command buffer keeps alive although the caller frees it before the commit
+    // a fragment stage reading `constant float4& c [[buffer(0)]]` (tri_cflat_fs): drawn as zeros with nothing bound there,
+    // and with the buffer bound, which the command buffer keeps alive although the caller frees it before the commit
     std::vector<uint8_t> cfsBc = readFile("out/host/kernels/tri_cflat_fs.bc");
     CHECK(!cfsBc.empty());
     hakios_metal_program* cp = hakios_metal_program_new_bitcode(vsBc.data(), vsBc.size(), cfsBc.data(), cfsBc.size(), 70);
@@ -739,8 +739,8 @@ TEST(c_api_program_and_draw) {
     if (cp == nullptr) std::printf("       %s\n", hakios_metal_error());
     if (cp != nullptr) {
         cb = hakios_metal_cb_new(q);
-        CHECK_EQ(hakios_metal_cb_draw(cb, cp, &pass, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), -1);
-        CHECK(strstr(hakios_metal_error(), ": no buffer bound at index 0 (its constant buffer)") != nullptr);
+        // (nothing bound there: drawn, the range read as zeros -- Metal leaves such a read undefined and draws)
+        CHECK_EQ(hakios_metal_cb_draw(cb, cp, &pass, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), 0);
         hakios_metal_cb_free(cb);
         hakios_metal_buffer* colour = hakios_metal_buffer_new(d, 16);
         hakios_metal_buffer* fsTable[1] = {colour};
@@ -780,18 +780,18 @@ TEST(c_api_program_and_draw) {
         hakios_metal_program_free(ap);
     }
     hakios_metal_texture* plain = hakios_metal_texture_new(d, 2, 70, 64, 64, 3);
-    struct hakios_metal_render_pass notRt = {plain, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct hakios_metal_render_pass notRt = {plain, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     cb = hakios_metal_cb_new(q);
     CHECK_EQ(hakios_metal_cb_draw(cb, p, &notRt, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), -1);
     CHECK(strcmp(hakios_metal_error(), "the 64 x 64 RGBA8Unorm texture was made without render-target usage (MTLTextureUsageRenderTarget, 4); a draw needs it") == 0);
     hakios_metal_cb_free(cb);
     hakios_metal_texture_free(plain);
-    struct hakios_metal_render_pass nanClear = {rt, 2, 1, {0, 0, NAN, 1}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct hakios_metal_render_pass nanClear = {rt, 2, 1, {0, 0, NAN, 1}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     cb = hakios_metal_cb_new(q);
     CHECK_EQ(hakios_metal_cb_draw(cb, p, &nanClear, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), -1);
     CHECK(strcmp(hakios_metal_error(), "a clear colour with a non-finite channel (channel 2) into RGBA8Unorm") == 0);
     hakios_metal_cb_free(cb);
-    struct hakios_metal_render_pass none = {nullptr, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct hakios_metal_render_pass none = {nullptr, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     cb = hakios_metal_cb_new(q);
     CHECK_EQ(hakios_metal_cb_draw(cb, p, &none, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), -1);
     CHECK(strcmp(hakios_metal_error(), "a render pass with no attachment at all: nothing to draw into") == 0);
@@ -842,7 +842,7 @@ TEST(c_api_draw_with_a_fragment_texture) {
     hakios_metal_sampler* s = hakios_metal_sampler_new(d, &sd);
     CHECK(rt != nullptr && tex != nullptr && s != nullptr);
     hakios_metal_queue* q = hakios_metal_queue_new(d);
-    struct hakios_metal_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct hakios_metal_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     hakios_metal_cb* cb = hakios_metal_cb_new(q);
     CHECK_EQ(hakios_metal_cb_draw2(cb, p, &pass, nullptr, nullptr, 3, 0, 6, 1, nullptr, nullptr, 0, nullptr, nullptr, 0, &tex, 1, &s, 1), 0);
     hakios_metal_texture_free(tex);   // the command buffer keeps what the draw samples
@@ -895,7 +895,7 @@ TEST(c_api_draw_with_a_vertex_texture) {
     hakios_metal_sampler* s = hakios_metal_sampler_new(d, &sd);
     CHECK(rt != nullptr && tex != nullptr && ints != nullptr && s != nullptr);
     hakios_metal_queue* q = hakios_metal_queue_new(d);
-    struct hakios_metal_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct hakios_metal_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     hakios_metal_cb* cb = hakios_metal_cb_new(q);
     hakios_metal_cb_set_vertex_textures(cb, &ints, 1, &s, 1);
     CHECK_EQ(hakios_metal_cb_draw(cb, p, &pass, nullptr, nullptr, 3, 0, 6, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), -1);
@@ -962,6 +962,63 @@ TEST(c_api_pipeline_without_a_fragment_function) {
     hakios_metal_texture_free(depth);
     hakios_metal_program_free(p);
     hakios_metal_program_free(withFs);
+    hakios_metal_queue_free(q);
+    hakios_metal_close(d);
+}
+
+// A stencil with no depth beside it (Metal's Stencil8, which the plug-in makes Depth32Float_Stencil8): the texture is
+// bound as the depth too, with DEPTH_HIDDEN, so the core sees the one depth-stencil texture it serves -- and a depth
+// state that would test and write (Less, write: backboardd binds one it shares between passes) is not applied, the
+// depth plane being neither loaded nor stored. The draw and a stencil test through it complete, and the fake, which
+// judges the depth registers against the attachment, finds nothing to fault.
+TEST(c_api_stencil_alone_pass) {
+    hakios_metal_device* d = hakios_metal_open_fake();
+    std::vector<uint8_t> vsBc = readFile("out/host/kernels/tri_flat_vs.bc"), fsBc = readFile("out/host/kernels/tri_flat_fs.bc");
+    if (!hakios_metal_has_compiler()) {
+        std::printf("       (no compiler in this build: the C interface's stencil-alone pass did not run)\n");
+        hakios_metal_close(d);
+        return;
+    }
+    hakios_metal_program* p = hakios_metal_program_new_bitcode(vsBc.data(), vsBc.size(), fsBc.data(), fsBc.size(), 70);
+    hakios_metal_texture* rt = hakios_metal_texture_new(d, 2, 70, 64, 64, HAKIOS_METAL_TEXTURE_USAGE_RENDER_TARGET);
+    hakios_metal_texture* ds = hakios_metal_texture_new(d, 2, 260, 64, 64, HAKIOS_METAL_TEXTURE_USAGE_RENDER_TARGET);
+    CHECK(p != nullptr && rt != nullptr && ds != nullptr);
+    if (p == nullptr || rt == nullptr || ds == nullptr) {
+        std::printf("       %s\n", hakios_metal_error());
+        hakios_metal_close(d);
+        return;
+    }
+    hakios_metal_queue* q = hakios_metal_queue_new(d);
+    struct hakios_metal_render_pass pass = {};
+    pass.color0 = rt;
+    pass.load_action = 2;
+    pass.store_action = 1;
+    pass.depth = ds;          // the stencil's own texture, as the plug-in binds it
+    pass.depth_load_action = 0;
+    pass.depth_store_action = 0;
+    pass.clear_depth = 1.0;
+    pass.depth_hidden = 1;
+    pass.depth_state_set = 1; // Less, write: would test against a depth plane nothing cleared
+    pass.depth_compare = 1;
+    pass.depth_write = 1;
+    pass.stencil = ds;
+    pass.stencil_load_action = 2;
+    pass.stencil_store_action = 1;
+    pass.clear_stencil = 0;
+    pass.stencil_state_set = 1;   // Always, Replace on pass, all bits
+    pass.stencil_front = {7, 0, 0, 2, 0xff, 0xff};
+    pass.stencil_back = pass.stencil_front;
+    hakios_metal_cb* cb = hakios_metal_cb_new(q);
+    CHECK_EQ(hakios_metal_cb_draw(cb, p, &pass, nullptr, nullptr, 3, 0, 3, 1, nullptr, nullptr, 0, nullptr, nullptr, 0), 0);
+    if (hakios_metal_cb_status(cb) == HAKIOS_METAL_ERROR) std::printf("       %s\n", hakios_metal_error());
+    hakios_metal_cb_commit(cb, nullptr, nullptr);
+    hakios_metal_cb_wait(cb);
+    CHECK(hakios_metal_cb_status(cb) == HAKIOS_METAL_COMPLETED);
+    if (hakios_metal_cb_status(cb) != HAKIOS_METAL_COMPLETED) std::printf("       %s\n", hakios_metal_cb_error(cb));
+    hakios_metal_cb_free(cb);
+    hakios_metal_texture_free(ds);
+    hakios_metal_texture_free(rt);
+    hakios_metal_program_free(p);
     hakios_metal_queue_free(q);
     hakios_metal_close(d);
 }
@@ -1037,7 +1094,7 @@ TEST(c_api_indexed_draw) {
     const uint16_t idx[3] = {0, 1, 2};
     memcpy(hakios_metal_buffer_contents(ib), idx, sizeof idx);
     hakios_metal_queue* q = hakios_metal_queue_new(d);
-    struct hakios_metal_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct hakios_metal_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     hakios_metal_cb* cb = hakios_metal_cb_new(q);
     CHECK_EQ(hakios_metal_cb_draw_indexed(cb, p, &pass, nullptr, nullptr, 3, 3, 0, ib, 0, 1, 3, 0, nullptr, nullptr, 0, nullptr, nullptr, 0, nullptr, 0,
                                           nullptr, 0), 0);
@@ -1077,7 +1134,7 @@ TEST(c_api_draw_with_a_constexpr_sampler) {
     hakios_metal_texture* rt = hakios_metal_texture_new(d, 2, 70, 64, 64, HAKIOS_METAL_TEXTURE_USAGE_RENDER_TARGET);
     hakios_metal_texture* tex = hakios_metal_texture_new(d, 2, 70, 4, 4, 1);
     hakios_metal_queue* q = hakios_metal_queue_new(d);
-    struct hakios_metal_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}};
+    struct hakios_metal_render_pass pass = {rt, 1, 1, {0, 0, 0, 0}, {0, 0, 0, 0}, nullptr, 0, 0, 1.0, 0, 7, 0, {}, 0, nullptr, 0, 0, 0, 0, {}, {}, 0, 0, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0};
     hakios_metal_cb* cb = hakios_metal_cb_new(q);
     CHECK_EQ(hakios_metal_cb_draw2(cb, p, &pass, nullptr, nullptr, 3, 0, 6, 1, nullptr, nullptr, 0, nullptr, nullptr, 0, &tex, 1, nullptr, 0), 0);
     hakios_metal_cb_commit(cb, nullptr, nullptr);

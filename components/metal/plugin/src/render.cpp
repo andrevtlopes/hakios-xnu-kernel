@@ -306,7 +306,15 @@ bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* o
             continue;
         }
         if (r.block >= b.buffers.size() || b.buffers[r.block].buffer == nullptr) {
-            return refuse(why, name() + ": no buffer bound at index " + n(r.block) + " (its constant buffer)");
+            // nothing bound where the stage reads a constant range: zeros, as an unbound device buffer reads through
+            // turnip's null descriptor (gfxIbos). Metal leaves such a read undefined and draws; RealityKit's
+            // vsManualInstancing reads [[buffer(3)]] on a path its depth prepass does not bind for -- refused, the
+            // draw was dropped (v15)
+            if (r.sizeDwords == 0 || r.sizeDwords % 4 != 0 || r.offsetVec4 + r.sizeDwords / 4 > k.constlen) {
+                return refuse(why, name() + ": no buffer bound at index " + n(r.block) + " (its constant buffer), whose range does not fit its constlen");
+            }
+            out->push_back(PushedRange{r.offsetVec4, r.sizeDwords / 4, 0, std::vector<uint32_t>(r.sizeDwords, 0u)});
+            continue;
         }
         const Binding& x = b.buffers[r.block];
         if (x.offset % 4 != 0 || x.offset > x.buffer->length()) {
@@ -1609,11 +1617,18 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         return false;
     }
 
-    if (vs.clipMask != 0 || vs.cullMask != 0) {
-        return refuse(why, std::string(stageName(vs)) + " writes clip or cull distances: not served");
-    }
-    if (vs.writesLayer || vs.writesViewport) {
-        return refuse(why, std::string(stageName(vs)) + " writes a layer or viewport index: not served");
+    // (clip and cull distances: linked by render::link after the point size and turned on in the VPC, the PC and GRAS
+    // below, as turnip does -- RealityKit's MR lighting writes six)
+    // A layer or viewport index the VS writes, where it can name one thing alone: a pass of one layer has layer 0 and
+    // nothing else, and one viewport is all a pass is served (setViewports:count: refuses more), so the index is
+    // dropped -- GRAS_VS_LAYER_CNTL stays 0 and no fragment stage links the output, as one that reads its layer is
+    // refused by name -- and the draw is what Metal draws, an index past the last one being undefined there.
+    // CoreAnimation's vertexShaderClearAll writes [[render_target_array_index]] into passes of one layer.
+    // A layered pass routes the layer by the VS's own index (VPC_VS_LAYER_CNTL's LAYERLOC, GRAS_VS_LAYER_CNTL's
+    // WRITES_LAYER, tu6_emit_vpc), which is not done here.
+    if (vs.writesLayer && pass.layers != 1) {
+        return refuse(why, std::string(stageName(vs)) + " writes a layer index in a pass of " + n(pass.layers) +
+                               " layers: a layer chosen by the vertex stage is not served (one by an amplified draw's view is)");
     }
     // Up to eight colour outputs, with gaps: CoreAnimation's fixed_frag_lph_cph writes [[color(fc_dest_index)]] alone --
     // [[color(1)]] beside an attachment 0 it reads through framebuffer fetch. A slot below the highest that the FS does
@@ -1627,11 +1642,18 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // (a stage that writes depth, [[depth(any)]]: its register is the depth the test and the attachment take -- LATE_Z,
     // as the depth is known only after the stage has run -- and with no depth attachment it is written nowhere, as
     // Metal drops it; Resident Evil 4's CopyDepthPS and its shadow passes write it)
-    if (fs.stencilRefRegid != kRegidNone || fs.writesStencilref) {
-        return refuse(why, std::string(stageName(fs)) + " writes a stencil reference: no stencil attachment is served");
+    // (a stage that writes a stencil reference, [[stencil]]: its register is the reference the stencil test takes,
+    // STENCILREF_REGID and FRAG_WRITES_STENCILREF as tu6_emit_fs_outputs sets them, LATE_Z as turnip's force_late_z for
+    // writes_stencilref; with no stencil attachment it is written nowhere, as the depth is; CoreAnimation's
+    // fsMXIStencilAlpha writes it)
+    if (fs.writesStencilref && fs.stencilRefRegid == kRegidNone) {
+        return refuse(why, std::string(stageName(fs)) + " writes a stencil reference from no register: not served");
     }
-    if (fs.sampleMaskRegid != kRegidNone || fs.writesSmask) {
-        return refuse(why, std::string(stageName(fs)) + " writes a sample mask: no multisampling is served");
+    // (a stage that writes a sample mask, [[sample_mask]]: its register ANDs into the coverage, SAMPMASK_REGID and
+    // FRAG_WRITES_SAMPMASK as tu6_emit_fs_outputs sets them, with LATE_Z as turnip's force_late_z for writes_smask --
+    // in a pass of one sample its bit 0 keeps or drops the fragment; CoreAnimation's fsMXIProxy writes it)
+    if (fs.writesSmask && fs.sampleMaskRegid == kRegidNone) {
+        return refuse(why, std::string(stageName(fs)) + " writes a sample mask from no register: not served");
     }
     // (the sample id is served -- a stage that runs once a sample reads which; the coverage mask is not)
     if (fs.sampleMaskInRegid != kRegidNone) {
@@ -2256,10 +2278,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
             reg(sVpc, regSpVsVpcDstReg(i), spVsVpcDstReg(loc[0], loc[1], loc[2], loc[3]));
         }
         reg(sVpc, REG_A6XX_VPC_VS_PACK, vpcVsPack(link.maxLoc, link.positionLoc, link.psizeLoc));
-        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL, vpcVsClipCntl(0));
-        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL_V2, vpcVsClipCntl(0));
-        reg(sVpc, REG_A6XX_GRAS_VS_CL_CNTL, grasVsClCntl(0, 0));
-        reg(sVpc, REG_A6XX_PC_VS_OUT_CNTL, pcVsOutCntl(link.maxLoc, link.psizeLoc != kLocNone));
+        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL, vpcVsClipCntl(link.clipCullMask, link.clip0Loc, link.clip1Loc));
+        reg(sVpc, REG_A6XX_VPC_VS_CLIP_CNTL_V2, vpcVsClipCntl(link.clipCullMask, link.clip0Loc, link.clip1Loc));
+        reg(sVpc, REG_A6XX_GRAS_VS_CL_CNTL, grasVsClCntl(vs.clipMask & 0xffu, vs.cullMask & 0xffu));
+        reg(sVpc, REG_A6XX_PC_VS_OUT_CNTL, pcVsOutCntl(link.maxLoc, link.psizeLoc != kLocNone, false, false, false, link.clipCullMask));
         reg(sVpc, REG_A6XX_SP_VS_PRIMITIVE_CNTL, spVsPrimitiveCntl(link.cnt));
         reg(sVpc, REG_A6XX_VPC_VS_LAYER_CNTL, vpcVsLayerCntl());
         reg(sVpc, REG_A6XX_VPC_VS_LAYER_CNTL_V2, vpcVsLayerCntl());
@@ -2349,12 +2371,15 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // (a depth written by the stage, into a pass with a depth attachment: its register, and FRAG_WRITES_Z, as
         // tu6_emit_fs_outputs sets them for a stage writing FRAG_RESULT_DEPTH)
         const bool fragDepth = fs.depthRegid != kRegidNone && pass.depth != nullptr;
-        uint32_t out[3 + kMaxColorOutputs] = {components, spFsOutputCntl0(fragDepth ? fs.depthRegid : kRegidNone, kRegidNone, kRegidNone, dual),
+        const bool fragStencil = fs.stencilRefRegid != kRegidNone && pass.stencil != nullptr;
+        uint32_t out[3 + kMaxColorOutputs] = {components, spFsOutputCntl0(fragDepth ? fs.depthRegid : kRegidNone, fs.sampleMaskRegid, fragStencil ? fs.stencilRefRegid : kRegidNone, dual),
                                               A6XX_SP_FS_OUTPUT_CNTL1_MRT(numRt)};
         uint32_t outCount = 3;
         for (uint32_t i = 0; i < numOut && i < kMaxColorOutputs; i++) out[outCount++] = spFsOutputReg(fs.colorRegid[i], fs.colorHalf[i] != 0);
         sFsOutputs.registers(REG_A6XX_SP_FS_RENDER_COMPONENTS, out, outCount);
-        regs(sFsOutputs, REG_A6XX_RB_FS_OUTPUT_CNTL0, {(fragDepth ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_Z : 0u) | (dual ? A6XX_RB_FS_OUTPUT_CNTL0_DUAL_COLOR_IN_ENABLE : 0u),
+        regs(sFsOutputs, REG_A6XX_RB_FS_OUTPUT_CNTL0, {(fragDepth ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_Z : 0u) |
+                                                       (fs.sampleMaskRegid != kRegidNone ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_SAMPMASK : 0u) |
+                                                       (fragStencil ? A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_STENCILREF : 0u) | (dual ? A6XX_RB_FS_OUTPUT_CNTL0_DUAL_COLOR_IN_ENABLE : 0u),
                                                    A6XX_RB_FS_OUTPUT_CNTL1_MRT(numRt), components});
     }
     // 15. the rasterizer (tu6_emit_rast, tu_pipeline.cc:3120-3218; fd6_rasterizer.cc:22-140): GRAS_CL_CNTL with Metal's
@@ -2438,7 +2463,8 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // that writes depth, EARLY_Z otherwise); with no depth attachment r3d's zeros and EARLY_Z, as measured
         const bool stencilWrites = st.enabled && (st.front.writeMask != 0 || st.back.writeMask != 0);
         const a6xx_ztest_mode zmode = pass.depth == nullptr ? A6XX_EARLY_Z
-                                      : (!depthTest && !st.enabled) || (fs.hasKill && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone
+                                      : (!depthTest && !st.enabled) || (fs.hasKill && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone ||
+                                                fs.sampleMaskRegid != kRegidNone || (fs.stencilRefRegid != kRegidNone && pass.stencil != nullptr)
                                           ? A6XX_LATE_Z
                                           : A6XX_EARLY_Z;
         const uint32_t depthCntl = pass.depth == nullptr ? 0u

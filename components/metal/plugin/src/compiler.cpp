@@ -795,11 +795,18 @@ namespace {
 struct FbReadCounts {
     unsigned layer = 0, sample = 0;
     bool keepSample = false;   // a multisample target's fetch: the sample id the lowering added is the stage's own
+    uint32_t intTargets = 0;   // the targets the front end reads as integers (a `uint` [[color(n)]]): bit n
 };
 bool countLayerSample(nir_builder*, nir_intrinsic_instr* in, void* data) {
     auto* c = static_cast<FbReadCounts*>(data);
     c->layer += in->intrinsic == nir_intrinsic_load_layer_id;
     c->sample += in->intrinsic == nir_intrinsic_load_sample_id;
+    // (nir_lower_fb_read types every fetch it makes float32, so an integer read's type is taken here, before it runs)
+    if (in->intrinsic == nir_intrinsic_load_output && nir_intrinsic_io_semantics(in).fb_fetch_output &&
+        nir_alu_type_get_base_type(nir_intrinsic_dest_type(in)) != nir_type_float) {
+        const int n = int(nir_intrinsic_io_semantics(in).location) - FRAG_RESULT_DATA0;
+        if (n >= 0 && n < 32) c->intTargets |= 1u << n;
+    }
     return false;
 }
 bool zeroLayerSample(nir_builder* b, nir_intrinsic_instr* in, void* data) {
@@ -913,6 +920,18 @@ bool lowerPointCoord(nir_builder* b, nir_intrinsic_instr* intr, void*) {
     }
     b->cursor = nir_before_instr(&intr->instr);
     nir_def_rewrite_uses(&intr->def, nir_load_var(b, pc));
+    nir_instr_remove(&intr->instr);
+    return true;
+}
+
+// Metal's get_num_samples(), which the front end emits as load_rasterization_samples_amd (air_intrinsics.c): the
+// pipeline's rasterSampleCount, the SAMPLES the stage is compiled for (compileStage's FB_SAMPLES, part of the stage
+// cache's name above 1), as a constant of the call's width. ir3 has no such system value; RealityKit's MXI fragment
+// functions in backboardd ask it.
+bool lowerNumSamples(nir_builder* b, nir_intrinsic_instr* intr, void* data) {
+    if (intr->intrinsic != nir_intrinsic_load_rasterization_samples_amd) return false;
+    b->cursor = nir_before_instr(&intr->instr);
+    nir_def_rewrite_uses(&intr->def, nir_imm_intN_t(b, *static_cast<const uint32_t*>(data), intr->def.bit_size));
     nir_instr_remove(&intr->instr);
     return true;
 }
@@ -1038,7 +1057,7 @@ bool lowerFbRead(nir_shader* nir, uint8_t fbTargets[kMaxTextureSlots], uint32_t 
                 tx->op = multisample ? nir_texop_txf_ms : nir_texop_txf;
                 tx->sampler_dim = multisample ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
                 tx->coord_components = 2;
-                tx->dest_type = nir_type_float32;
+                tx->dest_type = ((own.intTargets >> target) & 1) ? nir_type_uint32 : nir_type_float32;   // an integer target read raw
                 tx->texture_index = slot;
                 tx->sampler_index = 0;
                 tx->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b, coord, 2));
@@ -1121,6 +1140,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
         nir_shader_intrinsics_pass(nir, lowerPointCoord, nir_metadata_control_flow, nullptr);
         nir_shader_intrinsics_pass(nir, lowerFsViewIndex, nir_metadata_control_flow, nullptr);
     }
+    nir_shader_intrinsics_pass(nir, lowerNumSamples, nir_metadata_control_flow, &t.fbSamples);
     if (order == PassOrder::kCompute) {
         nir_lower_io(nir, nir_variable_mode(nir_var_shader_in | nir_var_shader_out), ir3_glsl_type_size,
                      nir_lower_io_use_interpolated_input_intrinsics);
@@ -1703,6 +1723,37 @@ std::string stageCacheWritable(const std::string& name) {
     return std::string(dir) + name;
 }
 
+// HAKIOS_METAL_CACHE_DUMP=FD (the plug-in's boot-arg metal_cache_dump=1): a stage just put into the cache written out on
+// FD too, whole, as lines "HMSTAGE NAME PART/PARTS BASE64" -- the VM's console, from which the host takes the stages into the
+// next system image's seed (tools/metal-cache-from-log.py), the cache itself being lost with /private/var at every boot.
+// One write a line, so that another thread's or process's lines on the console fall between them, never inside one.
+static void stageCacheDump(const std::string& path, const std::string& bytes) {
+    const char* env = getenv("HAKIOS_METAL_CACHE_DUMP");
+    if (env == nullptr || env[0] == 0) return;
+    const int fd = atoi(env);
+    if (fd < 0) return;
+    const size_t slash = path.rfind('/');
+    const std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+    static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string b64;
+    b64.reserve((bytes.size() + 2) / 3 * 4);
+    for (size_t i = 0; i < bytes.size(); i += 3) {
+        const uint32_t n = uint32_t(uint8_t(bytes[i])) << 16 | (i + 1 < bytes.size() ? uint32_t(uint8_t(bytes[i + 1])) << 8 : 0) |
+                           (i + 2 < bytes.size() ? uint32_t(uint8_t(bytes[i + 2])) : 0);
+        b64 += kB64[n >> 18 & 63];
+        b64 += kB64[n >> 12 & 63];
+        b64 += i + 1 < bytes.size() ? kB64[n >> 6 & 63] : '=';
+        b64 += i + 2 < bytes.size() ? kB64[n & 63] : '=';
+    }
+    constexpr size_t kChunk = 768;   // (a console line the kernel's printf and the serial log keep whole)
+    const size_t parts = (b64.size() + kChunk - 1) / kChunk;
+    for (size_t k = 0; k < parts; k++) {
+        const std::string line = "HMSTAGE " + name + " " + std::to_string(k + 1) + "/" + std::to_string(parts) + " " +
+                                 b64.substr(k * kChunk, kChunk) + "\n";
+        (void)!write(fd, line.data(), line.size());
+    }
+}
+
 void stageCacheSave(const std::string& path, const CompiledStage& s) {
     CacheWriter w;
     w.u32(kCacheMagic);
@@ -1739,7 +1790,11 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
     if (f == nullptr) return;
     const bool written = fwrite(w.out.data(), 1, w.out.size(), f) == w.out.size();
     fclose(f);
-    if (!written || rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
+    if (!written || rename(tmp.c_str(), path.c_str()) != 0) {
+        remove(tmp.c_str());
+        return;
+    }
+    stageCacheDump(path, w.out);
 }
 
 // whether a stage read back holds to what compileStage's own fills refuse past (fillKernel, fillStage) and to what
@@ -2078,14 +2133,8 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         return nullptr;
     }
     // (a stage writing depth is served: the draw gives its register to the depth test, render.cpp)
-    if (F.stencilRefRegid != a6xx::kRegidNone || F.writesStencilref) {
-        refuse(why, stageName(*fs) + " writes a stencil reference: no stencil attachment is served");
-        return nullptr;
-    }
-    if (F.sampleMaskRegid != a6xx::kRegidNone || F.writesSmask) {
-        refuse(why, stageName(*fs) + " writes a sample mask: no multisampling is served");
-        return nullptr;
-    }
+    // (a stage writing a stencil reference is served: the draw gives its register to the stencil test, render.cpp)
+    // (a stage writing a sample mask is served: the draw gives its register to the coverage, render.cpp)
     // (a stage that runs once a sample is served: one that reads a multisample target, lowerFbRead, and the draw sets
     // PER_SAMP_MODE for it, render.cpp)
     // (a dual-source stage is served: the draw takes its second colour as the blend's second source, render.cpp)
@@ -2165,6 +2214,20 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage> vs, 
         // and the point size after it, which turnip adds itself (tu6_emit_vpc, tu_pipeline.cc:944-947), not ir3_link_shaders
         if (V.pointSizeRegid != a6xx::kRegidNone) {
             ir3_link_add(&ml, VARYING_SLOT_PSIZ, uint8_t(V.pointSizeRegid), 0x1, uint8_t(ml.max_loc));
+        }
+        // and the clip/cull distances after that, a vec4 slot per four, as turnip adds them too (tu6_emit_vpc,
+        // tu_pipeline.cc: clip0_loc/clip1_loc); src/link.cpp has already refused a half or missing register
+        const uint32_t clipCull = (V.clipMask | V.cullMask) & 0xffu;
+        for (uint32_t h = 0; h < 2; h++) {
+            const uint32_t mask = (clipCull >> (4 * h)) & 0xfu;
+            if (mask == 0) continue;
+            const gl_varying_slot slot = h ? VARYING_SLOT_CLIP_DIST1 : VARYING_SLOT_CLIP_DIST0;
+            for (uint32_t k = 0; k < V.numOutputs; k++) {
+                if (V.outputs[k].slot == slot) {
+                    ir3_link_add(&ml, slot, uint8_t(V.outputs[k].regid), uint8_t(mask), uint8_t(ml.max_loc));
+                    break;
+                }
+            }
         }
         const Linkage& l = out->program.link;
         std::string differs;

@@ -52,6 +52,52 @@ week before these were 20 frames a second everywhere and 31–36 ms for the home
 
 Only the window server is shown the device (the plug-in's default). `metal_all=1` shows it to every process.
 
+## Why Asahi Linux's M2 GPU driver is not a reference here
+
+The shader path is AIR to NIR to ir3 to the Adreno, and no step of it reads an
+Apple GPU's machine code. A universal `.metallib` is taken by its AIR64 slice
+(cpu type `0x01000017`); the precompiled AGX slice beside it (`0x01000013`) is
+refused by name (`components/metal/plugin/src/metallib.cpp`). The front end
+(`components/metal/plugin/tools/mesa/air`) turns AIR into NIR -- what each
+`air.*` name means was read out of `AGXCompilerCore` in the shared cache, not
+out of any AGX register documentation (`components/metal/docs/air.md`,
+section 3.2) -- and Mesa's ir3 turns NIR into Adreno code, which the driver
+then programs with the A6xx registers of `a6xx.hpp`, and on the Quest 3 with
+the A7xx differences of [metal-a7xx.md](metal-a7xx.md) (Turnip there is the
+reference, as Mesa's register database is here).
+
+Asahi Linux's GPU driver is the opposite half of the problem. On its
+`bits/210-gpu` branch, `drivers/gpu/drm/asahi/hw/t8112.rs` (M2) and
+`t602x.rs` (M2 Pro/Max/Ultra), beside the M1 files and the shared `mod.rs`,
+are a kernel DRM driver's register definitions, initialisation and command
+encoding for Apple's AGX GPUs (G13/G14). That is what programming the target
+hardware takes when the target *is* an Apple GPU. Here the targets are the
+phone's Adreno 642L and, in the Quest guest, the Adreno 740 over virtio/KGSL,
+so none of those registers is ever written. The display driver on
+`bits/200-dcp` is likewise only relevant to booting on M2 hardware itself.
+
+visionOS was already checked against this question ([roadmap.md](roadmap.md),
+Metal item 3): its 301 shader libraries all compile from AIR, and the 41 that
+also ship a precompiled M2 (`applegpu_g14g`) binary each carry an AIR library
+with the same functions beside it. So no M2 machine code has to be read, and
+nothing of Asahi's is vendored.
+
+Revisit this only if one of these fires:
+
+1. **A library with no AIR slice appears.** It is refused today ("only code
+   for Apple's own GPUs"). Reading it would take an AGX ISA decoder -- Mesa's
+   `src/apple/compiler/agx_*` disassembler and the applegpu documentation --
+   not the kernel register files above.
+2. **A refused Apple-specific feature needs a semantic oracle**: tile memory
+   (`air.imageblock`, refused while `supportsTileShaders` is NO), the bicubic
+   sampler, `air.barycentric_coord`, or the ray-tracing intrinsics. Mesa's AGX
+   backend (NIR to AGX) and Honeykrisp are the closer reference there than
+   `hw/t8112.rs`, because they lower the same NIR this front end produces.
+3. **The target becomes real M2 hardware.** Then `bits/210-gpu` (and
+   `bits/200-dcp` for the display) become primary references and the ir3
+   backend is replaced by an AGX one. That is a different product from this
+   branch (`quest3-chainload`), not a step in it.
+
 ## Building and booting
 
 On top of the iOS 27 steps in `Documentation/darwin26-boot.md`, with the kernel built:

@@ -169,6 +169,45 @@ static int textureBuffers(id<MTLDevice> device, id<MTLCommandQueue> queue, const
     return 0;
 }
 
+// A 64 x 64 R16Float cube a kernel writes, as RealityKit's environment maps are made: kernel cubewrite stores into each
+// face (the storage view is the 2D array of the six faces), and every texel of every face is read back with getBytes.
+static int cubes(id<MTLDevice> device, id<MTLCommandQueue> queue, const char* path) {
+    NSError* error = nil;
+    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&error];
+    if (library == nil) return failed("newLibraryWithURL", error);
+    id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"cubewrite"] error:&error];
+    if (pipeline == nil) return failed("compute pipeline cubewrite", error);
+    const NSUInteger side = 64;
+    MTLTextureDescriptor* td = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatR16Float size:side mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> cube = [device newTextureWithDescriptor:td];
+    if (cube == nil) return failed("a 64 x 64 R16Float cube, read and written", nil);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> compute = [cb computeCommandEncoder];
+    [compute setComputePipelineState:pipeline];
+    [compute setTexture:cube atIndex:0];
+    [compute dispatchThreads:MTLSizeMake(side, side, 6) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [compute endEncoding];
+    if (waited(cb, "cube writes")) return 1;
+    __fp16 face[64 * 64];
+    for (NSUInteger f = 0; f < 6; f++) {
+        [cube getBytes:face bytesPerRow:side * 2 bytesPerImage:side * side * 2 fromRegion:MTLRegionMake2D(0, 0, side, side) mipmapLevel:0 slice:f];
+        for (NSUInteger y = 0; y < side; y++) {
+            for (NSUInteger x = 0; x < side; x++) {
+                const float want = (float)(f * 100 + (x + y) % 64), got = (float)face[y * side + x];
+                if (got != want) {
+                    fprintf(stderr, "Metal guest: cube face %lu texel (%lu, %lu) is %g, expected %g\n", (unsigned long)f, (unsigned long)x,
+                            (unsigned long)y, got, want);
+                    return 1;
+                }
+            }
+        }
+    }
+    printf("metal-api cubes ok: kernel cubewrite stored into all six faces of a 64 x 64 R16Float cube, every texel checked\n");
+    return 0;
+}
+
 // A 512 x 512 'BGRA' IOSurface as a render target (newTextureWithDescriptor:iosurface:plane:). The CPU fills it with
 // one colour through the surface's own mapping; the pass loads what is there and draws the triangle over it; the CPU
 // reads the result from the same mapping. The fill must survive outside the triangle (the GPU read the surface's
@@ -333,6 +372,7 @@ int main(int argc, char** argv) {
         if (argc < 2) return 0;
         if (shaders(device, queue, argv[1])) return 1;
         if (textureBuffers(device, queue, argv[1])) return 1;
+        if (cubes(device, queue, argv[1])) return 1;
         return surfaces(device, queue, argv[1]);
     }
 }

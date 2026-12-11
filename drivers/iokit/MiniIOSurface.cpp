@@ -1001,6 +1001,18 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	 * The FourCC asked for is kept in the values, where this port's Metal reads it (HakiosMetalCA.m: a ten-bit view of
 	 * such a surface reads alpha as one).
 	 */
+	/*
+	 * The properties the surface was made with, under "CreationProperties" (kIOSurfaceCreationProperties' string) as
+ * Apple's IOSurface keeps them: Metal's
+	 * -newSharedTextureWithHandle: reads its texture's descriptor back from them (the kMetalTexture* keys
+	 * -newSharedTextureWithDescriptor: put there), in the process that made the surface and in any it is sent to;
+	 * and MTLSharedTextureHandle finds the device that made the surface by them: without them the handle was nil and no
+ * shared texture was made (wakeboardd's composited layers).
+	 */
+	if (s->values != NULL) {
+		s->values->setObject("CreationProperties", props);
+		s->updateValuesState();
+	}
 	if (asked != format && (asked == 'w30r' || asked == 'w30R') && s->values != NULL) {
 		OSNumber * n = OSNumber::withNumber(asked, 32);
 

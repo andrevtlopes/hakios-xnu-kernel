@@ -655,6 +655,21 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
                    nir_fabs(&c->b, nir_ddy(&c->b, a[0])));
    } else if (!strcmp(op, "get_simd_width") || !strcmp(op, "get_thread_execution_width")) {
       r = nir_load_subgroup_size(&c->b);
+   } else if (!strcmp(op, "get_num_samples") && argc <= 1) {
+      /* Metal's get_num_samples(): the samples a pixel of the render target
+       * has, which is the pipeline's rasterSampleCount and so known when the
+       * stage is compiled, not when it runs. The call carries one i32,
+       * `air.get_num_samples.i32(i32 0)` in RealityKit's fsMXIProxy (CoreRE's
+       * mxi.metallib) -- an attachment's index by its look; every attachment of
+       * a pipeline has the pipeline's count, so it changes nothing. NIR has no generic system value
+       * for it; the AMD one stands in as a marker (ir3 never sees it: the
+       * consumer replaces it by the pipeline's count before ir3, compiler.cpp
+       * lowerNumSamples), converted to the width the call returns. backboardd's
+       * RealityKit MXI fragment functions ask it. */
+      r = nir_load_rasterization_samples_amd(&c->b);
+      unsigned bits = air_nir_bit_size(c, in->base.type);
+      if (bits && bits != 32)
+         r = nir_u2uN(&c->b, r, bits);
    } else if (!strcmp(op, "all")) {
       r = nir_ball(&c->b, a[0]);
    } else if (!strcmp(op, "any")) {

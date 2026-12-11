@@ -16,6 +16,7 @@ ap.add_argument('--cmdline', default='')
 ap.add_argument('--physbase', default='', help='hex: force XNU physical base (testing)')
 ap.add_argument('--usb', action='store_true', help='make the loader stay resident and take commands over USB')
 ap.add_argument('--rdres', default='', help='hex size of a root image already placed at the resident address (QEMU)')
+ap.add_argument('--rdsize', default='', help='hex size of the ramdisk as the kernel sees it: zeros past the bytes given')
 ap.add_argument('--checkpoint', default='', help='kernel checkpoint to stop at; 999 = loader self test')
 ap.add_argument('items', nargs='*')
 args = ap.parse_args()
@@ -32,6 +33,8 @@ if args.cmdline:
     add('cmdline', args.cmdline.encode() + b'\0')
 if args.physbase:
     add('physbase', args.physbase.lower().replace('0x', '').encode() + b'\0')
+if args.rdsize:
+    add('rdsize', args.rdsize.lower().replace('0x', '').encode() + b'\0')
 if args.rdres:
     add('rdres', args.rdres.lower().replace('0x', '').encode() + b'\0')
 if args.usb:

@@ -28,3 +28,9 @@ kernel void texbuf(texture_buffer<uint, access::read> in [[texture(0)]], texture
                    uint i [[thread_position_in_grid]]) {
     out.write(in.read(i) * 3 + 1, i);
 }
+
+// a cube a kernel writes, face by face, as RealityKit's environment maps are made (a 64 x 64 R16Float cube): each texel
+// its face times 100 plus (x + y) mod 64, every value exact in half precision
+kernel void cubewrite(texturecube<half, access::write> out [[texture(0)]], uint3 gid [[thread_position_in_grid]]) {
+    out.write(half4(half(gid.z * 100 + (gid.x + gid.y) % 64)), gid.xy, gid.z);
+}

@@ -167,7 +167,27 @@ frames a second. For the Quest it needs:
    Adreno has hardware multiview for the first, as Turnip's `VK_KHR_multiview` uses it. Foveation (rasterization rate
    maps) is still to be looked for.
 4. **The graphics daemons.** IOSurface, CoreAnimation, backboardd and SurfBoard are left out of the headless boot; the first
-   graphical daemon to start is expected to hit the first hard blocker.
+   graphical daemon to start is expected to hit the first hard blocker. Where the first frame from backboardd and
+   wakeboardd stands (they swap, the frame is black), and the plan: [visionos-first-frame.md](visionos-first-frame.md).
+5. **Shaders compiled before the boot (planned, 2026-12-10).** In the guest the compiler (AIR -> NIR -> ir3) runs on
+   QEMU's emulated processor: a pipeline's first compile takes 1.6 to 16 s (2 to 5 typically), one found in the stage
+   cache 0.1 to 0.3 s, and backboardd compiles some 50 before its compositor, most of the 10 minutes it takes to get
+   there. The cache (`/private/var/db/hakios-metal-cache`) is lost at every boot (`/var` is a RAM disk, `var_md1=1`);
+   the plug-in also reads a read-only one in the image (`HM_CACHE_SEED`, `/hakios/share/hakios-metal-cache`), which the
+   visionOS volume does not have yet. In order:
+   1. *Recipes.* A boot-arg makes the plug-in print, for each stage it compiles, what the cache names it from: the
+      library and function, the bitcode's FNV-1a (as sweep's `-f fnv:HEX`), the function constants, IBO_BASE, the
+      known constant buffer and the samples. A few lines a pipeline, on the console, where `run-full.sh` keeps them.
+   2. *The compiler on the Mac.* A native macOS build of the compiler core (clang and libc++: the same layout of
+      `Stage` and `Kernel` as visionOS's, which the cache's file names and contents depend on; the Linux test build,
+      libstdc++, can never match) with the guest build's `HAKIOS_METAL_CACHE_BUILD`, so the files it writes have the
+      names the guest looks for. It replays the recipes against the system image's metallibs, as `tools/sweep.cpp`
+      does against a library, and writes the stages. Checked by comparing a few of its files with the guest's own,
+      byte for byte (a stage sent out over the console).
+   3. *The seed in the image.* `build-metal.py` puts those stages at `HM_CACHE_SEED` on `system-metal.apfs`. Measured
+      by the time from launchd to backboardd's compositor, before and after.
+   A recipe whose bitcode no metallib holds (a library compiled from source at run time) is reported, not compiled;
+   until the Mac build exists, the stages themselves can come out over the console the same way, as the seed.
 
 ## OpenXR and spatial output
 

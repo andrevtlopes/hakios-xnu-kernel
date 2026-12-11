@@ -113,6 +113,7 @@
 
 static void hm_print(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static int hm_print_fd = -1;    /* where hm_print writes: stderr, the console, or (metal_m2v=1) a copy of stderr kept aside */
+static int hm_console_fd(void);
 
 /* To stderr, as one write: a launchd job's stderr is the console (userland/userland/mkjobs.py sets StandardErrorPath) and its
  * stdout is nowhere, so the window server's lines -- the client this plug-in is for -- reached no log while they went
@@ -137,22 +138,26 @@ hm_print(const char *fmt, ...)
 	va_end(ap);
 	/* An application's stderr is /dev/null (a launchd job's is the log); there the line goes to the console instead, as
 	 * libhakios.sb.dylib's does in the programs it is given to, so that what this plug-in says inside Maps is read too */
-	{
-		int fd = hm_print_fd;
+	(void)!write(hm_console_fd(), line, strlen(line));
+}
 
-		if (fd < 0) {
-			struct stat err, null;
+/* where hm_print writes, chosen the first time: stderr, or the console when stderr is /dev/null (a launchd job of Apple's
+ * that names no StandardErrorPath) */
+static int
+hm_console_fd(void)
+{
+	if (hm_print_fd < 0) {
+		struct stat err, null;
+		int fd = 2;
 
-			fd = 2;
-			if (fstat(2, &err) == 0 && stat("/dev/null", &null) == 0 && S_ISCHR(err.st_mode) && err.st_rdev == null.st_rdev) {
-				int console = open("/dev/console", O_WRONLY | O_NOCTTY);
+		if (fstat(2, &err) == 0 && stat("/dev/null", &null) == 0 && S_ISCHR(err.st_mode) && err.st_rdev == null.st_rdev) {
+			int console = open("/dev/console", O_WRONLY | O_NOCTTY);
 
-				if (console >= 0) fd = console;
-			}
+			if (console >= 0) fd = console;
 		}
 		hm_print_fd = fd;
-		(void)!write(fd, line, strlen(line));
 	}
+	return hm_print_fd;
 }
 
 /* a sentence that is true every time and says nothing new after the first */
@@ -592,6 +597,9 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	NSUInteger _deallocLength;
 	NSUInteger _askedSamples;           /* a multisample texture given fewer samples than asked (hm_target_samples): what it answers */
 	MTLPixelFormat _askedFormat;        /* a Depth16Unorm texture, kept as Depth32Float (hm_depth16): the format it answers */
+	id _depthIn;                        /* a depth texture whose depth a pass kept in a Stencil8 texture's depth plane (hm_read_render_pass):
+					     * that texture, not retained (only compared) */
+	BOOL _arrayOfOne;                   /* a 2D array of one slice made as a 2D texture (over an IOSurface): it answers 2D array */
 }
 - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device texture:(hakios_metal_texture *)texture
 			  descriptor:(MTLTextureDescriptor *)descriptor usage:(MTLTextureUsage)usage;
@@ -630,6 +638,8 @@ static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM'
 - (void)hakiosKeepMemoryAs:(const unsigned *)shape;   /* its memory to hm_memoryless_give at dealloc, as a texture of SHAPE */
 - (void)hakiosAskedSamples:(NSUInteger)count;   /* a multisample texture given fewer samples (hm_target_samples): the count it answers */
 - (void)hakiosAskedFormat:(MTLPixelFormat)format;   /* a Depth16Unorm texture kept as Depth32Float: the format it answers */
+- (id)hakiosDepthIn;              /* the Stencil8 texture whose depth plane holds this depth texture's depth, or nil */
+- (void)hakiosDepthIn:(id)stencil;
 @end
 
 /* A sampler state: hakios-metal's four TEX_SAMP words, computed once from the descriptor, under Metal's own base class
@@ -679,21 +689,28 @@ static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM'
  * run, and that the processor may read, set and listen to (a shared event). The GPU never touches it: this plug-in's
  * queue runs command buffers one after another, so a signal is applied when its buffer completes and a buffer that
  * waits is committed to the GPU once the value has come (HakiosMetalCommandBuffer). Values only rise, as Metal's do. One
- * class for both: an MTLEvent is a shared event no one shares. A handle for another process is not served. */
+ * class for both: an MTLEvent is a shared event no one shares.
+ * Shared with another process (-newSharedEventHandle, or made from a handle): the value then lives in an
+ * IOSurfaceSharedEvent -- what Apple's Metal shared events are underneath, and what wakeboardd makes of one's port
+ * (rt_gpu_shared_event_init: [IOSurfaceSharedEvent initWithMachPort:handle.eventPort]) -- 64 bits the kernel maps into
+ * every process that holds its port (MiniIOSurface.cpp), its waits and listeners the kernel's. */
 @interface HakiosMetalEvent : NSObject <MTLSharedEvent> {
 	id<MTLDevice> _device;
 	NSString *_label;
 	uint64_t _value;                     /* under _lock */
 	NSCondition *_lock;
 	NSMutableArray *_listeners;          /* { value, listener, block }, under _lock */
+	id _shared;                          /* the IOSurfaceSharedEvent the value lives in once shared, else nil (under _lock to set) */
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device;
+- (BOOL)hakiosShareIn:(id)event;      /* the value from now on in EVENT (an IOSurfaceSharedEvent); nil: a new one */
 - (void)hakiosSignal:(uint64_t)value;
 - (BOOL)hakiosReached:(uint64_t)value;
 - (void)hakiosWaitFor:(uint64_t)value;
 @end
 
 @implementation HakiosMetalEvent
+HM_REFUSES_OUT_LOUD
 - (instancetype)initWithDevice:(id<MTLDevice>)device
 {
 	self = [super init];
@@ -706,13 +723,79 @@ static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM'
 }
 - (void)dealloc
 {
+	[_shared release];
 	[_listeners release];
 	[_lock release];
 	[_label release];
 	[_device release];
 	[super dealloc];
 }
+
+/* listen on the shared event: the kernel calls BLOCK on the listener's queue once the value reaches VALUE, whoever set it */
+static void
+hm_event_listen(HakiosMetalEvent *self_, id shared, MTLSharedEventListener *listener, uint64_t value, MTLSharedEventNotificationBlock block)
+{
+	Class listenerClass = NSClassFromString(@"IOSurfaceSharedEventListener");
+	dispatch_queue_t q = [listener respondsToSelector:@selector(dispatchQueue)] ? [listener dispatchQueue] : nil;
+	id l = [[listenerClass alloc] performSelector:sel_getUid("initWithDispatchQueue:")
+					   withObject:(id)(q != nil ? q : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0))];
+	void (^tell)(id, uint64_t) = ^(id event, uint64_t v) {
+		(void)event;
+		block((id<MTLSharedEvent>)self_, v);
+	};
+
+	[self_ retain];
+	((void (*)(id, SEL, id, uint64_t, id))objc_msgSend)(shared, sel_getUid("notifyListener:atValue:block:"), l, value,
+							   [[^(id event, uint64_t v) { tell(event, v); [self_ release]; } copy] autorelease]);
+	[l release];
+}
+
+- (BOOL)hakiosShareIn:(id)event
+{
+	NSArray *waiting;
+
+	if (event == nil) {
+		Class c = NSClassFromString(@"IOSurfaceSharedEvent");
+
+		event = c != Nil ? [((id (*)(id, SEL, uint64_t))objc_msgSend)([c alloc], sel_getUid("initWithOptions:"), 0) autorelease] : nil;
+		if (event == nil) {
+			return NO;
+		}
+	}
+	[_lock lock];
+	if (_shared != nil) {
+		[_lock unlock];
+		return YES;
+	}
+	_shared = [event retain];
+	if (((uint64_t (*)(id, SEL))objc_msgSend)(_shared, sel_getUid("signaledValue")) < _value) {
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(_shared, sel_getUid("setSignaledValue:"), _value);
+	}
+	waiting = [[_listeners copy] autorelease];
+	[_listeners removeAllObjects];
+	[_lock broadcast];
+	[_lock unlock];
+	for (NSArray *l in waiting) {
+		id listener = [l objectAtIndex:1];
+
+		hm_event_listen(self, _shared, listener == (id)[NSNull null] ? nil : listener, [[l objectAtIndex:0] unsignedLongLongValue],
+				[l objectAtIndex:2]);
+	}
+	return YES;
+}
+
+/* the port another process opens the event by (MTLSharedEventHandle's -initWithSharedEvent: asks for it) */
+- (mach_port_t)eventPort
+{
+	if (![self hakiosShareIn:nil]) {
+		return MACH_PORT_NULL;
+	}
+	return ((mach_port_t (*)(id, SEL))objc_msgSend)(_shared, sel_getUid("eventPort"));
+}
 - (id<MTLDevice>)device { return _device; }
+/* the label's ID in Metal's traces: MTLSharedEventHandle's -initWithSharedEvent: asks for it after -eventPort and -label
+ * (an exception, and backboardd's abort in RealityKit's DRContextCreate, while it was missing). No traces here: 0 */
+- (uint64_t)labelTraceID { return 0; }
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)label
 {
@@ -724,6 +807,9 @@ static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM'
 {
 	uint64_t v;
 
+	if (_shared != nil) {
+		return ((uint64_t (*)(id, SEL))objc_msgSend)(_shared, sel_getUid("signaledValue"));
+	}
 	[_lock lock];
 	v = _value;
 	[_lock unlock];
@@ -737,6 +823,10 @@ static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM'
 {
 	NSMutableArray *due = [NSMutableArray array];
 
+	if (_shared != nil) {
+		/* the kernel sets the value every process maps and calls the listeners, this process's too */
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(_shared, sel_getUid("setSignaledValue:"), value);
+	}
 	[_lock lock];
 	_value = value;
 	for (NSArray *l in [[_listeners copy] autorelease]) {
@@ -765,6 +855,11 @@ static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM'
 }
 - (void)hakiosWaitFor:(uint64_t)value
 {
+	if (_shared != nil) {
+		while (!((BOOL (*)(id, SEL, uint64_t, uint64_t))objc_msgSend)(_shared, sel_getUid("waitUntilSignaledValue:timeoutMS:"), value, 1000)) {
+		}
+		return;
+	}
 	[_lock lock];
 	while (_value < value) {
 		[_lock wait];
@@ -776,6 +871,10 @@ static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM'
 	BOOL now;
 
 	if (block == nil) {
+		return;
+	}
+	if (_shared != nil) {
+		hm_event_listen(self, _shared, listener, value, block);
 		return;
 	}
 	[_lock lock];
@@ -800,6 +899,9 @@ static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM'
 	NSDate *until = [NSDate dateWithTimeIntervalSinceNow:(double)milliseconds / 1000.0];
 	BOOL reached;
 
+	if (_shared != nil) {
+		return ((BOOL (*)(id, SEL, uint64_t, uint64_t))objc_msgSend)(_shared, sel_getUid("waitUntilSignaledValue:timeoutMS:"), value, milliseconds);
+	}
 	[_lock lock];
 	while (_value < value && [_lock waitUntilDate:until]) {
 	}
@@ -809,8 +911,26 @@ static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM'
 }
 - (id)newSharedEventHandle
 {
-	hm_refusal(self, _cmd, "has no handle another process could open (the value lives in this process alone); it returns nil");
-	return nil;
+	if (![self hakiosShareIn:nil]) {
+		hm_refusal(self, _cmd, "found no IOSurfaceSharedEvent to keep the value in where another process could open it; it returns nil");
+		return nil;
+	}
+	HM_ONCE("a shared event's handle: its value is an IOSurfaceSharedEvent's from now on, port %#x, opened by any process it is "
+		"sent to\n", (unsigned)[self eventPort]);
+	id handle = [[MTLSharedEventHandle alloc] performSelector:sel_getUid("initWithSharedEvent:") withObject:self];
+	/* the first handles a process makes, and every one that comes back nil: -initWithSharedEvent: answers nil when
+	 * mach_port_mod_refs(SEND, +1) on -eventPort fails, and a nil handle is what another process then opens as port 0
+	 * (backboardd, decoding wakeboardd's cp_swapchain: wbxr_decodeSharedEventOnDevice) */
+	static int made;
+	if (made < 6 || handle == nil) {
+		mach_port_t port = [self eventPort];
+		mach_port_type_t type = 0;
+		kern_return_t kr = port != MACH_PORT_NULL ? mach_port_type(mach_task_self(), port, &type) : KERN_INVALID_NAME;
+		hm_print("a shared event's handle %d (event %p): port %#x, rights %#x (kr %d), %s\n", made, self, (unsigned)port,
+			 (unsigned)type, kr, handle != nil ? "made" : "NIL: -initWithSharedEvent: refused the port");
+	}
+	made++;
+	return handle;
 }
 @end
 
@@ -2143,6 +2263,7 @@ HM_REFUSES_OUT_LOUD
 	unsigned _resolveLevel[8];
 	BOOL _resolving[8];                         /* the store action resolves (2, 3, or Unknown with a resolveTexture): at -endEncoding */
 	struct hakios_metal_render_pass _pass;      /* its hakios texture, load and store actions, clear colour */
+	unsigned *_probe;                           /* (metal_probe=1) {draws asked, draws given, drop them}: hm_probe_target's */
 	HakiosMetalRenderPipelineState *_pipeline;
 	struct hakios_metal_viewport _viewport;
 	struct hakios_metal_scissor _scissor;
@@ -2171,6 +2292,7 @@ HM_REFUSES_OUT_LOUD
 - (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer pass:(const struct hakios_metal_render_pass *)pass
 			       colorTexture:(HakiosMetalTexture *)texture sub:(hakios_metal_cb *)sub;
 - (void)hakiosTakeResolves:(MTLRenderPassDescriptor *)descriptor;
+- (void)hakiosProbe:(unsigned *)counts;
 @end
 
 /* ============================================================================================================
@@ -3314,6 +3436,22 @@ hm_shared_cache_parent(const char *dir)
 			setenv("HAKIOS_METAL_CACHE_SEED", HM_CACHE_SEED, 0);
 		}
 	}
+	/*
+	 * boot-arg metal_cache_dump=1: every stage this process compiles and keeps in its cache is also written out on the
+	 * console, whole (the "HMSTAGE" lines), so that the host can put them into the next system image as the seed
+	 * (tools/metal-cache-from-log.py): the cache itself is in /private/var, which in the VM is lost at every boot.
+	 */
+	{
+		char args[1024];
+		size_t size = sizeof(args);
+
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_cache_dump=1") != NULL) {
+			char fd[16];
+
+			snprintf(fd, sizeof(fd), "%d", hm_console_fd());
+			setenv("HAKIOS_METAL_CACHE_DUMP", fd, 0);
+		}
+	}
 	setenv("HAKIOS_METAL_LISTING", "0", 0);
 	/* (the window server, once a boot, takes away the stages of other builds of the compiler, in the background: they
 	 * can never be found again, and the cache lives in memory with the rest of /private/var) */
@@ -3421,6 +3559,25 @@ hm_shared_cache_parent(const char *dir)
 		}
 	}
 	return asked >= 0 ? (NSUInteger)asked : 1;
+}
+
+/*
+ * Common2 and Common3 are claimed on top of what the profile makes the base class say. No feature profile gives them
+ * without also giving Apple4 and its tile shaders, and visionOS's window server will not start without one of the
+ * three: FusedDepth's BaseCompute (the passthrough depth warper RealityKit's render graph builds in backboardd) asks
+ * supportsFamily: Apple4, Common3 or Mac1 and aborts with "Device must support non uniform threadgroup" on three NOs
+ * (FusedDepth 0x2026b9148, visionOS 27.2.1; measured: build/quest/full-metal/metal9.log). What Common3 promises
+ * and is not served is refused where it is asked for, by name: a grid that does not divide into its threadgroups
+ * (-dispatchThreads:threadsPerThreadgroup:) fails its command buffer with a line saying so.
+ */
+- (BOOL)supportsFamily:(MTLGPUFamily)family
+{
+	if ((NSInteger)family == 3002 || (NSInteger)family == 3003) {
+		HM_ONCE("supportsFamily: Common%ld answers YES (a grid that does not divide into its threadgroups is refused "
+			"where it is dispatched)\n", (long)family - 3000);
+		return YES;
+	}
+	return [super supportsFamily:family];
 }
 
 /*
@@ -4259,10 +4416,16 @@ hm_set_vertex_descriptor(hakios_metal_program *program, MTLVertexDescriptor *vd)
 				 (unsigned long)[d depthAttachmentPixelFormat]];
 	}
 	/* the stencil is the S8 plane of a Depth32Float_Stencil8 texture, so a stencil format is that one, alone or with the
-	 * same depth format beside it */
-	if ([d stencilAttachmentPixelFormat] != MTLPixelFormatInvalid && [d stencilAttachmentPixelFormat] != MTLPixelFormatDepth32Float_Stencil8) {
-		return [NSString stringWithFormat:@"a stencil attachment pixel format of %lu; Depth32Float_Stencil8 (260) is the stencil "
-						  "format served", (unsigned long)[d stencilAttachmentPixelFormat]];
+	 * same depth format beside it -- or Stencil8, whose textures are Depth32Float_Stencil8 here (hm_stencil8), alone or
+	 * beside a depth of its own (Depth32Float, or Depth16Unorm kept as it): the pass keeps that depth in the Stencil8
+	 * texture's depth plane (hm_read_render_pass) */
+	if ([d stencilAttachmentPixelFormat] != MTLPixelFormatInvalid && [d stencilAttachmentPixelFormat] != MTLPixelFormatDepth32Float_Stencil8 &&
+	    !([d stencilAttachmentPixelFormat] == MTLPixelFormatStencil8 &&
+	      ([d depthAttachmentPixelFormat] == MTLPixelFormatInvalid || [d depthAttachmentPixelFormat] == MTLPixelFormatDepth32Float ||
+	       [d depthAttachmentPixelFormat] == MTLPixelFormatDepth16Unorm))) {
+		return [NSString stringWithFormat:@"a stencil attachment pixel format of %lu with depth format %lu; Depth32Float_Stencil8 (260), "
+						  "and Stencil8 (253) alone or with Depth32Float (252) or Depth16Unorm (250), are the stencil formats served",
+				 (unsigned long)[d stencilAttachmentPixelFormat], (unsigned long)[d depthAttachmentPixelFormat]];
 	}
 	if ([d rasterSampleCount] != 1 && [d rasterSampleCount] != 2 && [d rasterSampleCount] != 4) {
 		return [NSString stringWithFormat:@"rasterSampleCount %lu; 1, 2 and 4 samples are served", (unsigned long)[d rasterSampleCount]];
@@ -4997,6 +5160,21 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 		}
 		return made;
 	}
+	if (descriptor != nil && [descriptor pixelFormat] == MTLPixelFormatStencil8) {
+		/* Stencil8, kept as Depth32Float_Stencil8 (hm_stencil8): the stencil is that texture's S8 plane, the one stencil the
+		 * draw path here binds, and its depth plane goes unused (a pass with it alone tests no depth: depth_hidden) */
+		MTLTextureDescriptor *wide = [[descriptor copy] autorelease];
+		id made;
+
+		[wide setPixelFormat:MTLPixelFormatDepth32Float_Stencil8];
+		HM_ONCE("a Stencil8 texture was asked for; it is made Depth32Float_Stencil8, whose S8 plane is the stencil, and answers "
+			"Stencil8\n");
+		made = [self newTextureWithDescriptor:wide];
+		if (made != nil) {
+			[made hakiosAskedFormat:MTLPixelFormatStencil8];
+		}
+		return made;
+	}
 	if (hm_timeline_on() && descriptor != nil && [descriptor width] * [descriptor height] >= 500000) {
 		hm_print("timeline: a texture of %lux%lu, format %lu, storage %lu, usage %#lx (not a surface)\n", (unsigned long)[descriptor width],
 			 (unsigned long)[descriptor height], (unsigned long)[descriptor pixelFormat], (unsigned long)[descriptor storageMode],
@@ -5168,6 +5346,184 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 	return made;
 }
 
+/*
+ * A shared texture, Metal's way (-[_MTLDevice newSharedTextureWithDescriptor:], the base class's): it asks the device for
+ * the properties of an IOSurface to hold the texture, gives up (nil) if they carry no kIOSurfaceAllocSize, adds the
+ * descriptor under its kMetalTexture* keys, makes the surface (IOSurfaceCreate), and hands its handle to
+ * -newSharedTextureWithHandle: -- the base class's too, which reads the descriptor back off the surface and makes the
+ * texture over it with -newTextureWithDescriptor:iosurface:plane:. Another process does the same with the handle it is
+ * sent (MTLSharedTextureHandle carries the surface): both draw in and read the one surface, whose memory the kernel
+ * hands to the GPU by its ID. wakeboardd asks this for the layers it composites. So the properties are those of a
+ * surface Texture::wrapSurface takes: one plane, rows of the format's pixels to a multiple of 64 bytes (the RB's and
+ * TP's pitch unit), and the FourCC of the format where the surface list has one (no FourCC: the surface is any colour
+ * format of its bytes). A texture no surface can hold -- not one 2D level of one sample, a depth or stencil format, a
+ * compressed or two-plane one -- has none: nil, said once, and Metal answers nil as it did before. Returned retained
+ * (a copy: Metal releases it after IOSurfaceCreate), and mutable (Metal adds its keys).
+ */
+- (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescriptor *)descriptor
+{
+	unsigned bw = 0, bh = 0, bytes = 0;
+	const MTLPixelFormat format = descriptor != nil ? [descriptor pixelFormat] : MTLPixelFormatInvalid;
+	/* Depth32Float and Depth32Float_Stencil8 are served too: the surface is then the memory hakios-metal lays the tiled
+	 * depth plane (and S8 plane) over -- the same in every process that wraps it (Texture::wrapSurface) -- sized by the
+	 * layout's own plan, with no FourCC; its "rows" are only the bookkeeping IOSurface wants (CompositorServices'
+	 * layers: wakeboardd shares each one's depth beside its colour) */
+	const BOOL depth = format == MTLPixelFormatDepth32Float || format == MTLPixelFormatDepth32Float_Stencil8;
+	uint64_t planned = 0;
+
+	/* (a 2D array of one slice is one 2D level too: wakeboardd's composited layers are, type 3) */
+	if (descriptor == nil || ([descriptor textureType] != MTLTextureType2D && [descriptor textureType] != MTLTextureType2DArray) ||
+	    [descriptor mipmapLevelCount] != 1 || [descriptor sampleCount] != 1 ||
+	    [descriptor arrayLength] != 1 ||
+	    (format >= MTLPixelFormatDepth16Unorm && format <= 262 /* X24_Stencil8: the depth and stencil formats */ && !depth) || format == 500 ||
+	    format == 540 || hakios_metal_format_block((unsigned)format, &bw, &bh, &bytes) == 0 || bw != 1 || bh != 1 || bytes == 0 ||
+	    [descriptor width] == 0 || [descriptor height] == 0 || [descriptor width] > 16384 || [descriptor height] > 16384) {
+		hm_print("refused: a shared texture of type %lu, format %lu, %lux%lu, %lu levels, %lu samples, %lu slices: a surface holds "
+			 "one 2D level of one sample of a colour format; no surface properties (nil), so Metal makes no shared texture\n",
+			 descriptor != nil ? (unsigned long)[descriptor textureType] : 0ul, (unsigned long)format,
+			 descriptor != nil ? (unsigned long)[descriptor width] : 0ul, descriptor != nil ? (unsigned long)[descriptor height] : 0ul,
+			 descriptor != nil ? (unsigned long)[descriptor mipmapLevelCount] : 0ul, descriptor != nil ? (unsigned long)[descriptor sampleCount] : 0ul,
+			 descriptor != nil ? (unsigned long)[descriptor arrayLength] : 0ul);
+		return nil;
+	}
+	/* the FourCC Texture::wrapSurface's list has for the format (its bytes a pixel the same), else none */
+	uint32_t fourcc = 0;
+	switch (format) {
+	case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB: fourcc = 'BGRA'; break;
+	case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: fourcc = 'RGBA'; break;
+	case MTLPixelFormatR8Unorm: fourcc = 'L008'; break;
+	case MTLPixelFormatA8Unorm: fourcc = 'A008'; break;
+	case MTLPixelFormatR16Float: fourcc = 'L00h'; break;
+	case MTLPixelFormatR32Float: fourcc = 'L00f'; break;
+	case MTLPixelFormatRG16Float: fourcc = '2C0h'; break;
+	case MTLPixelFormatRG32Float: fourcc = '2C0f'; break;
+	case MTLPixelFormatRGBA16Float: fourcc = 'RGhA'; break;
+	case MTLPixelFormatRGBA32Float: fourcc = 'RGfA'; break;
+	default: break;
+	}
+	const NSUInteger width = [descriptor width], height = [descriptor height];
+	if (depth) {
+		bytes = 4;   /* (the depth plane's element: the S8 plane, if any, is counted in the plan's bytes) */
+		if (hakios_metal_texture_plan_bytes(MTLTextureType2D, (unsigned)format, (unsigned)[descriptor width], (unsigned)[descriptor height], 1, 1, 1,
+						    (unsigned)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget), &planned) != 0) {
+			hm_print("refused: a shared %lux%lu texture of depth format %lu: %s; no surface properties (nil)\n",
+				 (unsigned long)[descriptor width], (unsigned long)[descriptor height], (unsigned long)format, hakios_metal_error());
+			return nil;
+		}
+	}
+	const NSUInteger rowBytes = (width * bytes + 63) / 64 * 64;
+	const NSUInteger size = (MAX(rowBytes * height, (NSUInteger)planned) + 16383) / 16384 * 16384;
+	NSMutableDictionary *p = [[NSMutableDictionary alloc] init];
+
+	p[(__bridge NSString *)kIOSurfaceWidth] = @(width);
+	p[(__bridge NSString *)kIOSurfaceHeight] = @(height);
+	p[(__bridge NSString *)kIOSurfaceBytesPerElement] = @(bytes);
+	p[(__bridge NSString *)kIOSurfaceBytesPerRow] = @(rowBytes);
+	p[(__bridge NSString *)kIOSurfaceAllocSize] = @(size);
+	if (fourcc != 0) {
+		p[(__bridge NSString *)kIOSurfacePixelFormat] = @(fourcc);
+	}
+	if (depth) {
+		HM_ONCE("a shared depth texture (%lux%lu, format %lu) is an IOSurface of %lu bytes, its tiled plane %llu of them: every "
+			"process that wraps it lays the same plane over the same memory\n", (unsigned long)width, (unsigned long)height,
+			(unsigned long)format, (unsigned long)size, (unsigned long long)planned);
+	} else {
+		HM_ONCE("a shared texture (%lux%lu, format %lu) is an IOSurface of rows of %lu bytes, %lu bytes in all, FourCC %#x: Metal makes it "
+			"and -newSharedTextureWithHandle: textures over it in any process\n", (unsigned long)width, (unsigned long)height,
+			(unsigned long)format, (unsigned long)rowBytes, (unsigned long)size, fourcc);
+	}
+	return p;
+}
+
+/*
+ * -newSharedTextureWithHandle: (the base class's) asks this for the texture's descriptor, read back off the surface: the
+ * kMetalTexture* keys -newSharedTextureWithDescriptor: put in its creation properties, all seventeen of them, and the
+ * registry ID of the device that made it equal to this one's; short of any, Metal's answers nil and the texture is
+ * refused ("an IOSurface texture needs an MTLTextureDescriptor"). Metal's answer first; when it has none, what it lacked
+ * is said once, and the descriptor is made from what there is: the keys present, else the surface's size and a format
+ * of its FourCC -- the surface is the texture's whatever the bookkeeping says, one 2D level of one sample.
+ */
+- (MTLTextureDescriptor *)_newDescriptorForSharedTexture:(IOSurfaceRef)surface
+{
+	static const char *const names[] = {
+		"kMetalRegistryID", "kMetalTextureType", "kMetalTexturePixelFormat", "kMetalTextureWidth", "kMetalTextureHeight",
+		"kMetalTextureDepth", "kMetalTextureMipmapLevelCount", "kMetalTextureSampleCount", "kMetalTextureArrayLength",
+		"kMetalTextureSparseValue", "kMetalTextureSwizzleKey", "kMetalTextureRotation", "kMetalTextureFootprint",
+		"kMetalTextureResourceIndex", "kMetalTextureCSCMatrix", "kMetalTextureGPUOptimization", "kMetalTextureWriteAccessPattern",
+	};
+	struct objc_super up = { self, [HakiosMetalDevice superclass] };
+	MTLTextureDescriptor *d = nil;
+	CFDictionaryRef props;
+	char missing[512] = "";
+	size_t used = 0;
+	uint64_t theirs = 0;
+
+	if ([[HakiosMetalDevice superclass] instancesRespondToSelector:_cmd]) {
+		d = ((id (*)(struct objc_super *, SEL, IOSurfaceRef))objc_msgSendSuper)(&up, _cmd, surface);
+	}
+	if (d != nil || surface == NULL) {
+		return d;
+	}
+	props = (CFDictionaryRef)IOSurfaceCopyValue(surface, CFSTR("CreationProperties") /* kIOSurfaceCreationProperties */);
+	if (props != NULL && CFGetTypeID(props) != CFDictionaryGetTypeID()) {
+		CFRelease(props);
+		props = NULL;
+	}
+	for (size_t i = 0; props != NULL && i < sizeof(names) / sizeof(names[0]); i++) {
+		CFStringRef *key = (CFStringRef *)dlsym(RTLD_DEFAULT, names[i]);
+
+		if (key == NULL || *key == NULL || !CFDictionaryContainsKey(props, *key)) {
+			used += (size_t)snprintf(missing + used, used < sizeof(missing) ? sizeof(missing) - used : 0, " %s%s", names[i] + 6,
+						 key == NULL || *key == NULL ? "(no symbol)" : "");
+			if (used >= sizeof(missing)) used = sizeof(missing) - 1;
+		}
+	}
+	{
+		CFStringRef *rk = (CFStringRef *)dlsym(RTLD_DEFAULT, "kMetalRegistryID");
+		CFNumberRef rn = props != NULL && rk != NULL && *rk != NULL ? (CFNumberRef)CFDictionaryGetValue(props, *rk) : NULL;
+
+		if (rn != NULL && CFGetTypeID(rn) == CFNumberGetTypeID()) CFNumberGetValue(rn, kCFNumberSInt64Type, &theirs);
+	}
+	HM_ONCE("Metal read no descriptor off shared surface %u: %s%s; registry ID %#llx in it, this device's %#llx; the "
+		"descriptor is made from the surface (%zux%zu '%c%c%c%c') and the keys there are\n", IOSurfaceGetID(surface),
+		props == NULL ? "no creation properties on it" : "keys missing:", props == NULL ? "" : (missing[0] ? missing : " none"),
+		(unsigned long long)theirs, (unsigned long long)[self registryID], IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface),
+		(char)(IOSurfaceGetPixelFormat(surface) >> 24), (char)(IOSurfaceGetPixelFormat(surface) >> 16),
+		(char)(IOSurfaceGetPixelFormat(surface) >> 8), (char)IOSurfaceGetPixelFormat(surface));
+	{
+		/* a key's number, if the properties have it */
+		uint64_t (^number)(const char *, uint64_t) = ^uint64_t(const char *name, uint64_t otherwise) {
+			CFStringRef *key = (CFStringRef *)dlsym(RTLD_DEFAULT, name);
+			CFNumberRef n = props != NULL && key != NULL && *key != NULL ? (CFNumberRef)CFDictionaryGetValue(props, *key) : NULL;
+			int64_t v = 0;
+
+			return n != NULL && CFGetTypeID(n) == CFNumberGetTypeID() && CFNumberGetValue(n, kCFNumberSInt64Type, &v) ? (uint64_t)v : otherwise;
+		};
+		const OSType four = IOSurfaceGetPixelFormat(surface);
+		const MTLPixelFormat byFour = four == 'BGRA' ? MTLPixelFormatBGRA8Unorm : four == 'RGBA' ? MTLPixelFormatRGBA8Unorm :
+					      four == 'L008' ? MTLPixelFormatR8Unorm : four == 'A008' ? MTLPixelFormatA8Unorm :
+					      four == 'L00h' ? MTLPixelFormatR16Float : four == 'L00f' ? MTLPixelFormatR32Float :
+					      four == '2C0h' ? MTLPixelFormatRG16Float : four == '2C0f' ? MTLPixelFormatRG32Float :
+					      four == 'RGhA' ? MTLPixelFormatRGBA16Float : four == 'RGfA' ? MTLPixelFormatRGBA32Float :
+					      MTLPixelFormatBGRA8Unorm;
+		const MTLTextureType type = (MTLTextureType)number("kMetalTextureType", MTLTextureType2D);
+
+		d = [[MTLTextureDescriptor alloc] init];
+		[d setTextureType:type == MTLTextureType2DArray ? MTLTextureType2DArray : MTLTextureType2D];
+		[d setPixelFormat:(MTLPixelFormat)number("kMetalTexturePixelFormat", byFour)];
+		[d setWidth:IOSurfaceGetWidth(surface)];
+		[d setHeight:IOSurfaceGetHeight(surface)];
+		[d setMipmapLevelCount:1];
+		[d setSampleCount:1];
+		[d setArrayLength:1];
+		[d setUsage:(MTLTextureUsage)number("kMetalTextureUsage", MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)];
+	}
+	if (props != NULL) {
+		CFRelease(props);
+	}
+	return d;
+}
+
 /* An IOSurface is the window server's memory, and what CAMetalLayer makes its drawables of: the texture is the
  * surface's own pixels (hakios-metal asks the kernel for the surface's memory as a GPU buffer), so drawing into it is
  * drawing into what the compositor reads. A refusal here is LOUD and named, never a quiet nil: the earlier plug-in's
@@ -5189,8 +5545,9 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 	if (descriptor == nil || ![descriptor isKindOfClass:[MTLTextureDescriptor class]] || surface == NULL) {
 		return hm_refuse_texture(@"an IOSurface texture needs an MTLTextureDescriptor and a surface");
 	}
-	if ([descriptor textureType] != MTLTextureType2D || [descriptor mipmapLevelCount] != 1 || [descriptor sampleCount] != 1 ||
-	    [descriptor arrayLength] != 1) {
+	/* a 2D array of one slice over a surface is its one 2D level (the GPU's 2D descriptor serves an array of one: layer 0) */
+	if (([descriptor textureType] != MTLTextureType2D && [descriptor textureType] != MTLTextureType2DArray) ||
+	    [descriptor mipmapLevelCount] != 1 || [descriptor sampleCount] != 1 || [descriptor arrayLength] != 1) {
 		return hm_refuse_texture([NSString stringWithFormat:@"an IOSurface texture of type %lu, %lu levels, %lu samples, %lu slices: a "
 							    "single-level 2D texture is what a surface takes", (unsigned long)[descriptor textureType],
 							    (unsigned long)[descriptor mipmapLevelCount], (unsigned long)[descriptor sampleCount],
@@ -5544,6 +5901,12 @@ hm_refuse_sampler(NSString *why)
 		[wide setPixelFormat:MTLPixelFormatDepth32Float];
 		return [self heapTextureSizeAndAlignWithDescriptor:wide];
 	}
+	if (descriptor != nil && [descriptor pixelFormat] == MTLPixelFormatStencil8) {
+		MTLTextureDescriptor *wide = [[descriptor copy] autorelease];   /* (made as Depth32Float_Stencil8, hm_stencil8) */
+
+		[wide setPixelFormat:MTLPixelFormatDepth32Float_Stencil8];
+		return [self heapTextureSizeAndAlignWithDescriptor:wide];
+	}
 	MTLTextureUsage usage = [descriptor usage] & ~(MTLTextureUsage)MTLTextureUsagePixelFormatView;
 	const MTLTextureType type = [descriptor textureType];
 	const BOOL depth = [descriptor pixelFormat] == MTLPixelFormatDepth32Float || [descriptor pixelFormat] == MTLPixelFormatDepth32Float_Stencil8;
@@ -5608,6 +5971,43 @@ hm_refuse_sampler(NSString *why)
 - (id)newSharedEvent
 {
 	return [[HakiosMetalEvent alloc] initWithDevice:(id<MTLDevice>)self];
+}
+
+/* another process's shared event, from the handle it sent (its port: an IOSurfaceSharedEvent's, -newSharedEventHandle) */
+- (id)newSharedEventWithMachPort:(mach_port_t)port
+{
+	Class c = NSClassFromString(@"IOSurfaceSharedEvent");
+	id shared = c != Nil && port != MACH_PORT_NULL ?
+			    ((id (*)(id, SEL, mach_port_t))objc_msgSend)([c alloc], sel_getUid("initWithMachPort:"), port) : nil;
+	HakiosMetalEvent *event;
+
+	if (shared == nil) {
+		hm_print("refused: a shared event from port %#x: no IOSurfaceSharedEvent opens it; nil\n", (unsigned)port);
+		/* who asks with no port, and so gets no event: the caller's frames, symbolized here or by address
+		 * against the shared cache's slide (ustacks prints it) -- once, as a boot asks for it in a loop at most */
+		static int told;
+		if (!told) {
+			told = 1;
+			NSArray *frames = [NSThread callStackSymbols];
+			for (NSUInteger i = 1; i < frames.count && i < 14; i++)
+				hm_print("  from %s\n", [frames[i] UTF8String]);
+		}
+		return nil;
+	}
+	event = [[HakiosMetalEvent alloc] initWithDevice:(id<MTLDevice>)self];
+	[event hakiosShareIn:shared];
+	[shared release];
+	HM_ONCE("a shared event from another process (port %#x): its value is the IOSurfaceSharedEvent's both processes map\n", (unsigned)port);
+	return event;
+}
+- (id)newSharedEventWithHandle:(MTLSharedEventHandle *)handle
+{
+	if (handle == nil)
+		hm_print("a shared event from a nil handle: the sender's -newSharedEventHandle gave none, or none was encoded\n");
+	mach_port_t port = handle != nil && [handle respondsToSelector:sel_getUid("eventPort")] ?
+				   ((mach_port_t (*)(id, SEL))objc_msgSend)(handle, sel_getUid("eventPort")) : MACH_PORT_NULL;
+
+	return [self newSharedEventWithMachPort:port];
 }
 
 @end
@@ -5680,6 +6080,8 @@ HM_REFUSES_OUT_LOUD
 - (MTLCPUCacheMode)cpuCacheMode             { return MTLCPUCacheModeWriteCombined; }
 - (MTLResourceOptions)resourceOptions       { return MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
+- (NSUInteger)protectionOptions             { return 0; }   /* no protected memory on this port, as a texture and a heap answer:
+                                                               * CoreRE asks a buffer, and the raise took backboardd down (v15) */
 - (id)heap                                  { return nil; }   /* every buffer is its own allocation; nil is Metal's answer for that */
 - (NSUInteger)heapOffset                    { return 0; }
 - (BOOL)isAliasable                         { return NO; }
@@ -5810,6 +6212,8 @@ HM_REFUSES_OUT_LOUD
 	_memoryless = [descriptor storageMode] == MTLStorageModeMemoryless;
 	_allowGPUOptimizedContents = [descriptor allowGPUOptimizedContents];
 	_uniqueIdentifier = hm_next_resource_id();
+	_arrayOfOne = texture != NULL && descriptor != nil && [descriptor textureType] == MTLTextureType2DArray && [descriptor arrayLength] == 1 &&
+		      hakios_metal_texture_type(texture) == MTLTextureType2D;
 	return self;
 }
 
@@ -5899,7 +6303,19 @@ HM_REFUSES_OUT_LOUD
 - (NSUInteger)depth                 { return hakios_metal_texture_type(_texture) == MTLTextureType3D ? hakios_metal_texture_depth(_texture) : 1; }
 - (MTLPixelFormat)pixelFormat       { return _ycbcr != 0 ? _ycbcrFormat : _askedFormat != 0 ? _askedFormat : (MTLPixelFormat)hakios_metal_texture_format(_texture); }
 - (void)hakiosAskedFormat:(MTLPixelFormat)format { _askedFormat = format; }
-- (MTLTextureType)textureType       { return (MTLTextureType)hakios_metal_texture_type(_texture); }
+- (id)hakiosDepthIn { return _depthIn; }
+- (void)hakiosDepthIn:(id)stencil { _depthIn = stencil; }
+/* MTLResource's memory attribution: the task whose footprint the texture is counted in (wakeboardd hands each
+ * CompositorServices layer's textures to the app that draws them). The kernel's GPU memory here is counted by no task's
+ * footprint, so there is nothing to move: success, said once */
+- (kern_return_t)setOwnerWithIdentity:(task_id_token_t)identity
+{
+	(void)identity;
+	HM_ONCE("-setOwnerWithIdentity: on a texture: GPU memory is counted in no task's footprint here, so the owner is noted nowhere "
+		"and success is answered\n");
+	return KERN_SUCCESS;
+}
+- (MTLTextureType)textureType       { return _arrayOfOne ? MTLTextureType2DArray : (MTLTextureType)hakios_metal_texture_type(_texture); }
 - (MTLTextureUsage)usage            { return _usage; }
 - (NSUInteger)mipmapLevelCount      { return hakios_metal_texture_levels(_texture); }
 - (NSUInteger)arrayLength
@@ -7323,6 +7739,55 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct hakios_metal_render_pass 
 	}
 	depth = [[d depthAttachment] texture];
 	stencil = [[d stencilAttachment] texture];
+	if (stencil != nil && depth == nil && [stencil isKindOfClass:[HakiosMetalTexture class]] &&
+	    ([stencil pixelFormat] == MTLPixelFormatStencil8 || [stencil pixelFormat] == MTLPixelFormatDepth32Float_Stencil8)) {
+		/* a stencil alone (a Stencil8 texture, or a Depth32Float_Stencil8 one named as the stencil only): the core binds a
+		 * stencil as the S8 plane of the depth texture, so the texture is the depth too -- not loaded, not stored, and
+		 * never tested or written (depth_hidden), as Metal has no depth in such a pass */
+		MTLRenderPassStencilAttachmentDescriptor *sa = [d stencilAttachment];
+
+		pass->depth = [(HakiosMetalTexture *)stencil hakiosTexture];
+		pass->depth_level = (unsigned)[sa level];
+		pass->depth_slice = (unsigned)[sa slice];
+		pass->depth_load_action = (unsigned)MTLLoadActionDontCare;
+		pass->depth_store_action = (unsigned)MTLStoreActionDontCare;
+		pass->clear_depth = 1.0;
+		pass->depth_hidden = 1;
+		depth = stencil;
+		HM_ONCE("a render pass with a stencil attachment and no depth: the stencil's Depth32Float_Stencil8 texture is bound for "
+			"both, its depth plane neither loaded, stored, tested nor written\n");
+	}
+	HakiosMetalTexture *depthKept = nil;   /* a Depth32Float texture whose depth this pass keeps in the stencil's texture */
+	if (stencil != nil && depth != nil && stencil != depth && [stencil isKindOfClass:[HakiosMetalTexture class]] &&
+	    [depth isKindOfClass:[HakiosMetalTexture class]] && [stencil pixelFormat] == MTLPixelFormatStencil8 &&
+	    ([depth pixelFormat] == MTLPixelFormatDepth32Float || [depth pixelFormat] == MTLPixelFormatDepth16Unorm)) {
+		/* a Depth32Float depth and a Stencil8 stencil, two textures: the core binds one Depth32Float_Stencil8 texture for
+		 * both, so the Stencil8 one's (hm_stencil8) is bound, and the depth this pass loads and stores is that texture's
+		 * depth plane, the depth texture's own memory untouched. Right while the depth texture is drawn with that stencil
+		 * alone, as a pass's depth and stencil pair is in practice; a pass that names it without it -- or with another
+		 * stencil -- is said once (below), and a sample of it reads its own memory, not the plane. */
+		if ([stencil width] != [depth width] || [stencil height] != [depth height]) {
+			snprintf(why, size, "a %lux%lu depth attachment beside a %lux%lu Stencil8 stencil attachment: the depth is kept in "
+				 "the stencil's texture here, so they must be of one size", (unsigned long)[depth width], (unsigned long)[depth height],
+				 (unsigned long)[stencil width], (unsigned long)[stencil height]);
+			return NO;
+		}
+		depthKept = (HakiosMetalTexture *)depth;
+		if ([depthKept hakiosDepthIn] != nil && [depthKept hakiosDepthIn] != stencil) {
+			HM_ONCE("a depth texture (%p) was drawn with a Stencil8 stencil (%p) after another (%p): its depth is in that "
+				"other's depth plane, not this one's, and the depth this pass loads is not it\n", (void *)depth, (void *)stencil,
+				(void *)[depthKept hakiosDepthIn]);
+		}
+		[depthKept hakiosDepthIn:stencil];
+		depth = stencil;
+		HM_ONCE("a render pass with a Depth32Float depth and a Stencil8 stencil: the depth is kept in the Stencil8 texture's "
+			"(Depth32Float_Stencil8) depth plane, both bound as that one texture\n");
+	} else if (depth != nil && [depth isKindOfClass:[HakiosMetalTexture class]] && [(HakiosMetalTexture *)depth hakiosDepthIn] != nil &&
+		   stencil != [(HakiosMetalTexture *)depth hakiosDepthIn]) {
+		HM_ONCE("a depth texture (%p) whose depth an earlier pass kept in a Stencil8 texture's depth plane (%p) is a pass's depth "
+			"without it: the depth this pass loads is its own memory, not that plane\n", (void *)depth,
+			(void *)[(HakiosMetalTexture *)depth hakiosDepthIn]);
+	}
 	if (stencil != nil && stencil != depth) {
 		snprintf(why, size, "a stencil attachment (%s) that is not the depth attachment's texture; the stencil served is the S8 "
 			 "plane of the one Depth32Float_Stencil8 texture both name", class_getName(object_getClass(stencil)));
@@ -7402,7 +7867,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct hakios_metal_render_pass 
 	pass->clear_color[1] = clear.green;
 	pass->clear_color[2] = clear.blue;
 	pass->clear_color[3] = clear.alpha;
-	if (depth != nil) {
+	if (depth != nil && !pass->depth_hidden) {
 		/* the depth attachment: Metal's actions passed through (Unknown, 4, is a store until -setDepthStoreAction: says
 		 * otherwise, as for colour), the clear depth read only for a Clear; hakios-metal judges the format and size */
 		MTLRenderPassDepthAttachmentDescriptor *da = [d depthAttachment];
@@ -7414,6 +7879,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct hakios_metal_render_pass 
 		pass->depth_store_action = [da storeAction] == MTLStoreActionUnknown ? (unsigned)MTLStoreActionStore : (unsigned)[da storeAction];
 		/* (a memoryless depth is not kept past its pass, whatever its store action: in tiles it lives in its bin alone) */
 		if ([(HakiosMetalTexture *)depth hakiosMemoryless] && (hm_gmem_off() & 4096) == 0) pass->depth_store_action = (unsigned)MTLStoreActionDontCare;
+		if (depthKept != nil && [depthKept hakiosMemoryless] && (hm_gmem_off() & 4096) == 0) pass->depth_store_action = (unsigned)MTLStoreActionDontCare;
 		pass->clear_depth = [da clearDepth];
 	}
 	if (stencil != nil) {
@@ -7487,6 +7953,69 @@ hm_spend_clears(struct hakios_metal_render_pass *pass)
 	}
 }
 
+/* (hakios) boot-arg metal_probe=1: what a pass drawn into an IOSurface left in the surface's memory, read by the CPU once
+ * the command buffer is done -- the bytes the display (MiniIOMobileFramebuffer) copies. A 32x32 grid of pixels: how many
+ * are not zero, and the centre's and a corner's values, with the pass's load action and clear colour and its draws (asked
+ * for, and given to the core); the first 24 passes of each process and 4 of every 200 after. A black screen is then
+ * either a frame drawn black or a frame not seen. With a control: a pass whose load action is DontCare (the window
+ * server's frame, drawn over whole) is, by its number n, left alone (n % 4 = 0, 1), cleared magenta (2), or cleared
+ * magenta with its draws dropped (3) -- the magenta read back says the GPU's writes reach the memory the CPU reads, and
+ * whether the draws cover the frame. Returns the counters the encoder keeps ({asked, drawn, drop}, freed by the handler
+ * the probe adds), or NULL for a pass not probed. */
+static unsigned *
+hm_probe_target(HakiosMetalTexture *t, MTLRenderPassDescriptor *d, struct hakios_metal_render_pass *pass, id<MTLCommandBuffer> cb)
+{
+	static int on = -1;
+	static unsigned passes;
+
+	if (on < 0) on = hm_boot_arg_set("metal_probe=1");
+	if (!on || t == nil || ![t isKindOfClass:[HakiosMetalTexture class]] || [t iosurface] == NULL) return NULL;
+	unsigned n = __atomic_add_fetch(&passes, 1, __ATOMIC_RELAXED);
+	MTLRenderPassColorAttachmentDescriptor *c0 = [[d colorAttachments] objectAtIndexedSubscript:0];
+	unsigned load = (unsigned)[c0 loadAction], store = (unsigned)[c0 storeAction];
+	unsigned control = load == (unsigned)MTLLoadActionDontCare ? n % 4 : 0;
+	unsigned *counts = calloc(3, sizeof(unsigned));
+
+	if (control >= 2) {
+		pass->load_action = (unsigned)MTLLoadActionClear;
+		pass->clear_color[0] = 1.0, pass->clear_color[1] = 0.0, pass->clear_color[2] = 1.0, pass->clear_color[3] = 1.0;
+		counts[2] = control == 3;
+	}
+	const BOOL told = n <= 24 || n % 200 < 4;
+	MTLClearColor clear = [c0 clearColor];
+	IOSurfaceRef surface = (IOSurfaceRef)CFRetain([t iosurface]);
+
+	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+		size_t w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface), row = IOSurfaceGetBytesPerRow(surface);
+		size_t bpe = IOSurfaceGetBytesPerElement(surface);
+		unsigned lit = 0, magenta = 0;
+		uint32_t centre = 0, corner = 0;
+
+		if (told && bpe == 4 && IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+			const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+			for (unsigned gy = 0; gy < 32; gy++)
+				for (unsigned gx = 0; gx < 32; gx++) {
+					uint32_t px = *(const uint32_t *)(base + (h * gy / 32 + h / 64) * row + (w * gx / 32 + w / 64) * 4);
+					lit += (px & 0x00ffffff) != 0;
+					magenta += (px & 0x00ffffff) == 0x00ff00ff;
+				}
+			centre = *(const uint32_t *)(base + (h / 2) * row + (w / 2) * 4);
+			corner = *(const uint32_t *)(base + (h / 8) * row + (w / 8) * 4);
+			IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+		}
+		if (told) {
+			hm_print("probe: pass %u into surface %u (%zux%zu, %zu B/px, status %ld%s), %s: %u of 1024 grid pixels not black, %u magenta, "
+				 "centre %#010x, corner %#010x; draws %u asked %u given; load %u store %u clear %.2f %.2f %.2f %.2f\n", n,
+				 IOSurfaceGetID(surface), w, h, bpe, (long)[done status], [done error] != nil ? " error" : "",
+				 control == 3 ? "CONTROL magenta, draws dropped" : control == 2 ? "CONTROL magenta under its draws" : "as asked",
+				 lit, magenta, centre, corner, counts[0], counts[1], load, store, clear.red, clear.green, clear.blue, clear.alpha);
+		}
+		CFRelease(surface);
+		free(counts);
+	}];
+	return counts;
+}
+
 /* A surface drawn into through a copy of its rows (-hakiosShadow:): the copy as the surface is now, for a Load, and
  * what the pass drew back into the surface once the command buffer is done -- as for a kernel's writes */
 static void
@@ -7546,10 +8075,12 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 		return nil;
 	}
 	{
+		unsigned *probe = hm_probe_target(texture, descriptor, &pass, (id<MTLCommandBuffer>)self);   /* (metal_probe=1) */
 		HakiosMetalRenderCommandEncoder *encoder = [[[HakiosMetalRenderCommandEncoder alloc] initWithHakiosCommandBuffer:self pass:&pass
 													     colorTexture:texture] autorelease];
 
 		hm_shadow_targets(descriptor, (id<MTLCommandBuffer>)self);
+		[encoder hakiosProbe:probe];
 
 		[encoder hakiosTakeResolves:descriptor];   /* hm_read_render_pass judged them */
 		return encoder;
@@ -7569,6 +8100,7 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 		return nil;
 	}
 	hm_shadow_targets(descriptor, (id<MTLCommandBuffer>)self);
+	(void)hm_probe_target(texture, descriptor, &pass, (id<MTLCommandBuffer>)self);   /* (no counts: its sub-encoders draw) */
 	return [[[HakiosMetalParallelRenderCommandEncoder alloc] initWithHakiosCommandBuffer:self pass:&pass colorTexture:texture
 											descriptor:descriptor] autorelease];
 }
@@ -11461,6 +11993,10 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	hakios_metal_texture *fsTex[HM_MAX_TEXTURES], *vsTex[HM_MAX_TEXTURES];
 	hakios_metal_sampler *fsSamp[HM_MAX_SAMPLERS], *vsSamp[HM_MAX_SAMPLERS];
 
+	if (_probe != NULL) {
+		_probe[0]++;
+		if (_probe[2]) return;   /* (metal_probe's control: the pass's clear alone) */
+	}
 	if (_pipeline == nil) {
 		hm_print("refused: a draw with no render pipeline state; the command buffer is failed\n");
 		hakios_metal_cb_refuse(cb, "a draw with no render pipeline state");
@@ -11569,7 +12105,13 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		hakios_metal_cb_refuse(cb, hakios_metal_error());
 		return;
 	}
+	if (_probe != NULL) _probe[1]++;
 	hm_spend_clears(&_pass);   /* the fills are recorded: the pass's later draws load what they left */
+}
+
+- (void)hakiosProbe:(unsigned *)counts
+{
+	_probe = counts;
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count

@@ -7,6 +7,8 @@
 # virtio_gpu_user=1 metal=1), SYSTEM (default system-metal.apfs) and esp/ with the loader. lib, modules, dri, gbm and
 # 50_mesa.json as run-shot.sh has them (links to /data/local/tmp/hakios-virgl-vulkan).
 #   RUN=seconds (default 900)   CAPTURE=1: display.ppm, the scanout the guest flushes first
+#   CPU=model[,props] (default cortex-a710)   SMP=vCPUs (default 1; the payload's cpus= too)   PAYLOAD (default payload.bin)
+#   ESP (default esp): the folder with the loader   HOSTMEM=MB (default 2048: the payload's virtio_gpu_hostmem= too)
 # Out: boot-TIME.log (the serial console), qemu.err, and the peak memory of QEMU and Android.
 set -eu
 cd "${RUN_DIR:-/data/local/tmp/hakios/full-metal}"
@@ -19,11 +21,11 @@ rm -f vars.fd display.ppm; truncate -s 64M vars.fd
 [ "${CAPTURE:-0}" = 1 ] && export HAKIOS_EGL_CAPTURE="$PWD/display.ppm"
 log=boot-$(date +%s).log
 "$base/lib/ld-linux-aarch64.so.1" --library-path "$PWD/lib:$base/lib:$base/turnip/vk" "$base/qemu-system-aarch64" \
-  -L "$base/share" -M virt,gic-version=3 -cpu cortex-a710 -smp 1 -m 3G -accel tcg,tb-size=256 \
+  -L "$base/share" -M virt,gic-version=3 -cpu "${CPU:-cortex-a710}" -smp "${SMP:-1}" -m 3G -accel tcg,tb-size=256 \
   -drive "if=pflash,format=raw,readonly=on,file=$base/edk2-aarch64-code.fd" -drive if=pflash,format=raw,file=vars.fd \
-  -drive file=fat:rw:esp,format=raw,if=virtio -device virtio-rng-pci \
-  -device virtio-gpu-gl-device,drm_native_context=on,blob=on,hostmem=512M -device ramfb \
-  -device loader,file=payload.bin,addr=0xF0000000,force-raw=on -display egl-headless,rendernode=/dev/null \
+  -drive file=fat:rw:${ESP:-esp},format=raw,if=virtio -device virtio-rng-pci \
+  -device virtio-gpu-gl-device,drm_native_context=on,blob=on,hostmem=${HOSTMEM:-2048}M -device ramfb \
+  -device loader,file=${PAYLOAD:-payload.bin},addr=0xF0000000,force-raw=on -display egl-headless,rendernode=/dev/null \
   -monitor none -serial "file:$log" -no-reboot -nic none -global virtio-mmio.force-legacy=false \
   -drive "file=${SYSTEM:-system-metal.apfs},format=raw,if=none,id=sys,readonly=on" -device virtio-blk-device,drive=sys \
   2>qemu.err &

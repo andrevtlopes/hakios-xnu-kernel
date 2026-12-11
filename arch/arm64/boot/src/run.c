@@ -115,7 +115,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	uint64_t kern_lo = vm_lo + slide, kern_hi = (vm_hi + slide + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
 	/* The ramdisk must sit inside the kernel's static mapping, i.e. below topOfKernelData. */
 	uint64_t rd_pa = kern_hi;
+	/* ("rdsize": the ramdisk larger than the bytes the payload carries -- a writable volume's free space, all zeros, is
+	 * not shipped in a payload of 64 MB at most; it is the zeros the region is cleared to below) */
 	uint64_t rd_size = (pi.ramdisk_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
+	if (pi.ramdisk_size != 0 && pi.ramdisk_room > rd_size) {
+		rd_size = (pi.ramdisk_room + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
+	}
 	int rd_resident = 0;
 	/* A resident image next to a payload ramdisk: two disks (which is which is decided where the device tree is written). */
 	uint64_t rd1_pa = 0, rd1_size = 0;
@@ -188,6 +193,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	int torch_requested = 0;
 	/* "cam=5" there too: the phone's wide camera is Darwin's (bsd/dev/board/camera.c) */
 	int camera_requested = 0;
+	/*
+	 * "vmm=1" there too: /defaults/vmm-present, which the kernel publishes as kern.hv_vmm_present: Darwin is told it
+	 * runs in a virtual machine (under QEMU it does). visionOS's polarisd aborts without its AppleMSG hardware
+	 * watchdog unless it is so told (Polaris _liveness_watchdog_thread: MSGWatchdogCreate fails, then
+	 * ps_util_check_is_running_on_physical_hardware), and backboardd's passthrough waits for polarisd.
+	 */
+	int vmm_requested = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
@@ -205,6 +217,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		    (c[9] == 0 || c[9] == ' ');
 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
+		vmm_requested |= starts_with(c, "vmm=1") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
 		if (starts_with(c, "ufs=") && (c == pi.cmdline || c[-1] == ' ') && c[4] >= '1' && c[4] <= '2' &&
 		    (c[5] == 0 || c[5] == ' ')) {
@@ -564,6 +577,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "kern.vm_compressor", 2);
 	if (plat->uart != 0) {
 		dt_prop_u32(&w, "serial-device", UART_PHANDLE);    /* the console: the UART below (pe_serial.c) */
+	}
+	if (vmm_requested) {
+		dt_prop_u32(&w, "vmm-present", 1);
 	}
 	dt_end(&w);
 

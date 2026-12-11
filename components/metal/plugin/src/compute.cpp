@@ -237,16 +237,16 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             return refuse(why, std::string(k.name) + ": no texture bound at index " + n(i));
         }
         const Texture* tex = bindings.textures[i];
-        // an image is stored through storageDescriptor, which knows the 2D, 2D-array and 3D layouts (and a cube's
-        // faces, but Metal has no writable cube in a kernel's signature that reaches here as one); a sampled texture is
-        // read through the same descriptor a draw uses, so every type a draw takes
-        // (and a texture buffer, whose storage view is the same TYPE BUFFER view the TP samples it through)
+        // an image is stored through storageDescriptor, which knows the 2D, 2D-array and 3D layouts and a cube's (or a
+        // cube array's) faces as a 2D array; a sampled texture is read through the same descriptor a draw uses, so every
+        // type a draw takes (and a texture buffer, whose storage view is the same TYPE BUFFER view the TP samples it through)
         const bool storable = tex->type() == TextureType::k2D || tex->type() == TextureType::k2DArray || tex->type() == TextureType::k3D ||
+                              tex->type() == TextureType::kCube || tex->type() == TextureType::kCubeArray ||
                               tex->type() == TextureType::kTextureBuffer;
         if (!tex->isShaped(t) || (t.kind == kTexImage && !storable)) {
             return refuse(why, std::string(k.name) + " addresses texture " + n(i) + " as " + dimName(t) + (t.kind == kTexImage ? " image" : "") +
                                    "; texture " + n(i) + " is of type " + n(uint32_t(tex->type())) +
-                                   ": a kernel stores into 2D, 2D-array and 3D textures and texture buffers, and samples every type, each as itself");
+                                   ": a kernel stores into 2D, 2D-array, 3D and cube textures and texture buffers, and samples every type, each as itself");
         }
         if (t.element != tex->info().element) {
             return refuse(why, "texture " + n(i) + " is " + tex->info().name + " (" + elementName(tex->info().element) + "); " + k.name +

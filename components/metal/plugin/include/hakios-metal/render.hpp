@@ -143,6 +143,9 @@ struct Linkage {
     uint32_t mrtComponents;   // SP_FS_RENDER_COMPONENTS / RB_RENDER_COMPONENTS: 0xf per colour output written
     uint32_t psizeLoc = 0xff; // VPC_VS_PACK.PSIZELOC: the VS's [[point_size]], linked after the position (0xff: none written)
     uint32_t viewIdLoc = 0xff;   // VPC_CNTL_0.VIEWIDLOC: an FS's [[amplification_id]] input, which the VPC fills (0xff: unread)
+    uint32_t clipCullMask = 0;   // VPC_VS_CLIP_CNTL.CLIP_MASK, PC_VS_OUT_CNTL.CLIP_MASK: the VS's clip and cull distances (Stage::clipMask | cullMask)
+    uint32_t clip0Loc = 0xff;    // VPC_VS_CLIP_CNTL.CLIP_DIST_03_LOC: distances 0-3, linked after the point size (0xff: none)
+    uint32_t clip1Loc = 0xff;    // VPC_VS_CLIP_CNTL.CLIP_DIST_47_LOC: distances 4-7 (0xff: none)
 };
 
 // --- the vertex descriptor (MTLVertexDescriptor), in Metal's own numbers -------------------------------------------------

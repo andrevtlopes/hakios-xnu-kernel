@@ -971,6 +971,26 @@ TEST(compiler_link_refuses_what_the_first_draw_does_not_serve) {
     // the unchanged pair links: every refusal below is the one change
     CHECK(link(vs, fs) != nullptr);
     auto m = copyOf(vs);
+    {
+        // six clip distances (RealityKit's vsShadow, vsMRLighting): the Mesa cross-check adds them after the position
+        // and the point size as turnip does, so the two links agree (the Quest's v12 boot refused "cnt 3 vs Mesa's 2")
+        Stage& s = m->stage;
+        CHECK(s.numOutputs + 2 <= sizeof(s.outputs) / sizeof(s.outputs[0]));
+        s.outputs[s.numOutputs] = s.outputs[0];
+        s.outputs[s.numOutputs].slot = 17;   // VARYING_SLOT_CLIP_DIST0
+        s.outputs[s.numOutputs].regid = (10u << 2);   // r10.x
+        s.outputs[s.numOutputs].half = false;
+        s.outputs[s.numOutputs + 1] = s.outputs[s.numOutputs];
+        s.outputs[s.numOutputs + 1].slot = 18;   // VARYING_SLOT_CLIP_DIST1
+        s.outputs[s.numOutputs + 1].regid = (11u << 2);   // r11.x
+        s.numOutputs += 2;
+        s.clipMask = 0x3f;
+        auto p = link(m, fs);
+        CHECK(p != nullptr);
+        if (p == nullptr) std::fprintf(stderr, "    %s\n", why.c_str());
+        else CHECK_EQ(p->program.link.clipCullMask, 0x3fu);
+    }
+    m = copyOf(vs);
     m->stage.numAttributes = 1;   // attributes link: the vertex descriptor is the draw's to judge
     CHECK(link(m, fs) != nullptr);
     m = copyOf(vs);
@@ -1009,13 +1029,11 @@ TEST(compiler_link_refuses_what_the_first_draw_does_not_serve) {
     m->stage.depthRegid = 0;   // a stage writing depth links: the draw gives its register to the depth test
     CHECK(link(vs, m) != nullptr);
     m = copyOf(fs);
-    m->stage.stencilRefRegid = 4;
-    CHECK(link(vs, m) == nullptr);
-    expectRefusal(why, "the fragment stage tri_flat_fs writes a stencil reference: no stencil attachment is served");
+    m->stage.stencilRefRegid = 4;   // a stencil reference links: the draw gives its register to the stencil test
+    CHECK(link(vs, m) != nullptr);
     m = copyOf(fs);
-    m->stage.sampleMaskRegid = 4;
-    CHECK(link(vs, m) == nullptr);
-    expectRefusal(why, "the fragment stage tri_flat_fs writes a sample mask: no multisampling is served");
+    m->stage.sampleMaskRegid = 4;   // a sample mask links: the draw gives its register to the coverage
+    CHECK(link(vs, m) != nullptr);
     m = copyOf(fs);
     m->stage.fbRead = 1;   // a framebuffer fetch is the draw's to serve now (its slot is checked there): the pipeline links
     CHECK(link(vs, m) != nullptr);

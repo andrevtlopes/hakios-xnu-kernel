@@ -32,6 +32,8 @@ namespace {
 constexpr uint8_t kVaryingSlotPos = 0;
 constexpr uint8_t kVaryingSlotVar0 = 32;
 constexpr uint8_t kVaryingSlotPsiz = 12;   // gl_varying_slot's VARYING_SLOT_PSIZ: a VS's [[point_size]]
+constexpr uint8_t kVaryingSlotClipDist0 = 17;   // VARYING_SLOT_CLIP_DIST0/1: a VS's [[clip_distance]], a vec4 slot each four
+constexpr uint8_t kVaryingSlotClipDist1 = 18;
 constexpr uint8_t kVaryingSlotPntc = 25;   // [[point_coord]] (compiler.cpp lowers it to this input), filled by the VPC
 constexpr uint8_t kVaryingSlotViewIndex = 30;   // an FS's [[amplification_id]] (compiler.cpp lowers it to this input), filled by the VPC
 // the VPC's locations: VPC_VAR_DISABLE's 4 x 32 bits (Linkage::varmask) and VPC_VARYING_INTERP_MODE's / PS_REPL_MODE's 8 x
@@ -192,6 +194,36 @@ bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why) {
             return refuse(why, "the link holds " + std::to_string(kMaxStageOutputs) + " entries and has no room left for the point size");
         }
         for (uint32_t i = 0; i < 4; i++) l.varmask[i] = varyingsOnly[i];
+    }
+    // --- the clip (and cull) distances after them, when the VS writes any (tu6_emit_vpc, tu_pipeline.cc:949-962: "the
+    // case where clip/cull distances aren't read by the FS", which in Metal is every case -- a fragment function has no
+    // [[clip_distance]] input): four to a location run, CLIP_DIST0's components the mask's low four, CLIP_DIST1's the
+    // high four. RealityKit's vsMRLighting writes six.
+    const uint32_t clipCull = (vs.clipMask | vs.cullMask) & 0xffu;
+    if (clipCull != 0) {
+        const char* name = vs.k.name ? vs.k.name : "the vertex stage";
+        const uint32_t words = ((clipCull & 0xfu) ? lastBit(clipCull & 0xfu) : 0) + ((clipCull >> 4) ? lastBit(clipCull >> 4) : 0);
+        if (l.maxLoc + words > kMaxLocations) {
+            return refuse(why, std::string(name) + "'s clip distances take " + std::to_string(words) + " locations past the " + std::to_string(l.maxLoc) +
+                                   " the varyings and the position use: the VPC has " + std::to_string(kMaxLocations));
+        }
+        const uint8_t slots[2] = {kVaryingSlotClipDist0, kVaryingSlotClipDist1};
+        uint32_t* locs[2] = {&l.clip0Loc, &l.clip1Loc};
+        for (uint32_t h = 0; h < 2; h++) {
+            const uint32_t mask = (clipCull >> (4 * h)) & 0xfu;
+            if (mask == 0) continue;
+            const int k = findOutput(vs, slots[h]);
+            if (k < 0 || vs.outputs[k].half) {
+                return refuse(why, std::string(name) + " has clip distances " + std::to_string(4 * h) + "-" + std::to_string(4 * h + 3) +
+                                       (k < 0 ? " in no output register" : " in a half register") + ": not served");
+            }
+            *locs[h] = l.maxLoc;
+            if (!linkAdd(l, slots[h], vs.outputs[k].regid, uint8_t(mask), uint8_t(l.maxLoc))) {
+                return refuse(why, "the link holds " + std::to_string(kMaxStageOutputs) + " entries and has no room left for the clip distances");
+            }
+        }
+        for (uint32_t i = 0; i < 4; i++) l.varmask[i] = varyingsOnly[i];
+        l.clipCullMask = clipCull;
     }
     // --- the colour outputs: 0xf per target written (SP_FS_RENDER_COMPONENTS / RB_RENDER_COMPONENTS, tu_shader.cc:1877-1891)
     for (uint32_t i = 0; i < fs.numColorOutputs && i < kMaxColorOutputs; i++) {

@@ -765,6 +765,39 @@ TEST(a_cube_is_six_faces_under_the_cube_type) {
     CHECK(has(why, "square faces, 6 of them"));
 }
 
+// A cube a kernel writes (RealityKit's environment maps: 64 x 64 R16Float, read and written): stored as the 2D array of
+// its faces, TYPE 2D, DEPTH 6 and ARRAY_PITCH one face; a cube array the same, six faces a cube
+TEST(a_cube_a_kernel_writes_is_stored_as_its_faces) {
+    using namespace a6xx;
+    Rig r;
+    TextureDesc d;
+    d.type = TextureType::kCube;
+    d.format = PixelFormat::kR16Float;
+    d.width = d.height = 64;
+    d.depth = 6;
+    d.usage = kTextureUsageRead | kTextureUsageWrite;
+    std::string why;
+    auto t = Texture::make(r.gpu, d, &why);
+    CHECK(t != nullptr);
+    if (t == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    const TexConst c = t->storageDescriptor();
+    CHECK_EQ((c.dword[2] & A6XX_TEX_CONST_2_TYPE__MASK) >> A6XX_TEX_CONST_2_TYPE__SHIFT, uint32_t(A6XX_TEX_2D));
+    CHECK_EQ((c.dword[5] & A6XX_TEX_CONST_5_DEPTH__MASK) >> A6XX_TEX_CONST_5_DEPTH__SHIFT, 6u);
+    CHECK_EQ(c.dword[3] & A6XX_TEX_CONST_3_ARRAY_PITCH__MASK, A6XX_TEX_CONST_3_ARRAY_PITCH(uint32_t(t->sliceBytes())));
+    d.type = TextureType::kCubeArray;
+    d.depth = 12;
+    auto two = Texture::make(r.gpu, d, &why);
+    CHECK(two != nullptr);
+    if (two != nullptr) {
+        const TexConst a = two->storageDescriptor();
+        CHECK_EQ((a.dword[2] & A6XX_TEX_CONST_2_TYPE__MASK) >> A6XX_TEX_CONST_2_TYPE__SHIFT, uint32_t(A6XX_TEX_2D));
+        CHECK_EQ((a.dword[5] & A6XX_TEX_CONST_5_DEPTH__MASK) >> A6XX_TEX_CONST_5_DEPTH__SHIFT, 12u);
+    }
+}
+
 // A multisample texture is the memory of a texture SAMPLES times as wide (fdl6_layout's cpp times the count), its
 // logical size the pixels: the single-sample texture of the same size is the control, a quarter of the pitch.
 TEST(a_multisample_texture_is_its_samples_side_by_side) {
@@ -1413,4 +1446,20 @@ TEST(a_stencil_view_reads_the_s8_plane) {
     z.format = PixelFormat::kDepth32Float;
     auto depthOnly = Texture::make(r.gpu, z, &why);
     CHECK(depthOnly != nullptr && Texture::view(depthOnly, PixelFormat::kX32Stencil8, TextureType::k2D, 0, 1, 0, 1, &why) == nullptr);
+}
+
+TEST(texture_2d_is_sampled_as_a_one_layer_array_but_not_stored_as_one) {
+    // wakeboardd's composite_N_layers_frag_func samples each layer through texture2d_array, a layer that is not stereo
+    // being a plain 2D texture: the 2D descriptor (DEPTH 1) serves, its layer clamped to 0. A store keeps its view's shape.
+    Rig r;
+    auto t = make(r, PixelFormat::kRGBA8Unorm, 16, 16);
+    const KernelTexture sampled2d{kTexSampled, kTexDim2D, 0, kElemFloat, 0, 1, 0, 0, 0};
+    KernelTexture sampledArray = sampled2d;
+    sampledArray.isArray = 1;
+    KernelTexture imageArray = sampledArray;
+    imageArray.kind = kTexImage;
+    CHECK(t->isShaped(sampled2d));
+    CHECK(t->isShaped(sampledArray));
+    CHECK(!t->isShaped(imageArray));
+    CHECK_EQ((t->sampledDescriptor().dword[5] & a6xx::A6XX_TEX_CONST_5_DEPTH__MASK) >> a6xx::A6XX_TEX_CONST_5_DEPTH__SHIFT, 1u);
 }

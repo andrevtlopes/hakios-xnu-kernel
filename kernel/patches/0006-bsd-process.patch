@@ -1349,7 +1349,32 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
  
  	KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
  	    proc_getpid(p), reason_namespace,
-@@ -1647,6 +1662,17 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+@@ -1580,6 +1595,24 @@ int
+ abort_with_payload(struct proc *cur_proc, struct abort_with_payload_args *args,
+     __unused void *retval)
+ {
++#if defined(__arm64__)
++	/*
++	 * libc's abort() ends here (abort_with_payload(OS_REASON_SIGNAL, SIGABRT)) as often as in __pthread_kill,
++	 * where kern_sig.c records it: no crash reporter here, so this is recorded too, with its reason if it has one.
++	 */
++	{
++		extern void user_abort_trace(void);
++		char reason[128];
++		size_t done = 0;
++
++		if (args->reason_string != USER_ADDR_NULL &&
++		    copyinstr(args->reason_string, reason, sizeof(reason), &done) == 0) {
++			printf("userabort: %s[%d] abort_with_payload namespace %u code 0x%llx: %s\n", proc_best_name(cur_proc),
++			    proc_getpid(cur_proc), args->reason_namespace, (unsigned long long)args->reason_code, reason);
++		}
++		user_abort_trace();
++	}
++#endif
+ 	abort_with_payload_internal(cur_proc, args->reason_namespace,
+ 	    args->reason_code, args->payload, args->payload_size,
+ 	    args->reason_string, args->reason_flags, 0);
+@@ -1647,6 +1680,17 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
  	int error = 0;
  	bool proc_exiting = false;
  
@@ -1471,6 +1496,28 @@ diff --git a/bsd/kern/kern_priv.c b/bsd/kern/kern_priv.c
  	/*
  	 * We first evaluate policies that may deny the granting of
  	 * privilege unilaterally.
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3922,6 +3922,18 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 
+ 		void* osent = csblob_os_entitlements_get(blob);
+ 		if (!osent) {
++			/*
++			 * No AMFI here makes the OSEntitlements object the XML is taken from, so a program reading its own
++			 * entitlements as XML got nothing: the XML the signature carries is handed over instead (as
++			 * CS_OPS_DER_ENTITLEMENTS_BLOB below hands over the signature's DER). Polaris aborts its clients
++			 * (backboardd's passthrough) on an empty answer.
++			 */
++			const CS_GenericBlob *signed_xml = csblob_find_blob(blob, CSSLOT_ENTITLEMENTS,
++			    CSMAGIC_EMBEDDED_ENTITLEMENTS);
++
++			if (signed_xml != NULL) {
++				error = csops_copy_token(signed_xml, (size_t)ntohl(signed_xml->length), usize, uaddr);
++			}
+ 			goto out;
+ 		}
+ 		CS_GenericBlob* xmlblob = NULL;
 diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 --- a/bsd/kern/kern_sig.c
 +++ b/bsd/kern/kern_sig.c

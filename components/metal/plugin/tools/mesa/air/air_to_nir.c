@@ -1105,6 +1105,9 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
        */
       return air_error(c, "instruction: a load of bytes out of an argument buffer"), NULL;
    }
+   case AIR_PTR_TEXTURE_ARRAY:
+      /* AIR_OP_LOAD answers the load of an element before it gets here */
+      return air_error(c, "instruction: a load of bytes out of an array of textures"), NULL;
    case AIR_PTR_SLOT:
       /* AIR_OP_LOAD answers a whole load of a slot before it gets here, so
        * this is one that could not be answered: through a CHOSEN pointer, one
@@ -3199,6 +3202,36 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       bool sample = md_key(node, "air.sample") >= 0;
       bool read = md_key(node, "air.read") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
+      /* An array of textures, `array<texture2d_array<float, sample>, 1>`
+       * (wakeboardd's composite_N_layers fragment functions): the parameter is
+       * a plain pointer to N handles, and element i is bound at index + i.
+       * Each element is a resource of its own; the loads that pick one are
+       * resolved in AIR_OP_LOAD.
+       */
+      const char *tn = md_key_str(node, "air.arg_type_name");
+      if (tn && strncmp(tn, "array<", 6) == 0) {
+         const char *comma = strrchr(tn, ',');
+         unsigned long n = comma ? strtoul(comma + 1, NULL, 10) : 0;
+         if (n == 0 || n > 128)
+            return air_error(c, "interface: an array of textures whose size is not read from \"%s\"", tn);
+         struct air_resource *first = NULL;
+         for (unsigned i = 0; i < n; i++) {
+            struct air_resource *r = add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE,
+                                                  (unsigned)index + i, 0, sample || read, write, param, node);
+            if (!r)
+               return false;
+            if (!first)
+               first = r;
+         }
+         struct air_ptr p = {
+            .class = AIR_PTR_TEXTURE_ARRAY,
+            .binding = index,
+            .is_image = write,
+            .count = (unsigned)n,
+         };
+         c->params[param] = air_val_ptr(c, p);
+         return note_computed_location(c, node, param, first);
+      }
       /* A texture the shader writes is an image to Gallium, with its own
        * binding space; one it only samples or reads is a sampler view.
        */
@@ -3415,8 +3448,15 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
        * declares float4, half4 and float and nothing else, so the refusal is a guard on
        * a case not yet seen rather than a gap with modules behind it.
        */
+      /* An integer target (fsMXITreatments' `uint`) is read as uint32, the attachment's
+       * integer as it is stored: a fetch typed so reads an integer format raw, and the
+       * lowering (src/compiler.cpp lowerFbRead) carries this type into the texel fetch
+       * it makes. Signedness does not change the bits read or their narrowing below.
+       */
       unsigned bits = air_nir_bit_size(c, t);
-      if (!air_type_is_float(air_type_scalar(t)) || (bits != 16 && bits != 32)) {
+      const bool int_rt = air_type_scalar(t)->kind == AIR_TYPE_INT;
+      if ((!air_type_is_float(air_type_scalar(t)) && !int_rt) ||
+          (int_rt ? (bits != 8 && bits != 16 && bits != 32) : (bits != 16 && bits != 32))) {
          const char *tn = md_key_str(node, "air.arg_type_name");
          return air_error(c, "interface: an air.render_target input of type %s",
                           tn ? tn : "?");
@@ -3435,12 +3475,14 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
          .fb_fetch_output_coherent = true,
       };
       nir_def *fetched = nir_load_output(&c->b, 4, 32, nir_imm_int(&c->b, 0),
-                                         .dest_type = nir_type_float32,
+                                         .dest_type = int_rt ? nir_type_uint32 : nir_type_float32,
                                          .io_semantics = sem);
       unsigned want = air_nir_components(t);
       if (want < 4)
          fetched = nir_trim_vector(&c->b, fetched, want);
-      if (bits == 16)
+      if (int_rt && bits != 32)
+         fetched = nir_u2uN(&c->b, fetched, bits);
+      else if (bits == 16)
          fetched = nir_f2f16(&c->b, fetched);
 
       /* nir_shader_gather_info does not run on this path -- ir3 calls it only for a
@@ -3625,7 +3667,37 @@ translate_output(struct air_ctx *c, const struct air_md *node, unsigned field,
     * that is written to nothing is a shader that draws without the clipping it
     * asked for, and nothing in this tree can check a vertex clip distance
     * numerically.
+    * (That was so until the declaration below and store_clip_distances: a clip
+    * distance, scalar or array, is now the compact float[N] it is in NIR, and
+    * every element is stored. Another aggregate is still refused after it.)
     */
+   /* Clip distances (RealityKit's MR lighting writes six, as float[6] -- vsMRLighting,
+    * vsMRLightVirtualSUMesh in backboardd; VectorKit's raised fills one and two): NIR's form
+    * is one compact float[N] at CLIP_DIST0, which ir3 reads (its clip_mask is
+    * MASK(clip_distance_array_size), CLIP_DIST1 the second vec4 past four), a scalar as
+    * float[1]; the draw links them and turns the planes on (render::link, encodeDraw). As
+    * components/metal/tools/mesa/air has it. */
+   if (location == VARYING_SLOT_CLIP_DIST0 &&
+       (air_type_is_float(t) ||
+        (t->kind == AIR_TYPE_ARRAY && t->count >= 1 && t->count <= 8 && t->elem &&
+         air_type_is_float(t->elem) && t->elem->kind != AIR_TYPE_VECTOR))) {
+      unsigned n = t->kind == AIR_TYPE_ARRAY ? (unsigned)t->count : 1;
+      nir_variable *var = nir_variable_create(c->nir, nir_var_shader_out,
+                                              glsl_array_type(glsl_float_type(), n, 0),
+                                              name ? name : "clip_distance");
+      var->data.location = VARYING_SLOT_CLIP_DIST0;
+      var->data.compact = true;
+      /* (more than four take CLIP_DIST1 too, a vec4 slot each: ir3 sizes its outputs by
+       * num_outputs and asserted on the fifth) */
+      var->data.driver_location = c->nir->num_outputs;
+      c->nir->num_outputs += DIV_ROUND_UP(n, 4);
+      c->nir->info.clip_distance_array_size = n;
+      c->outputs[field].location = location;
+      c->outputs[field].var = var;
+      c->outputs[field].clip_array = t->kind == AIR_TYPE_ARRAY ? n : 0;
+      return true;
+   }
+
    if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_STRUCT) {
       const char *tn = md_key_str(node, "air.arg_type_name");
       if (t->kind == AIR_TYPE_ARRAY)
@@ -4918,6 +4990,24 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          air_set(c, &in->base, sp->val);
          return true;
       }
+      /* An element of an array of textures: a constant offset names it, and
+       * it is the texture bound at the array's index + element. */
+      if (p->ptr.class == AIR_PTR_TEXTURE_ARRAY) {
+         nir_def *o = p->ptr.offset;
+         if (o && !nir_src_is_const(nir_src_for_ssa(o)))
+            return air_error(c, "instruction: an element of an array of textures chosen at run time");
+         uint64_t byte = o ? nir_src_as_uint(nir_src_for_ssa(o)) : 0;
+         if (!in->base.type || in->base.type->kind != AIR_TYPE_POINTER || byte % 8 != 0 || byte / 8 >= p->ptr.count)
+            return air_error(c, "instruction: a load from an array of %u textures at byte %u that is not one of its elements",
+                             p->ptr.count, (unsigned)byte);
+         struct air_ptr t = {
+            .class = AIR_PTR_TEXTURE,
+            .binding = p->ptr.binding + (unsigned)(byte / 8),
+            .is_image = p->ptr.is_image,
+         };
+         air_set(c, &in->base, air_val_ptr(c, t));
+         return true;
+      }
       /* An argument buffer resolves before it loads: the byte offset names a
        * member and the member's descriptor names a binding, so this load
        * becomes a pointer and not an instruction.
@@ -5073,6 +5163,23 @@ nir_block_of(struct air_ctx *c, const struct air_block *b)
    return n;
 }
 
+/* A vertex shader's clip distances into their compact float[N], an element a store (an element
+ * left undef is written as 0, inside the clip volume, rather than left to whatever was there). */
+static void
+store_clip_distances(struct air_ctx *c, nir_variable *var, unsigned n, const struct air_val *v)
+{
+   nir_deref_instr *arr = nir_build_deref_var(&c->b, var);
+   for (unsigned k = 0; k < MAX2(n, 1); k++) {
+      const struct air_val *e = n ? (v->kind == AIR_VAL_AGG && k < v->num_elems ? v->elems[k] : NULL)
+                                  : v;
+      nir_def *d = e && e->kind == AIR_VAL_SSA ? nir_channel(&c->b, e->def, 0) : NULL;
+      if (d && d->bit_size != 32)
+         d = nir_f2f32(&c->b, d);
+      nir_store_deref(&c->b, nir_build_deref_array_imm(&c->b, arr, k),
+                      d ? d : nir_imm_float(&c->b, 0.0f), 1);
+   }
+}
+
 static bool
 emit_return(struct air_ctx *c, const struct air_inst *in)
 {
@@ -5126,6 +5233,10 @@ emit_return(struct air_ctx *c, const struct air_inst *in)
       for (unsigned i = 0; i < v->num_elems; i++) {
          if (!c->outputs[i].var)
             return air_error(c, "interface: field %u of the result has no output", i);
+         if (c->outputs[i].location == VARYING_SLOT_CLIP_DIST0 && v->elems[i]) {
+            store_clip_distances(c, c->outputs[i].var, c->outputs[i].clip_array, v->elems[i]);
+            continue;
+         }
          /* A POSITION left undefined: Metal's own specialiser makes such a vertex
           * function of VFX's custom_mesh_vert for a mesh with no positions
           * (has_vertex_position false) -- the 11 696 bytes it hands the driver

@@ -480,6 +480,11 @@ struct hakios_metal_render_pass {
 	 * attachment's STORE_ACTION says whether its samples are kept besides (Store 1) or not (DontCare 0) */
 	hakios_metal_texture *resolve[8];
 	unsigned resolve_level[8];
+	/* 1 when DEPTH is there only to carry the stencil: a pass whose stencil attachment has no depth attachment beside it
+	 * (a Stencil8 texture is a Depth32Float_Stencil8 here, and the core binds the two planes together). Its depth plane
+	 * is then neither tested nor written, whatever the depth/stencil state says -- Metal tests no depth in a pass that
+	 * has none */
+	int depth_hidden;
 };
 
 /* One draw: PROGRAM over VERTEX_COUNT vertices from VERTEX_START, PRIMITIVE an MTLPrimitiveType (Point 0, Line 1,

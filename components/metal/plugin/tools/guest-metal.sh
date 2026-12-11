@@ -25,6 +25,15 @@ MK
 	}
 	read -ra MESA_FLAGS <<< "-DHAKIOS_METAL_MESA $(print HAKIOS_METAL_IOS_MESA_CXXFLAGS)"
 	read -ra MESA_LIBS <<< "$(print HAKIOS_METAL_IOS_MESA_LIBS)"
+	# the compiled-stage cache's key (src/compiler.cpp: kCacheBuild), as the Makefile's iOS build makes it: what the
+	# compiler is made of -- its source, the driver's headers, the Mesa archives linked in -- and not when it was built.
+	# Without it the key was __DATE__ __TIME__, so every rebuild of the plug-in started a new generation and a seed of
+	# compiled stages in the image (build-metal.py) was dead on the next build, whatever had changed
+	archives=()
+	for a in "${MESA_LIBS[@]}"; do case $a in *.a) [ -f "$a" ] && archives+=("$a") ;; esac; done
+	cache_build=$(cat src/compiler.cpp include/hakios-metal/*.hpp ${archives[@]+"${archives[@]}"} | shasum -a 256 | cut -c1-24)
+	MESA_FLAGS+=("-DHAKIOS_METAL_CACHE_BUILD=\"$cache_build\"")
+	echo "guest-metal.sh: the stage cache's key is $cache_build (${#archives[@]} Mesa archives in it)" >&2
 fi
 CORE="src/pm4.cpp src/gpu.cpp src/command.cpp src/compute.cpp src/texture.cpp src/render.cpp src/link.cpp src/compiler.cpp
       src/metallib.cpp src/c_api.cpp src/fake_gpu.cpp src/iokit_transport.cpp src/virtgpu_transport.cpp"

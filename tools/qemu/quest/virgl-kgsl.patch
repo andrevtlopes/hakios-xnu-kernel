@@ -129,10 +129,10 @@ index 3eb33e9..303661c 100644
  
 diff --git a/src/drm/kgsl/kgsl_renderer.c b/src/drm/kgsl/kgsl_renderer.c
 new file mode 100644
-index 0000000..a72c230
+index 0000000..aa23121
 --- /dev/null
 +++ b/src/drm/kgsl/kgsl_renderer.c
-@@ -0,0 +1,1209 @@
+@@ -0,0 +1,1233 @@
 +/*
 + * Copyright 2026 HakiOS
 + * SPDX-License-Identifier: MIT
@@ -149,7 +149,8 @@ index 0000000..a72c230
 + *    virtual buffer object (KGSL_MEMFLAGS_VBO) as that range, and a buffer is bound into it at
 + *    iova - va_start (IOCTL_KGSL_GPUMEM_BIND_RANGES). kgsl puts a process's first VBO at the same place
 + *    every time, and the capset's va_start is where the probe found it; a context whose window lands
-+ *    elsewhere (a second context alive at the same time, in the same process) is refused.
++ *    elsewhere would put the guest's buffers at other addresses, so every context binds into the first
++ *    one's window (kgsl keeps objects per process), and the guest gives each of its clients a part of it.
 + *
 + *  - Memory. Every buffer is a dma-buf from /dev/dma_heap/system imported into kgsl (GPUOBJ_IMPORT), so
 + *    that a blob can be handed to the VMM or a vtest client as a dma-buf fd and mapped there. The import
@@ -219,6 +220,12 @@ index 0000000..a72c230
 +   uint32_t chip_id, gmem_size, highest_bank_bit, ubwc_swizzle, macrotile_mode, raytracing;
 +   uint64_t gmem_base, uche_trap_base;
 +} kgsl;
++
++/* the GPU address window all contexts bind into (kgsl_renderer_create), and how many contexts have it */
++static struct {
++   uint32_t id;
++   unsigned refs;
++} window;
 +
 +static const unsigned nr_timelines = 1; /* one priority: kgsl's default */
 +
@@ -664,7 +671,11 @@ index 0000000..a72c230
 +   }
 +   _mesa_hash_table_destroy(kctx->queues, NULL);
 +
-+   /* the objects are unbound and freed here; the window goes with the fd */
++   /* the objects are unbound and freed here */
++   /* (the last context frees the window: another kgsl file descriptor of this process would keep it alive, and the
++    * next context's window would then land elsewhere) */
++   if (--window.refs == 0)
++      gpuobj_free(dctx->fd, window.id);
 +   drm_context_deinit(dctx);
 +
 +   if (kctx->heap_fd >= 0)
@@ -1297,21 +1308,31 @@ index 0000000..a72c230
 +      return NULL;
 +   }
 +
-+   if (window_new(fd, kgsl.va_size, &kctx->window_id, &window_at)) {
-+      drm_err("no GPU address window");
-+      goto fail;
++   /* One window for every context: kgsl keeps objects and addresses per process, not per file descriptor, so a
++    * second window would land elsewhere in this process's address space, where the guest's addresses are not. The
++    * contexts share the first one; the guest keeps their buffers apart (each client of its driver is given its own
++    * part of va_start..va_size). It is freed with the last context. */
++   if (window.refs == 0) {
++      if (window_new(fd, kgsl.va_size, &window.id, &window_at)) {
++         drm_err("no GPU address window");
++         goto fail;
++      }
++      if (window_at != kgsl.va_start) {
++         /* the guest's addresses would not be where it put them */
++         drm_err("the window is at 0x%" PRIx64 ", not at 0x%" PRIx64, window_at, kgsl.va_start);
++         gpuobj_free(fd, window.id);
++         goto fail;
++      }
++   } else {
++      window_at = kgsl.va_start;
 +   }
-+   if (window_at != kgsl.va_start) {
-+      /* the guest's addresses would not be where it put them */
-+      drm_err("the window is at 0x%" PRIx64 ", not at 0x%" PRIx64 ": one kgsl context at a time",
-+              window_at, kgsl.va_start);
-+      goto fail;
-+   }
++   kctx->window_id = window.id;
++   window.refs++;
 +
 +   kctx->heap_fd = open(KGSL_HEAP, O_RDONLY | O_CLOEXEC);
 +   if (kctx->heap_fd < 0) {
 +      drm_err("%s: %s", KGSL_HEAP, strerror(errno));
-+      goto fail;
++      goto fail_window;
 +   }
 +
 +   if (!drm_context_init(&kctx->base, fd, ccmd_dispatch, ARRAY_SIZE(ccmd_dispatch)))
@@ -1337,6 +1358,9 @@ index 0000000..a72c230
 +
 +fail_heap:
 +   close(kctx->heap_fd);
++fail_window:
++   if (--window.refs == 0)
++      gpuobj_free(fd, window.id);
 +fail:
 +   free(kctx);
 +   close(fd);

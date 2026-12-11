@@ -347,8 +347,15 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
         p.fs.k.numUbos = 1;   // an indexed constant buffer: served through a UBO descriptor, refused here for want of the buffer
         refused(r, p, pass, d, "hand_fs: no buffer bound at index 0 (a constant buffer it indexes)");
         p = handProgram();
-        p.fs.k.numUboRanges = 1;   // a pushed range, served -- but nothing is bound at its block
-        refused(r, p, pass, d, "hand_fs: no buffer bound at index 0 (its constant buffer)");
+        p.fs.k.numUboRanges = 1;   // a pushed range with nothing bound at its block: drawn, the range zeros
+        p.fs.k.uboRanges[0].sizeDwords = 4;
+        p.fs.k.uboRanges[0].offsetVec4 = 0;
+        if (p.fs.k.constlen < 1) p.fs.k.constlen = 1;
+        {
+            Encoded e(r, p, pass, d);
+            CHECK(e.ok);
+            if (!e.ok) std::printf("       %s\n", e.error.c_str());
+        }
         p = handProgram();
         p.fs.k.textures[0].kind = kTexSampled;   // ...and numTextureSlots left at 0
         refused(r, p, pass, d, "hand_fs samples texture 0 past its numTextureSlots of 0: the stage's tables disagree");
@@ -451,11 +458,71 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
             if (at != size_t(-1)) CHECK_EQ(e.stream.words()[at + 1] & 0x3fu, uint32_t(DI_PT_POINTLIST));
         }
         p = handProgram();
-        p.vs.clipMask = 1;
-        refused(r, p, pass, d, "hand_vs writes clip or cull distances: not served");
+        // six clip distances (RealityKit's vsMRLighting): CLIP_DIST0's four and CLIP_DIST1's two linked after the position,
+        // a location run each, and the planes on in the VPC, the PC and GRAS (tu6_emit_vpc)
+        p.vs.clipMask = 0x3f;
+        p.vs.outputs[p.vs.numOutputs++] = StageOutput{17, uint8_t(regid(1, 0)), 0, 0};   // VARYING_SLOT_CLIP_DIST0: r1.xyzw
+        p.vs.outputs[p.vs.numOutputs++] = StageOutput{18, uint8_t(regid(2, 0)), 0, 0};   // VARYING_SLOT_CLIP_DIST1: r2.xy
+        p.vs.k.maxReg = 2;
+        {
+            using namespace a6xx;
+            Linkage l{};
+            std::string lwhy;
+            CHECK(render::link(p.vs, p.fs, &l, &lwhy));
+            CHECK_EQ(l.clipCullMask, 0x3fu);
+            CHECK_EQ(l.clip0Loc, l.positionLoc + 4);
+            CHECK_EQ(l.clip1Loc, l.positionLoc + 8);
+            CHECK_EQ(l.maxLoc, l.positionLoc + 10);
+            Encoded e(r, p, pass, d);
+            CHECK(e.ok);
+            if (!e.ok) std::printf("       %s\n", e.error.c_str());
+            const uint32_t clip = vpcVsClipCntl(0x3f, l.clip0Loc, l.clip1Loc);
+            CHECK_EQ(e.reg(REG_A6XX_VPC_VS_CLIP_CNTL), clip);
+            CHECK_EQ(e.reg(REG_A6XX_VPC_VS_CLIP_CNTL_V2), clip);
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_VS_CL_CNTL), grasVsClCntl(0x3f, 0));
+            CHECK_EQ((e.reg(REG_A6XX_PC_VS_OUT_CNTL) & A6XX_PC_VS_OUT_CNTL_CLIP_MASK__MASK) >> A6XX_PC_VS_OUT_CNTL_CLIP_MASK__SHIFT, 0x3fu);
+            CHECK_EQ(e.reg(REG_A6XX_SP_VS_PRIMITIVE_CNTL) & 0x3fu, 3u);   // OUT: the position and the two clip runs
+        }
+        // a clip distance the stage has no register for: refused by name, not drawn unclipped
+        p.vs.numOutputs--;
+        refused(r, p, pass, d, "hand_vs has clip distances 4-7 in no output register: not served");
+        p = handProgram();
+        // none: the registers as they were, every location 0xff
+        {
+            using namespace a6xx;
+            Encoded e(r, p, pass, d);
+            CHECK(e.ok);
+            CHECK_EQ(e.reg(REG_A6XX_VPC_VS_CLIP_CNTL), vpcVsClipCntl(0));
+            CHECK_EQ(e.reg(REG_A6XX_GRAS_VS_CL_CNTL), 0u);
+        }
         p = handProgram();
         p.vs.writesLayer = 1;
-        refused(r, p, pass, d, "hand_vs writes a layer or viewport index: not served");
+        p.vs.writesViewport = 1;
+        // a layer and a viewport index into a pass of one layer and one viewport: dropped, the draw drawn (CoreAnimation's
+        // vertexShaderClearAll), and no layer routed by the VS
+        {
+            Encoded e(r, p, pass, d);
+            CHECK(e.ok);
+            if (!e.ok) std::printf("       %s\n", e.error.c_str());
+            CHECK_EQ(e.reg(a6xx::REG_A6XX_GRAS_VS_LAYER_CNTL), 0u);
+        }
+        // into a layered pass: refused, as the layer would have to be routed by the VS's output
+        {
+            TextureDesc ad;
+            ad.type = TextureType::k2DArray;
+            ad.width = 64;
+            ad.height = 64;
+            ad.depth = 2;
+            ad.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+            std::string awhy;
+            auto arr = Texture::make(*r.gpu, ad, &awhy);
+            CHECK(arr != nullptr);
+            RenderPass layered;
+            layered.color0 = arr.get();
+            layered.layers = 2;
+            refused(r, p, layered, d, "hand_vs writes a layer index in a pass of 2 layers: a layer chosen by the vertex stage is not served "
+                                      "(one by an amplified draw's view is)");
+        }
         p = handProgram();
         p.vs.positionRegid = a6xx::kRegidNone;
         refused(r, p, pass, d, "hand_vs writes no position: nothing to rasterize");   // render::link's sentence
@@ -512,12 +579,65 @@ TEST(render_refuses_what_the_first_draw_does_not_serve_by_name) {
                 CHECK_EQ(ez.reg(REG_A6XX_GRAS_SU_DEPTH_PLANE_CNTL), A6XX_GRAS_SU_DEPTH_PLANE_CNTL_Z_MODE(A6XX_LATE_Z));
             }
         }
+        // a stage writing a stencil reference is drawn: with no stencil attachment it goes nowhere, and with one it is
+        // the reference the stencil test takes, after the stage (LATE_Z)
+        p = handProgram();
+        p.fs.stencilRefRegid = regid(2, 0);
+        p.fs.writesStencilref = 1;
+        {
+            using namespace a6xx;
+            Encoded e(r, p, pass, d);
+            CHECK(e.ok);
+            CHECK_EQ((e.reg(REG_A6XX_SP_FS_OUTPUT_CNTL0) & A6XX_SP_FS_OUTPUT_CNTL0_STENCILREF_REGID__MASK) >> A6XX_SP_FS_OUTPUT_CNTL0_STENCILREF_REGID__SHIFT,
+                     uint32_t(kRegidNone));
+            CHECK_EQ(e.reg(REG_A6XX_RB_FS_OUTPUT_CNTL0) & A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_STENCILREF, 0u);
+            TextureDesc sd;
+            sd.format = PixelFormat::kDepth32FloatStencil8;
+            sd.width = 64;
+            sd.height = 64;
+            sd.usage = kTextureUsageRenderTarget;
+            std::string swhy;
+            auto ds = Texture::make(*r.gpu, sd, &swhy);
+            CHECK(ds != nullptr);
+            if (ds != nullptr) {
+                RenderPass sp = pass;
+                sp.depth = sp.stencil = ds.get();
+                Encoded es(r, p, sp, d);
+                CHECK(es.ok);
+                if (!es.ok) std::fprintf(stderr, "    %s\n", es.error.c_str());
+                CHECK_EQ((es.reg(REG_A6XX_SP_FS_OUTPUT_CNTL0) & A6XX_SP_FS_OUTPUT_CNTL0_STENCILREF_REGID__MASK) >> A6XX_SP_FS_OUTPUT_CNTL0_STENCILREF_REGID__SHIFT,
+                         uint32_t(regid(2, 0)));
+                CHECK(es.reg(REG_A6XX_RB_FS_OUTPUT_CNTL0) & A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_STENCILREF);
+                CHECK_EQ(es.reg(REG_A6XX_GRAS_SU_DEPTH_PLANE_CNTL), A6XX_GRAS_SU_DEPTH_PLANE_CNTL_Z_MODE(A6XX_LATE_Z));
+            }
+        }
         p = handProgram();
         p.fs.writesStencilref = 1;
-        refused(r, p, pass, d, "hand_fs writes a stencil reference: no stencil attachment is served");
+        refused(r, p, pass, d, "hand_fs writes a stencil reference from no register: not served");
         p = handProgram();
-        p.fs.sampleMaskRegid = regid(1, 0);
-        refused(r, p, pass, d, "hand_fs writes a sample mask: no multisampling is served");
+        p.fs.sampleMaskRegid = regid(1, 0);   // served: the register in SP_FS_OUTPUT_CNTL0, FRAG_WRITES_SAMPMASK, late Z
+        p.fs.writesSmask = 1;
+        {
+            using namespace a6xx;
+            Encoded sm(r, p, pass, d);
+            CHECK(sm.ok);
+            CHECK_EQ((sm.reg(REG_A6XX_SP_FS_OUTPUT_CNTL0) & A6XX_SP_FS_OUTPUT_CNTL0_SAMPMASK_REGID__MASK) >> A6XX_SP_FS_OUTPUT_CNTL0_SAMPMASK_REGID__SHIFT,
+                     uint32_t(regid(1, 0)));
+            CHECK(sm.reg(REG_A6XX_RB_FS_OUTPUT_CNTL0) & A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_SAMPMASK);
+            CHECK(!(sm.reg(REG_A6XX_RB_FS_OUTPUT_CNTL0) & A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_Z));
+        }
+        p = handProgram();
+        p.fs.writesSmask = 1;
+        refused(r, p, pass, d, "hand_fs writes a sample mask from no register: not served");
+        {
+            // and with nothing written the registers hold none (turnip's regid(63, 0), no flag)
+            using namespace a6xx;
+            Encoded none(r, handProgram(), pass, d);
+            CHECK(none.ok);
+            CHECK_EQ((none.reg(REG_A6XX_SP_FS_OUTPUT_CNTL0) & A6XX_SP_FS_OUTPUT_CNTL0_SAMPMASK_REGID__MASK) >> A6XX_SP_FS_OUTPUT_CNTL0_SAMPMASK_REGID__SHIFT,
+                     uint32_t(kRegidNone));
+            CHECK(!(none.reg(REG_A6XX_RB_FS_OUTPUT_CNTL0) & A6XX_RB_FS_OUTPUT_CNTL0_FRAG_WRITES_SAMPMASK));
+        }
         p = handProgram();
         p.fs.sampleMaskInRegid = regid(1, 0);
         refused(r, p, pass, d, "hand_fs reads the sample mask: not served");
@@ -2123,8 +2243,12 @@ TEST(a_draw_refuses_a_constant_range_it_cannot_serve_by_name) {
         expectRefusal(e.error, want);
         CHECK_EQ(e.stream.size(), size_t(0));
     };
-    // nothing bound at the range's block
-    refusedWith(p, Bindings{}, "tri_cflat_fs_air: no buffer bound at index 0 (its constant buffer)");
+    // nothing bound at the range's block: not refused, the range pushed as zeros (Metal leaves the read undefined)
+    {
+        Encoded e(r, p, pass, wholeDraw(), render::Options{}, Bindings{}, Bindings{});
+        CHECK(e.ok);
+        if (!e.ok) std::printf("       %s\n", e.error.c_str());
+    }
     // a binding at an offset that is not a word
     Bindings odd;
     odd.buffers = {Binding{colour.get(), 2}};
@@ -4185,7 +4309,7 @@ TEST(a_texture_over_an_iosurface_refuses_what_the_gpu_cannot_take) {
     refusedWith(6, d, "IOSurface 6's pixel format 1279340600 is not BGRA8Unorm's");
     TextureDesc z = d;
     z.format = PixelFormat::kDepth32Float;
-    refusedWith(5, z, "a depth texture is tiled, a surface's rows are linear");
+    refusedWith(5, z, "its tiled plane is 16384 bytes, laid from the start of a single-plane surface that holds them");   // (a depth plane over a surface too small for it)
     // a refused wrap leaves no buffer open (the surface's own was closed again)
     CHECK_EQ(r.fake->liveBuffers(), 0u);
 }
@@ -7795,4 +7919,39 @@ TEST(an_fs_reading_its_view_gets_viewidloc_and_multiview) {
     Encoded e(r, colorProgram(), pass, wholeDraw(), o);
     CHECK(e.ok);
     CHECK_EQ((e.reg(REG_A6XX_VPC_CNTL_0) & A6XX_VPC_CNTL_0_VIEWIDLOC__MASK) >> A6XX_VPC_CNTL_0_VIEWIDLOC__SHIFT, kLocNone);
+}
+
+// A depth texture over an IOSurface: the tiled plane laid over the surface's memory from its start, as over a buffer of
+// its own (a CompositorServices layer's depth, shared between wakeboardd and the app that draws it). The same surface
+// wrapped twice is the same memory; a surface too small for the plane is refused by name.
+TEST(a_depth_texture_over_an_iosurface_lays_its_tiled_plane_over_the_surface) {
+    Rig r;
+    TextureDesc d;
+    d.format = PixelFormat::kDepth32Float;
+    d.width = 64;
+    d.height = 40;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    const FormatInfo* info = nullptr;
+    uint64_t pitch = 0, bytes = 0;
+    std::string why;
+    CHECK(Texture::plan(d, &info, &pitch, &bytes, &why));
+    CHECK_EQ(bytes, 12288u);   // 40 rows counted to 48 (16-row tiles), 256 bytes each, page-aligned
+    // rows of 256 bytes, 48 of them: the plan's bytes exactly
+    r.fake->addSurface(30, 64, 48, 256, 0);
+    auto t = Texture::wrapSurface(*r.gpu, 30, d, &why);
+    CHECK(t != nullptr);
+    if (t == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK_EQ(t->surface(), 30u);
+    CHECK(t->info().depth);
+    CHECK_EQ(t->gpuAddress(), t->buffer()->gpuAddress());
+    auto t2 = Texture::wrapSurface(*r.gpu, 30, d, &why);
+    CHECK(t2 != nullptr && t2->buffer() == t->buffer());
+    // 20 rows of 256 bytes: one 8192-byte allocation, short of the tiled plane's 12288
+    r.fake->addSurface(31, 64, 20, 256, 0);
+    std::string small;
+    CHECK(Texture::wrapSurface(*r.gpu, 31, d, &small) == nullptr);
+    CHECK(small.find("tiled plane is 12288 bytes") != std::string::npos);
 }
