@@ -161,6 +161,10 @@ def wanted_file(path, size):
     if path.startswith(('Applications/', HEALTH)):
         return not path.lower().endswith(SKIP_APP_EXT) and '.mlmodelc/' not in path
     if path.startswith(FRAMEWORKS):
+        # a framework's own binary, at any size: the ones not in the dyld cache are linked from the file, and a
+        # program that links one does not start without it (SystemEnvironments, 5.6 MB: visionOS's RealityEnvironment)
+        if re.search(r'/([^/]+)\.framework/\1$', path):
+            return True
         if re.search(r'/(XPCServices|Support|Helpers)/', path):
             return size <= 32 << 20 and not path.lower().endswith(('.png', '.car', '.loctable', '.caml'))
         if path.endswith('.car'):
