@@ -128,9 +128,9 @@ IOS_CXXFLAGS += -DHAKIOS_METAL_CACHE_BUILD='"$(IOS_CACHE_BUILD)"'
 endif
 endif
 
-out/ios/libhakios-metal.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp src/virtgpu_transport.cpp ../../../include/board/virtio_gpu_user.h $(wildcard include/hakios-metal/*.hpp)
+out/ios/libhakios-metal.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp src/virtgpu_transport.cpp src/null_transport.cpp ../../../include/board/virtio_gpu_user.h $(wildcard include/hakios-metal/*.hpp)
 	@mkdir -p out/ios/obj
-	cd out/ios/obj && for f in $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp src/virtgpu_transport.cpp; do \
+	cd out/ios/obj && for f in $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp src/virtgpu_transport.cpp src/null_transport.cpp; do \
 		$(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include -c ../../../$$f || exit 1; done
 	rm -f $@ && $(IOS_AR) $@ out/ios/obj/*.o
 
@@ -164,7 +164,7 @@ out/guest-stereo/%_740.hpp: out/host/kernels/%.bc $(IR3_COMPILER)
 
 endif
 
-GUEST_STEREO_SRC = $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp src/virtgpu_transport.cpp tools/guest-stereo.cpp
+GUEST_STEREO_SRC = $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp src/virtgpu_transport.cpp src/null_transport.cpp tools/guest-stereo.cpp
 out/guest-stereo/metal-stereo: $(GUEST_STEREO_SRC) tools/stereo-pass.hpp out/guest-stereo/stereo_fs_740.hpp \
 		out/guest-stereo/tri_flat_vs_740.hpp $(wildcard include/hakios-metal/*.hpp) ../../../include/board/virtio_gpu_user.h
 	xcrun --sdk xros clang++ -target arm64-apple-xros1.0 -O2 -std=c++17 -Iinclude -Iout/guest-stereo \

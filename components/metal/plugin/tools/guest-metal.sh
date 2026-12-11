@@ -36,7 +36,7 @@ MK
 	echo "guest-metal.sh: the stage cache's key is $cache_build (${#archives[@]} Mesa archives in it)" >&2
 fi
 CORE="src/pm4.cpp src/gpu.cpp src/command.cpp src/compute.cpp src/texture.cpp src/render.cpp src/link.cpp src/compiler.cpp
-      src/metallib.cpp src/c_api.cpp src/fake_gpu.cpp src/iokit_transport.cpp src/virtgpu_transport.cpp"
+      src/metallib.cpp src/c_api.cpp src/fake_gpu.cpp src/iokit_transport.cpp src/virtgpu_transport.cpp src/null_transport.cpp"
 pids=()
 for f in $CORE; do
 	xcrun --sdk xros clang++ -target $TARGET -O2 -std=c++17 -Iinclude ${MESA_FLAGS[@]+"${MESA_FLAGS[@]}"} -c "$f" -o "$O/obj/$(basename "$f" .cpp).o" &

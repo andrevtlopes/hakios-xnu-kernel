@@ -271,11 +271,20 @@ static hakios_metal_device* deviceOn(std::unique_ptr<Transport> t) {
     return d;
 }
 
+#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(HAKIOS_METAL_IOKIT))
+extern "C++" namespace hakios::metal {   // (this part of the file is extern "C")
+// src/null_transport.cpp: a GPU that runs nothing, taken when the kernel was booted with metal_nogpu=1 (declared here
+// and not in gpu.hpp: the headers are part of the stage cache's key, and a GPU that compiles nothing needs no new key)
+bool nullGpuRequested();
+std::unique_ptr<Transport> openNullGpu();
+}  // namespace hakios::metal
+#endif
+
 hakios_metal_device* hakios_metal_open(void) {
 #ifdef __APPLE__
 #if TARGET_OS_IPHONE || defined(HAKIOS_METAL_IOKIT)
     std::string why;
-    std::unique_ptr<Transport> t = openKernelGpu(&why);
+    std::unique_ptr<Transport> t = nullGpuRequested() ? openNullGpu() : openKernelGpu(&why);
     if (t == nullptr) {
         failed(why);
         return nullptr;
