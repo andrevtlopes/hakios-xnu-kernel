@@ -290,6 +290,7 @@ F:	drivers/board/bmi160_core.h
 F:	drivers/board/ssc.c
 F:	drivers/board/fastrpc.c
 F:	include/board/motion.h
+F:	drivers/iokit/MiniAppleMSG.cpp
 T:	workbench/imu_driver_test.c
 T:	workbench/orientation_test.c
 T:	workbench/sensor_axes_test.c

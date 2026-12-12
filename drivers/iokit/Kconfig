@@ -45,6 +45,12 @@ config IOKIT_REPORT
 	  IOReportHub: what libIOReport subscribes to the drivers' reports through, and reads them with -- powerd's,
 	  thermalmonitord's, wifid's, analyticsd's (MiniIOReport.cpp). The display reports its swaps there.
 
+config IOKIT_APPLEMSG
+	def_bool y
+	help
+	  AppleMSGKext, the Vision Pro's sync generator, for polarisd: ready, a 90 Hz sync config and an empty timing-info
+	  ring; every other selector answered with zeros and logged once (MiniAppleMSG.cpp).
+
 config IOKIT_FAIRPLAY
 	def_bool y
 	help
