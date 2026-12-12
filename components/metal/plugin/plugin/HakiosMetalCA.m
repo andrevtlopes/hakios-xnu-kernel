@@ -101,6 +101,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <os/workgroup.h>
+#include <os/lock.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2156,10 +2157,12 @@ HM_REFUSES_OUT_LOUD
 @interface HakiosMetalSamplerState : _MTLSamplerState {
 	hakios_metal_sampler *_hakiosSampler;
 	uint64_t _hakiosUniqueIdentifier;   /* -[_MTLSamplerState uniqueIdentifier] is a nil-stub, and gpuResourceID is built on it */
+	MTLSamplerDescriptor *_hakiosDescriptor;   /* (metal_capture=) a copy, for the capture to say */
 }
 - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device sampler:(hakios_metal_sampler *)sampler
 			  descriptor:(MTLSamplerDescriptor *)descriptor;
 - (hakios_metal_sampler *)hakiosSampler;
+- (MTLSamplerDescriptor *)hakiosDescriptor;
 @end
 
 @interface HakiosMetalComputePipelineState : _MTLComputePipelineState {
@@ -2204,6 +2207,7 @@ HM_REFUSES_OUT_LOUD
 	BOOL _pathKeepsOnZero;   /* path_blit: its colour times a coverage of 0 leaves the attachments as they were */
 	BOOL _pathZeroes;        /* path_blit, path_clear: it writes the mask, unblended: 0 wherever it draws */
 	unsigned _colorWrites;   /* the colour attachments it writes (hakios_metal_program_color_writes) */
+	MTLRenderPipelineDescriptor *_hakiosDescriptor;   /* (metal_capture=) a copy, for the capture to say */
 }
 - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device program:(hakios_metal_program *)program
 			  descriptor:(MTLRenderPipelineDescriptor *)descriptor;
@@ -2213,6 +2217,7 @@ HM_REFUSES_OUT_LOUD
 - (BOOL)hakiosPathKeepsOnZero;
 - (BOOL)hakiosPathZeroes;
 - (unsigned)hakiosColorWrites;
+- (MTLRenderPipelineDescriptor *)hakiosDescriptor;
 - (void)hakiosKeepFragment:(NSData *)air constants:(const hakios_metal_constant *)constants count:(unsigned)count;
 - (hakios_metal_program *)hakiosProgramFor:(hakios_metal_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count;
 - (void)hakiosSpecSaid:(unsigned)why;
@@ -6147,6 +6152,88 @@ hm_refuse_sampler(NSString *why)
  * The buffer: hakios-metal's GPU memory with its CPU mapping
  * ============================================================================================================ */
 
+/*
+ * (hakios) boot-arg metal_capture=NAME: the first draw of a program whose name holds NAME ("fsRealityPbr"), with all it
+ * reads, into the log as "capture" lines for tools/metal-replay to draw again -- on the Mac's own GPU through Apple's
+ * Metal and RealityKit's own shader (what the draw should look like), and on the Quest through this plug-in (what it
+ * does look like). An argument buffer holds GPU addresses, so the buffers they point into are captured with it: these
+ * are the live buffers by address, kept only while a capture is armed.
+ */
+static const char *
+hm_capture_name(void)
+{
+	static char name[64];
+	static int read = -1;
+
+	if (read < 0) {
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+		const char *at = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 ? strstr(args, "metal_capture=") : NULL;
+
+		if (at != NULL) {
+			at += strlen("metal_capture=");
+			size_t n = strcspn(at, " ");
+			snprintf(name, sizeof(name), "%.*s", (int)MIN(n, sizeof(name) - 1), at);
+		}
+		read = 1;
+	}
+	return name[0] != '\0' ? name : NULL;
+}
+
+struct hm_live_buffer {
+	uint64_t address, length;
+	id buffer;   /* not retained: taken out at its -dealloc */
+};
+static struct hm_live_buffer *hm_live;
+static unsigned hm_live_count, hm_live_cap;
+static os_unfair_lock hm_live_lock = OS_UNFAIR_LOCK_INIT;
+
+static void
+hm_live_add(id buffer, uint64_t address, uint64_t length)
+{
+	if (hm_capture_name() == NULL || address == 0) return;
+	os_unfair_lock_lock(&hm_live_lock);
+	if (hm_live_count == hm_live_cap) {
+		unsigned cap = hm_live_cap != 0 ? hm_live_cap * 2 : 1024;
+		struct hm_live_buffer *more = realloc(hm_live, cap * sizeof(*more));
+		if (more != NULL) hm_live = more, hm_live_cap = cap;
+	}
+	if (hm_live_count < hm_live_cap) hm_live[hm_live_count++] = (struct hm_live_buffer){address, length, buffer};
+	os_unfair_lock_unlock(&hm_live_lock);
+}
+
+static void
+hm_live_remove(id buffer)
+{
+	if (hm_capture_name() == NULL) return;
+	os_unfair_lock_lock(&hm_live_lock);
+	for (unsigned i = 0; i < hm_live_count; i++) {
+		if (hm_live[i].buffer == buffer) {
+			hm_live[i] = hm_live[--hm_live_count];
+			break;
+		}
+	}
+	os_unfair_lock_unlock(&hm_live_lock);
+}
+
+/* the live buffer holding ADDRESS, and the offset into it, or nil */
+static id
+hm_live_find(uint64_t address, uint64_t *offset)
+{
+	id found = nil;
+
+	os_unfair_lock_lock(&hm_live_lock);
+	for (unsigned i = 0; i < hm_live_count; i++) {
+		if (address >= hm_live[i].address && address < hm_live[i].address + hm_live[i].length) {
+			found = hm_live[i].buffer;
+			*offset = address - hm_live[i].address;
+			break;
+		}
+	}
+	os_unfair_lock_unlock(&hm_live_lock);
+	return found;
+}
+
 @implementation HakiosMetalBuffer
 
 /* Conformance is a static property of the class and callers test it (MPS tests the command buffer's before anything
@@ -6171,11 +6258,13 @@ HM_REFUSES_OUT_LOUD
 		return nil;
 	}
 	_device = [device retain];
+	hm_live_add(self, hakios_metal_buffer_gpu_address(_buffer), hakios_metal_buffer_length(_buffer));
 	return self;
 }
 
 - (void)dealloc
 {
+	hm_live_remove(self);
 	if (_buffer != NULL) {
 		hakios_metal_buffer_free(_buffer);   /* a command buffer still using it keeps its own reference */
 	}
@@ -7001,14 +7090,18 @@ HM_REFUSES_OUT_LOUD
 	}
 	_hakiosSampler = sampler;
 	_hakiosUniqueIdentifier = hm_next_resource_id();
+	if (hm_capture_name() != NULL) _hakiosDescriptor = [descriptor copy];
 	return self;
 }
+
+- (MTLSamplerDescriptor *)hakiosDescriptor { return _hakiosDescriptor; }
 
 - (void)dealloc
 {
 	if (_hakiosSampler != NULL) {
 		hakios_metal_sampler_free(_hakiosSampler);   /* a dispatch copied its four words; nothing in flight points at it */
 	}
+	[_hakiosDescriptor release];
 	[super dealloc];
 }
 
@@ -10849,8 +10942,11 @@ HM_REFUSES_OUT_LOUD
 	_hakiosUniqueIdentifier = hm_next_resource_id();
 	_colorWrites = hakios_metal_program_color_writes(program);
 	hm_path_judge(descriptor, _colorWrites, &_pathRole, &_pathShift, &_pathKeepsOnZero, &_pathZeroes);
+	if (hm_capture_name() != NULL) _hakiosDescriptor = [descriptor copy];
 	return self;
 }
+
+- (MTLRenderPipelineDescriptor *)hakiosDescriptor { return _hakiosDescriptor; }
 
 - (unsigned)hakiosPathRole { return _pathRole; }
 - (unsigned)hakiosPathShift { return _pathShift; }
@@ -10865,6 +10961,7 @@ HM_REFUSES_OUT_LOUD
 	}
 	[_specialised release];
 	[_fsAir release];
+	[_hakiosDescriptor release];
 	if (_program != NULL) {
 		hakios_metal_program_free(_program);   /* a draw in flight keeps its own reference */
 	}
@@ -12290,6 +12387,9 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		hakios_metal_cb_refuse(cb, _refused);
 		return;
 	}
+	if (indirectArgs == nil && hm_capture_name() != NULL)
+		[self hakiosCapture:primitive vertexStart:start vertexCount:count instanceCount:instances indexBuffer:indexBuffer indexType:indexType
+			indexOffset:indexOffset baseVertex:baseVertex baseInstance:baseInstance];
 	for (unsigned i = 0; i < _vsHighest; i++) {
 		vs[i] = _vsBuffers[i] != nil ? [_vsBuffers[i] hakiosBuffer] : NULL;
 	}
@@ -12459,6 +12559,241 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	}
 	if (_probe != NULL) _probe->given++;
 	hm_spend_clears(&_pass);   /* the fills are recorded: the pass's later draws load what they left */
+}
+
+/*
+ * metal_capture=NAME (hm_capture_name): this draw and all it reads, as "capture N WHAT ..." lines -- N counts the lines,
+ * so that a reader sees one the log lost. Buffers are taken from their bound offset, CAPTURE_WINDOW bytes (or to their
+ * end), and so are the buffers an 8-byte word of theirs points into (an argument buffer's GPU addresses), two deep;
+ * 128 bytes a "bytes" line, lines of zeros left out. Textures are taken whole, level 0 of each slice, when this knows
+ * their texel size and they are under a megabyte. The pipeline's functions are named with the constants they were
+ * specialised by, for the replay to specialise RealityKit's own library the same way.
+ */
+#define HM_CAPTURE_WINDOW 65536u
+#define HM_CAPTURE_MAX 96u
+struct hm_capture {
+	unsigned line;
+	unsigned count;
+	id buffers[HM_CAPTURE_MAX];
+	uint64_t lo[HM_CAPTURE_MAX], hi[HM_CAPTURE_MAX];
+	unsigned depth[HM_CAPTURE_MAX];
+	id textures[HM_CAPTURE_MAX];
+	unsigned ntextures;
+};
+
+static void
+hm_capture_say(struct hm_capture *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void
+hm_capture_say(struct hm_capture *c, const char *fmt, ...)
+{
+	char line[400];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	hm_print("capture %u %s\n", c->line++, line);
+	if (c->line % 64 == 0) usleep(2000);   /* (the console ring: a burst of thousands of lines overruns it) */
+}
+
+/* the buffer's number in the capture, its window widened to [LO, HI) */
+static unsigned
+hm_capture_buffer(struct hm_capture *c, id buffer, uint64_t lo, uint64_t hi, unsigned depth)
+{
+	uint64_t length = [(id<MTLBuffer>)buffer length];
+
+	hi = MIN(hi, length);
+	for (unsigned i = 0; i < c->count; i++) {
+		if (c->buffers[i] == buffer) {
+			c->lo[i] = MIN(c->lo[i], lo), c->hi[i] = MAX(c->hi[i], hi);
+			c->depth[i] = MIN(c->depth[i], depth);
+			return i;
+		}
+	}
+	if (c->count == HM_CAPTURE_MAX) return ~0u;
+	c->buffers[c->count] = buffer, c->lo[c->count] = lo, c->hi[c->count] = hi, c->depth[c->count] = depth;
+	return c->count++;
+}
+
+static unsigned
+hm_capture_texel_bytes(MTLPixelFormat f)
+{
+	switch (f) {
+	case MTLPixelFormatR8Unorm: case MTLPixelFormatA8Unorm: case MTLPixelFormatR8Uint: return 1;
+	case MTLPixelFormatRG8Unorm: case MTLPixelFormatR16Float: case MTLPixelFormatR16Unorm: case MTLPixelFormatR16Uint: return 2;
+	case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB:
+	case MTLPixelFormatR32Float: case MTLPixelFormatR32Uint: case MTLPixelFormatRG16Float: case MTLPixelFormatRG16Unorm:
+	case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB9E5Float: case MTLPixelFormatDepth32Float: return 4;
+	case MTLPixelFormatRGBA16Float: case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRG32Float: return 8;
+	case MTLPixelFormatRGBA32Float: return 16;
+	default: return 0;
+	}
+}
+
+static void
+hm_capture_bytes(struct hm_capture *c, const char *what, unsigned id, unsigned slice, const uint8_t *b, uint64_t base, uint64_t n)
+{
+	for (uint64_t o = 0; o < n; o += 128) {
+		const uint64_t k = MIN((uint64_t)128, n - o);
+		char hex[257];
+		BOOL any = NO;
+
+		for (uint64_t j = 0; j < k; j++) any |= b[o + j] != 0;
+		if (!any) continue;
+		for (uint64_t j = 0; j < k; j++) snprintf(hex + 2 * j, 3, "%02x", b[o + j]);
+		hm_capture_say(c, "%s %u %u %llu %s", what, id, slice, (unsigned long long)(base + o), hex);
+	}
+}
+
+static unsigned
+hm_capture_texture(struct hm_capture *c, id texture)
+{
+	for (unsigned i = 0; i < c->ntextures; i++) if (c->textures[i] == texture) return i;
+	if (c->ntextures == HM_CAPTURE_MAX) return ~0u;
+	c->textures[c->ntextures] = texture;
+	return c->ntextures++;
+}
+
+static void
+hm_capture_function(struct hm_capture *c, const char *stage, id function)
+{
+	static hakios_metal_constant fc[256];
+	unsigned n = function != nil ? hm_function_constants(function, fc, 256) : 0;
+
+	hm_capture_say(c, "function %s %s", stage, function != nil ? [[function name] UTF8String] : "-");
+	for (unsigned i = 0; i < n; i++)
+		hm_capture_say(c, "constant %s %u %016llx %016llx %016llx %016llx", stage, fc[i].index, (unsigned long long)fc[i].bits,
+			       (unsigned long long)fc[i].more[0], (unsigned long long)fc[i].more[1], (unsigned long long)fc[i].more[2]);
+}
+
+- (void)hakiosCapture:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances
+	  indexBuffer:(id)indexBuffer indexType:(MTLIndexType)indexType indexOffset:(NSUInteger)indexOffset baseVertex:(NSInteger)baseVertex
+	 baseInstance:(NSUInteger)baseInstance
+{
+	static int done;
+	const char *want = hm_capture_name();
+	const char *program = hakios_metal_program_name([_pipeline hakiosProgram]);
+
+	if (want == NULL || done || program == NULL || strstr(program, want) == NULL) return;
+	if (__atomic_exchange_n(&done, 1, __ATOMIC_RELAXED)) return;
+	struct hm_capture *c = calloc(1, sizeof(*c));
+	MTLRenderPipelineDescriptor *d = [_pipeline hakiosDescriptor];
+
+	hm_capture_say(c, "begin %s", program);
+	hm_capture_function(c, "vs", [d vertexFunction]);
+	hm_capture_function(c, "fs", [d fragmentFunction]);
+	for (unsigned i = 0; i < 8; i++) {
+		MTLRenderPipelineColorAttachmentDescriptor *a = [[d colorAttachments] objectAtIndexedSubscript:i];
+		if ([a pixelFormat] == MTLPixelFormatInvalid) continue;
+		hm_capture_say(c, "color %u %lu %d %lu %lu %lu %lu %lu %lu %lu", i, (unsigned long)[a pixelFormat], [a isBlendingEnabled],
+			       (unsigned long)[a rgbBlendOperation], (unsigned long)[a alphaBlendOperation],
+			       (unsigned long)[a sourceRGBBlendFactor], (unsigned long)[a destinationRGBBlendFactor],
+			       (unsigned long)[a sourceAlphaBlendFactor], (unsigned long)[a destinationAlphaBlendFactor],
+			       (unsigned long)[a writeMask]);
+	}
+	hm_capture_say(c, "formats %lu %lu %lu", (unsigned long)[d depthAttachmentPixelFormat], (unsigned long)[d stencilAttachmentPixelFormat],
+		       (unsigned long)[d rasterSampleCount]);
+	MTLVertexDescriptor *vd = [d vertexDescriptor];
+	for (unsigned i = 0; vd != nil && i < 31; i++) {
+		MTLVertexAttributeDescriptor *a = [[vd attributes] objectAtIndexedSubscript:i];
+		if ([a format] != MTLVertexFormatInvalid)
+			hm_capture_say(c, "attribute %u %lu %lu %lu", i, (unsigned long)[a format], (unsigned long)[a offset], (unsigned long)[a bufferIndex]);
+		MTLVertexBufferLayoutDescriptor *l = [[vd layouts] objectAtIndexedSubscript:i];
+		if ([l stride] != 0)
+			hm_capture_say(c, "layout %u %lu %lu %lu", i, (unsigned long)[l stride], (unsigned long)[l stepFunction], (unsigned long)[l stepRate]);
+	}
+	hm_capture_say(c, "pass %lu %lu %lu %u %g %g %g %g %lu %u %g", (unsigned long)[_colorTexture width], (unsigned long)[_colorTexture height],
+		       (unsigned long)[_colorTexture pixelFormat], _pass.load_action, _pass.clear_color[0], _pass.clear_color[1], _pass.clear_color[2],
+		       _pass.clear_color[3], (unsigned long)(_pass.depth != NULL ? [d depthAttachmentPixelFormat] : 0), _pass.depth_load_action,
+		       _pass.clear_depth);
+	hm_capture_say(c, "depthstate %d %u %d", _pass.depth_state_set, _pass.depth_compare, _pass.depth_write);
+	hm_capture_say(c, "raster %u %u", _pass.cull_mode, _pass.winding);
+	if (_hasViewport)
+		hm_capture_say(c, "viewport %g %g %g %g %g %g", _viewport.x, _viewport.y, _viewport.width, _viewport.height, _viewport.znear, _viewport.zfar);
+	if (_hasScissor) hm_capture_say(c, "scissor %u %u %u %u", _scissor.x, _scissor.y, _scissor.width, _scissor.height);
+
+	/* the buffers bound, then those their words point into, two deep */
+	unsigned vsId[HM_MAX_BUFFERS], fsId[HM_MAX_BUFFERS], indexId = ~0u;
+	for (unsigned i = 0; i < _vsHighest; i++)
+		vsId[i] = _vsBuffers[i] != nil ? hm_capture_buffer(c, _vsBuffers[i], _vsOffsets[i], _vsOffsets[i] + HM_CAPTURE_WINDOW * 4, 0) : ~0u;
+	for (unsigned i = 0; i < _fsHighest; i++)
+		fsId[i] = _fsBuffers[i] != nil ? hm_capture_buffer(c, _fsBuffers[i], _fsOffsets[i], _fsOffsets[i] + HM_CAPTURE_WINDOW, 0) : ~0u;
+	if (indexBuffer != nil) {
+		const uint64_t size = indexType == MTLIndexTypeUInt16 ? 2 : 4;
+		indexId = hm_capture_buffer(c, indexBuffer, indexOffset, indexOffset + count * size, 0);
+	}
+	for (unsigned depth = 0; depth < 2; depth++) {
+		const unsigned known = c->count;
+		for (unsigned i = 0; i < known; i++) {
+			if (c->depth[i] != depth) continue;
+			const uint8_t *b = [(id<MTLBuffer>)c->buffers[i] contents];
+			for (uint64_t o = (c->lo[i] + 7) & ~7ull; b != NULL && o + 8 <= c->hi[i]; o += 8) {
+				uint64_t word, at = 0;
+				memcpy(&word, b + o, 8);
+				if (word < 0x10000) continue;
+				id to = hm_live_find(word, &at);
+				if (to == nil) continue;
+				unsigned j = hm_capture_buffer(c, to, at, at + HM_CAPTURE_WINDOW, depth + 1);
+				if (j != ~0u) hm_capture_say(c, "pointer %u %llu %u %llu", i, (unsigned long long)o, j, (unsigned long long)at);
+			}
+		}
+	}
+	for (unsigned i = 0; i < c->count; i++) {
+		hm_capture_say(c, "buffer %u %lu %llu %llu", i, (unsigned long)[(id<MTLBuffer>)c->buffers[i] length], (unsigned long long)c->lo[i],
+			       (unsigned long long)c->hi[i]);
+		const uint8_t *b = [(id<MTLBuffer>)c->buffers[i] contents];
+		if (b != NULL && c->hi[i] > c->lo[i]) hm_capture_bytes(c, "bytes", i, 0, b + c->lo[i], c->lo[i], c->hi[i] - c->lo[i]);
+	}
+	for (unsigned i = 0; i < _vsHighest; i++)
+		if (vsId[i] != ~0u) hm_capture_say(c, "bind vs %u %u %llu", i, vsId[i], (unsigned long long)_vsOffsets[i]);
+	for (unsigned i = 0; i < _fsHighest; i++)
+		if (fsId[i] != ~0u) hm_capture_say(c, "bind fs %u %u %llu", i, fsId[i], (unsigned long long)_fsOffsets[i]);
+
+	/* the textures and samplers of both stages */
+	for (unsigned stage = 0; stage < 2; stage++) {
+		HakiosMetalTexture *const *tex = stage == 0 ? _vsTextures : _fsTextures;
+		HakiosMetalSamplerState *const *smp = stage == 0 ? _vsSamplers : _fsSamplers;
+		const unsigned ntex = stage == 0 ? _vsHighestTexture : _fsHighestTexture, nsmp = stage == 0 ? _vsHighestSampler : _fsHighestSampler;
+		const char *name = stage == 0 ? "vs" : "fs";
+		for (unsigned i = 0; i < ntex; i++) {
+			id<MTLTexture> t = (id<MTLTexture>)tex[i];
+			if (t == nil) continue;
+			const unsigned before = c->ntextures, id = hm_capture_texture(c, t);
+			const BOOL seen = id < before;
+			if (id == ~0u) continue;
+			if (!seen) {
+				const unsigned bpp = hm_capture_texel_bytes([t pixelFormat]);
+				const unsigned slices = (unsigned)([t arrayLength] * ([t textureType] == MTLTextureTypeCube || [t textureType] == MTLTextureTypeCubeArray ? 6 : 1));
+				const uint64_t sliceBytes = (uint64_t)[t width] * [t height] * bpp;
+				hm_capture_say(c, "texture %u %lu %lu %lu %lu %lu %lu %lu %u", id, (unsigned long)[t textureType], (unsigned long)[t pixelFormat],
+					       (unsigned long)[t width], (unsigned long)[t height], (unsigned long)[t depth], (unsigned long)[t arrayLength],
+					       (unsigned long)[t mipmapLevelCount], bpp);
+				if (bpp != 0 && [t depth] == 1 && sliceBytes * slices <= (1u << 20) && [(HakiosMetalTexture *)t iosurface] == NULL) {
+					uint8_t *b = malloc(sliceBytes);
+					for (unsigned sl = 0; b != NULL && sl < slices; sl++) {
+						[t getBytes:b bytesPerRow:[t width] * bpp bytesPerImage:sliceBytes fromRegion:MTLRegionMake2D(0, 0, [t width], [t height])
+						 mipmapLevel:0 slice:sl];
+						hm_capture_bytes(c, "texel", id, sl, b, 0, sliceBytes);
+					}
+					free(b);
+				}
+			}
+			hm_capture_say(c, "bindtexture %s %u %u", name, i, id);
+		}
+		for (unsigned i = 0; i < nsmp; i++) {
+			MTLSamplerDescriptor *sd = [smp[i] hakiosDescriptor];
+			if (sd == nil) continue;
+			hm_capture_say(c, "sampler %s %u %lu %lu %lu %lu %lu %lu %d %g %g %lu %lu %lu", name, i, (unsigned long)[sd minFilter],
+				       (unsigned long)[sd magFilter], (unsigned long)[sd mipFilter], (unsigned long)[sd sAddressMode],
+				       (unsigned long)[sd tAddressMode], (unsigned long)[sd rAddressMode], [sd normalizedCoordinates], [sd lodMinClamp],
+				       [sd lodMaxClamp], (unsigned long)[sd maxAnisotropy], (unsigned long)[sd compareFunction], (unsigned long)[sd borderColor]);
+		}
+	}
+	hm_capture_say(c, "draw %lu %lu %lu %lu %u %lu %lu %ld %lu", (unsigned long)primitive, (unsigned long)start, (unsigned long)count,
+		       (unsigned long)instances, indexId, (unsigned long)indexType, (unsigned long)indexOffset, (long)baseVertex,
+		       (unsigned long)baseInstance);
+	hm_capture_say(c, "end %u lines", c->line + 1);
+	free(c);
 }
 
 - (void)hakiosProbe:(struct hm_probe *)counts
