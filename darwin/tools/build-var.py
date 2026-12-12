@@ -54,6 +54,9 @@ def main():
     ap.add_argument('--cmdline', help='the command line instead of BASE\'s')
     ap.add_argument('--kernel', help='a kernel instead of BASE\'s (kernel/build.sh\'s mach.development.bcm2837)')
     ap.add_argument('--seed', default='metal-cache-seed', help='the stage cache\'s seed directory (default metal-cache-seed)')
+    ap.add_argument('--identity', help='an identity blob (arch/arm64/boot/mkidentity.py --blob) for the payload\'s '
+                    '"identity" entry, which wins over the loader\'s own: the Vision Pro\'s, from '
+                    'build/visionos27/firmware/DeviceTree.bin, makes MobileGestalt answer a RealityDevice')
     args = ap.parse_args()
     t0 = time.time()
 
@@ -96,7 +99,11 @@ def main():
             value = Path(args.kernel).read_bytes()
         elif name == 'cmdline' and args.cmdline is not None:
             value = args.cmdline.encode() + b'\0'
+        if name == 'identity' and args.identity is not None:
+            continue
         new.append((name, value))
+    if args.identity is not None:
+        new.append(('identity', Path(args.identity).read_bytes()))
     Path(args.out).write_bytes(pack(magic, new))
     print(f'build-var.py: {args.out}: /var of {len(data) >> 20} MB, {end >> 20} MB of it carried; the plug-in '
           f'({plugin.stat().st_size >> 20} MB) and {len(stages)} seed stages in /private/var/hakios; '
