@@ -1509,7 +1509,45 @@ hm_argument_size(MTLDataType type, NSUInteger *size, NSUInteger *align, BOOL *da
 - (MTLArgumentAccess)access { return _access; }
 - (NSUInteger)index { return _index; }
 - (BOOL)isUsed { return _used; }
+- (BOOL)isActive { return _used; }   /* (MTLArgument's name for it: a function's arguments are bindings) */
 - (BOOL)isArgument { return NO; }
+/* the rest of what Metal's own bindings answer (MTLBindingInternal), as a function's arguments are asked them by
+ * RealityKit (-isVertexDescriptorBuffer first, which raised and took backboardd down): nothing, unless a binding's
+ * class answers for itself */
+- (NSUInteger)arrayLength { return 1; }
+- (BOOL)isVertexDescriptorBuffer { return NO; }
+- (BOOL)isDepthTexture { return NO; }
+- (MTLTextureType)textureType { return MTLTextureType2D; }
+- (MTLDataType)textureDataType { return MTLDataTypeNone; }
+- (NSUInteger)bufferAlignment { return 0; }
+- (NSUInteger)bufferDataSize { return 0; }
+- (MTLDataType)bufferDataType { return MTLDataTypeNone; }
+- (MTLStructType *)bufferStructType { return nil; }
+- (MTLPointerType *)bufferPointerType { return nil; }
+- (MTLDataType)bufferIndirectArgumentType { return MTLDataTypeNone; }
+- (MTLStructType *)structType { return nil; }
+- (NSUInteger)threadgroupMemoryAlignment { return 0; }
+- (NSUInteger)threadgroupMemoryDataSize { return 0; }
+- (MTLDataType)threadgroupMemoryDataType { return MTLDataTypeNone; }
+- (MTLStructType *)threadgroupMemoryStructType { return nil; }
+- (NSUInteger)indirectConstantAlignment { return 0; }
+- (NSUInteger)indirectConstantDataSize { return 0; }
+- (MTLDataType)indirectConstantDataType { return MTLDataTypeNone; }
+- (NSUInteger)imageBlockDataSize { return 0; }
+- (NSUInteger)imageBlockKind { return 0; }
+- (NSArray *)imageBlockMasterStructMembers { return nil; }
+- (BOOL)aliasImplicitImageBlock { return NO; }
+- (NSUInteger)aliasImplicitImageBlockRenderTarget { return 0; }
+- (NSUInteger)builtInType { return 0; }
+- (MTLDataType)builtInDataType { return MTLDataTypeNone; }
+- (NSUInteger)objectPayloadAlignment { return 0; }
+- (NSUInteger)objectPayloadDataSize { return 0; }
+- (NSUInteger)meshVertexCount { return 0; }
+- (NSUInteger)meshPrimitiveCount { return 0; }
+- (NSUInteger)meshTopologyType { return 0; }
+- (MTLStructType *)meshVertexStruct { return nil; }
+- (MTLStructType *)meshPrimitiveStruct { return nil; }
+- (NSString *)dataTypeDescription { return nil; }
 - (NSString *)description
 {
 	return [NSString stringWithFormat:@"<%@ %@ type %ld at %lu%s>", [self class], _name, (long)_type, (unsigned long)_index,
@@ -1666,6 +1704,21 @@ hm_refl_descriptor(MTLDataType type)
 - (void)dealloc { [_bindings release]; [super dealloc]; }
 - (NSArray *)bindings { return _bindings; }
 - (NSArray *)arguments { return @[]; }
+@end
+
+/* a function's own reflection (-[MTLFunction reflectionWithOptions:]), where Metal's comes back without arguments:
+ * its arguments are its bindings, as Metal's own are (+[MTLArgument alloc] makes an MTLBindingInternal) */
+API_AVAILABLE(visionos(26.0)) @interface HakiosReflFunction : MTLFunctionReflection {
+@public
+	NSArray *_bindings;
+}
+@end
+
+@implementation HakiosReflFunction
+- (void)dealloc { [_bindings release]; [super dealloc]; }
+- (NSArray *)arguments { return _bindings; }
+- (NSArray *)bindings { return _bindings; }
+- (NSArray *)builtInArguments { return @[]; }
 @end
 
 /* a number's MTLDataType from its MSL name ("float4x4", "packed_half3", "uchar"); None for anything else */
@@ -2940,6 +2993,57 @@ hm_fn_constants(id self, SEL sel, NSString *name, MTLFunctionConstantValues *val
 	return f;
 }
 
+/*
+ * A function's reflection (-[_MTLFunction reflectionWithOptions:]): RealityKit takes a material's arguments from it
+ * (re::FunctionReflectionCache) and refuses a technique whose shader does not declare the engine's standard buffers
+ * 1-4 there ("does not declare all required arguments"). Metal's own is asked of the device's compiler; where it
+ * comes back nil or without arguments, the function's bindings as read from its AIR stand in. The first calls say
+ * what each answer had, buffers 1-4 by type and size.
+ */
+static id (*hm_orig_fn_reflection)(id, SEL, MTLPipelineOption);
+
+static void
+hm_fn_reflection_say(id function, const char *whose, NSArray *arguments)
+{
+	char buffers[160] = "";
+	size_t at = 0;
+
+	for (id a in arguments) {
+		NSUInteger i = [a respondsToSelector:@selector(index)] ? [a index] : ~0UL;
+
+		if (i < 1 || i > 4 || ![a respondsToSelector:@selector(bufferDataSize)] || [(id<MTLBinding>)a type] != MTLBindingTypeBuffer) continue;
+		at += (size_t)snprintf(buffers + at, sizeof(buffers) - MIN(at, sizeof(buffers)), " [%lu] %ld/%lu",
+				       (unsigned long)i, (long)[(id<MTLBufferBinding>)a bufferDataType],
+				       (unsigned long)[(id<MTLBufferBinding>)a bufferDataSize]);
+		if (at >= sizeof(buffers)) break;
+	}
+	hm_print("function reflection of %s (%s): %lu arguments;%s\n", [[function name] UTF8String], whose,
+		 (unsigned long)[arguments count], at ? buffers : " no buffer 1-4");
+}
+
+static id
+hm_fn_reflection(id self, SEL sel, MTLPipelineOption options)
+{
+	static _Atomic unsigned said;
+	id r = hm_orig_fn_reflection(self, sel, options);
+	NSArray *arguments = [r respondsToSelector:@selector(arguments)] ? [r arguments] : nil;
+	const BOOL say = said++ < 48;
+	NSArray *ours;
+
+	if (say) hm_fn_reflection_say(self, r == nil ? "Metal's: nil" : "Metal's", arguments);
+	if ([arguments count] != 0) return r;
+	if ((ours = hm_refl_function(self)) == nil || [ours count] == 0) return r;
+	if (@available(visionOS 26.0, *)) {
+		HakiosReflFunction *f = [[[HakiosReflFunction alloc] init] autorelease];
+
+		f->_bindings = [ours retain];
+		if (say) hm_fn_reflection_say(self, "its AIR's, standing in", ours);
+		else HM_ONCE("function reflection: Metal's without arguments, the AIR's stand in (said for the first 48)\n");
+		return f;
+	}
+	return r;
+}
+
 static void
 hm_library_stand_ins(void)
 {
@@ -2950,6 +3054,10 @@ hm_library_stand_ins(void)
 		Method a = library ? class_getInstanceMethod(library, @selector(newFunctionWithName:)) : NULL;
 		Method b = library ? class_getInstanceMethod(library, @selector(newFunctionWithName:constantValues:error:)) : NULL;
 
+		Class function = NSClassFromString(@"_MTLFunction");
+		Method c = function ? class_getInstanceMethod(function, @selector(reflectionWithOptions:)) : NULL;
+
+		if (c != NULL) hm_orig_fn_reflection = (id (*)(id, SEL, MTLPipelineOption))method_setImplementation(c, (IMP)hm_fn_reflection);
 		if (a != NULL) hm_orig_fn_name = (id (*)(id, SEL, NSString *))method_setImplementation(a, (IMP)hm_fn_name);
 		if (b != NULL) hm_orig_fn_constants = (id (*)(id, SEL, NSString *, MTLFunctionConstantValues *, NSError **))
 			method_setImplementation(b, (IMP)hm_fn_constants);
