@@ -5561,7 +5561,13 @@ ptr_offset_to_pass(struct air_val *v)
  * dereferences while adding uses: a segfault, not a message. That is the same
  * rule, for the same reason, as the type_leaves/val_leaves pair below.
  */
-#define AIR_MAX_SLOT_LEAVES 16
+/* 128, not the 16 it was: RealityKit's fsRealityPbr hands computeRadiancePunctualLight
+ * its `re::IsotropicPbrParameters` by reference, a local of some forty halves and
+ * vectors, and every specialisation that kept the punctual lights was refused for it
+ * -- the Opaque technique, which draws every ordinary surface. The arrays this sizes
+ * are on the stack, a kilobyte each.
+ */
+#define AIR_MAX_SLOT_LEAVES 128
 
 static bool
 slot_leaves(struct air_ctx *c, struct air_val *v, nir_def **out, unsigned *n)
@@ -5580,16 +5586,22 @@ slot_leaves(struct air_ctx *c, struct air_val *v, nir_def **out, unsigned *n)
       break;
    case AIR_VAL_SSA:
       if (!v->def)
-         return false;
+         return air_error(c, "intrinsic: a local passed to a call holds a value with no "
+                             "definition");
       break;
    default:
       /* a pointer chosen at run time, or a cell nothing wrote: neither has a
-       * form here, and both are named by the caller
+       * form here. Each says which, ahead of the caller's sentence (the first
+       * refusal is the one kept): "cannot hand across" alone named none of the
+       * ways this fails, and the commonest was the count below.
        */
-      return false;
+      return air_error(c, "intrinsic: a local passed to a call holds %s",
+                       v->kind == AIR_VAL_PTR_SELECT ? "a pointer chosen at run time"
+                                                     : "a cell nothing wrote");
    }
    if (*n >= AIR_MAX_SLOT_LEAVES)
-      return false;
+      return air_error(c, "intrinsic: a local passed to a call holds more than %u values",
+                       AIR_MAX_SLOT_LEAVES);
    if (out)
       out[*n] = v->kind == AIR_VAL_SSA ? v->def : v->ptr.offset;
    (*n)++;
@@ -5652,12 +5664,14 @@ slot_arg_leaves(struct air_ctx *c, struct air_val *v, nir_def **out, unsigned *n
    if (!v || v->kind != AIR_VAL_PTR || v->ptr.class != AIR_PTR_SLOT)
       return true;
    if (v->ptr.binding >= c->num_slots)
-      return false;
+      return air_error(c, "intrinsic: a call passing local %u of %u", v->ptr.binding,
+                       c->num_slots);
    /* a member of a slot at a constant offset (VFX's pbr_fragment passes the
     * address of a field of its lighting struct) hands the whole slot over, and
     * the callee's pointer is to the same member of its copy (translate_callee) */
    if (v->ptr.offset && !nir_src_is_const(nir_src_for_ssa(v->ptr.offset)))
-      return false;
+      return air_error(c, "intrinsic: a call passing a member of a local at an offset "
+                          "computed at run time");
    return slot_leaves(c, c->slots[v->ptr.binding].val, out, n);
 }
 
