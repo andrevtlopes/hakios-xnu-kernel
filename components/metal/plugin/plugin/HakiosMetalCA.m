@@ -2318,6 +2318,16 @@ struct hm_probe {
 	unsigned asked, given, drop;
 	char first[320];
 	char draws[HM_PROBE_DRAWS][320];
+	/* the occlusion queries' result words the pass's draws counted into (offsets in its visibility result buffer, which
+	 * is kept until the pass is done): read when it is, as the app reads them */
+	id visibility;
+	unsigned counted, mode[HM_PROBE_DRAWS];
+	NSUInteger offset[HM_PROBE_DRAWS];
+	/* RealityKit's own occlusion queries (hm_fragment_query): the result buffer, kept, and each query draw's byte in it */
+	id queries;
+	NSUInteger queryOffset;
+	unsigned nquery;
+	uint32_t queryIndex[HM_PROBE_DRAWS];
 };
 
 @interface HakiosMetalRenderCommandEncoder : _MTLCommandEncoder {
@@ -8158,6 +8168,7 @@ hm_probe_target(HakiosMetalTexture *t, MTLRenderPassDescriptor *d, struct hakios
 	}
 	const BOOL told = n <= 24 || n % 200 < 4;
 	MTLClearColor clear = [c0 clearColor];
+	counts->visibility = [[d visibilityResultBuffer] retain];
 	IOSurfaceRef surface = (IOSurfaceRef)CFRetain([t iosurface]);
 
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -8188,7 +8199,38 @@ hm_probe_target(HakiosMetalTexture *t, MTLRenderPassDescriptor *d, struct hakios
 			for (unsigned d = 0; counts->given > 1 && d < MIN(counts->given, (unsigned)HM_PROBE_DRAWS); d++) {
 				hm_print("probe: pass %u draw %u of %u: %s\n", n, d + 1, counts->given, counts->draws[d]);
 			}
+			if (counts->counted != 0 && counts->visibility != nil) {
+				const uint8_t *words = [counts->visibility contents];
+				char said[400];
+				size_t at = 0;
+
+				for (unsigned q = 0; q < counts->counted && at < sizeof(said); q++) {
+					uint64_t v = 0;
+
+					if (words != NULL && counts->offset[q] + 8 <= [counts->visibility length]) memcpy(&v, words + counts->offset[q], 8);
+					at += (size_t)snprintf(said + at, sizeof(said) - at, " %s@%lu=%llu", counts->mode[q] == 1 ? "bool" : "count",
+							       (unsigned long)counts->offset[q], (unsigned long long)v);
+				}
+				hm_print("probe: pass %u visibility results (%u):%s\n", n, counts->counted, said);
+			}
+			if (counts->nquery != 0 && counts->queries != nil) {
+				const uint8_t *bytes = [counts->queries contents];
+				char said[400];
+				size_t at = 0;
+				unsigned found = 0;
+
+				for (unsigned q = 0; q < counts->nquery && at < sizeof(said); q++) {
+					const NSUInteger o = counts->queryOffset + counts->queryIndex[q];
+					const unsigned v = bytes != NULL && o < [counts->queries length] ? bytes[o] : 0xff;
+
+					found += v == 1;
+					at += (size_t)snprintf(said + at, sizeof(said) - at, " %u=%u", counts->queryIndex[q], v);
+				}
+				hm_print("probe: pass %u RealityKit queries %u, %u found visible:%s\n", n, counts->nquery, found, said);
+			}
 		}
+		[counts->visibility release];
+		[counts->queries release];
 		CFRelease(surface);
 		free(counts);
 	}];
@@ -12337,7 +12379,30 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	}
 	if (coreBegan != 0) hm_fps_core(hm_now() - coreBegan);
 	if (drawn == 0 && _pass.visibility_mode != 0) {
+		/* (boot-arg metal_nogpu=1: the GPU that would count the samples runs nothing, and a word nothing writes reads 0
+		 * -- every occlusion query "found nothing". Each counting draw is said to have passed instead: 1 for a Boolean
+		 * query, a nominal 10000 samples for a counting one, written by the CPU as the GPU would have. RealityKit's own
+		 * queries are not these: hm_fragment_query) */
+		static int nogpu = -1;
+		if (nogpu < 0) nogpu = hm_boot_arg_set("metal_nogpu=1");
+		if (nogpu && _pass.visibility != NULL) {
+			uint8_t *words = hakios_metal_buffer_contents(_pass.visibility);
+			if (words != NULL) {
+				uint64_t v = 0;
+				if (!_pass.visibility_reset) memcpy(&v, words + _pass.visibility_offset, 8);
+				v = _pass.visibility_mode == (unsigned)MTLVisibilityResultModeBoolean ? 1 : v + 10000;
+				memcpy(words + _pass.visibility_offset, &v, 8);
+			}
+		}
 		[_visibilityCounted addIndex:(NSUInteger)(_pass.visibility_offset / 8)];
+		if (_probe != NULL) {
+			BOOL seen = NO;
+			for (unsigned q = 0; q < _probe->counted; q++) seen |= _probe->offset[q] == _pass.visibility_offset;
+			if (!seen && _probe->counted < HM_PROBE_DRAWS) {
+				_probe->mode[_probe->counted] = _pass.visibility_mode;
+				_probe->offset[_probe->counted++] = _pass.visibility_offset;
+			}
+		}
 	}
 	if (drawn != 0) {
 		hm_print("refused: a draw of %s, primitive %lu, %lu vertices from %lu, %lu instance(s), load %u store %u, %u vertex and %u fragment "
@@ -12346,6 +12411,7 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		hakios_metal_cb_refuse(cb, hakios_metal_error());
 		return;
 	}
+	if (drawn == 0) [self hakiosFragmentQuery:instances baseInstance:baseInstance];
 	if (_probe != NULL && _probe->given < HM_PROBE_DRAWS) {
 		char *said = _probe->draws[_probe->given];
 		const size_t room = sizeof(_probe->draws[0]);
@@ -12369,6 +12435,46 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 - (void)hakiosProbe:(struct hm_probe *)counts
 {
 	_probe = counts;
+}
+
+/*
+ * hm_fragment_query: RealityKit's occlusion queries are not Metal's visibility results but a draw of its own, the
+ * entity's bounds through vsOcclusionQuery + fsFragmentQuery, whose fragment stage (early fragment tests) stores the
+ * byte 1 at resultBuffer[queryIndex] -- fragment buffer 0 -- for any fragment that passes the depth test; the next
+ * frame draws an entity only if its byte is 1. queryIndex is InstanceConstants[instance].userInstanceIndex: vertex
+ * buffer 1, 256 bytes an instance, the word at byte 120.
+ *
+ * With boot-arg metal_nogpu=1 no fragment runs, every byte stays 0 and the scene draws nothing after its first frames
+ * but query boxes: each queried byte is set to 1 here instead, as a GPU would leave it for bounds on screen. With
+ * metal_probe=1 each query draw's index is kept, and the probe says what the byte held once the pass was done.
+ */
+- (void)hakiosFragmentQuery:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance
+{
+	static int nogpu = -1;
+	const char *name = hakios_metal_program_name([_pipeline hakiosProgram]);
+	HakiosMetalBuffer *result = _fsBuffers[0], *constants = _vsBuffers[1];
+
+	if (name == NULL || strstr(name, "+fsFragmentQuery") == NULL || result == nil || constants == nil) return;
+	if (nogpu < 0) nogpu = hm_boot_arg_set("metal_nogpu=1");
+	const uint8_t *c = [constants contents];
+	uint8_t *r = [result contents];
+	if (c == NULL || r == NULL) return;
+	for (NSUInteger i = baseInstance; i < baseInstance + instances; i++) {
+		const NSUInteger at = _vsOffsets[1] + i * 256 + 120;
+		uint32_t q;
+
+		if (at + 4 > [constants length]) break;
+		memcpy(&q, c + at, 4);
+		if (_fsOffsets[0] + q >= [result length]) continue;
+		if (nogpu) r[_fsOffsets[0] + q] = 1;
+		if (_probe != NULL && _probe->nquery < HM_PROBE_DRAWS) {
+			if (_probe->queries == nil) {
+				_probe->queries = [result retain];
+				_probe->queryOffset = _fsOffsets[0];
+			}
+			if (_probe->queries == result && _probe->queryOffset == _fsOffsets[0]) _probe->queryIndex[_probe->nquery++] = q;
+		}
+	}
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
