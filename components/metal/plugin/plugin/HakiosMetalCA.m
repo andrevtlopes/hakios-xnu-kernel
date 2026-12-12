@@ -2316,8 +2316,8 @@ HM_REFUSES_OUT_LOUD
 #define HM_PROBE_DRAWS 16
 struct hm_probe {
 	unsigned asked, given, drop;
-	char first[320];
-	char draws[HM_PROBE_DRAWS][320];
+	char first[640];
+	char draws[HM_PROBE_DRAWS][640];
 	/* the occlusion queries' result words the pass's draws counted into (offsets in its visibility result buffer, which
 	 * is kept until the pass is done): read when it is, as the app reads them */
 	id visibility;
@@ -12415,16 +12415,45 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	if (_probe != NULL && _probe->given < HM_PROBE_DRAWS) {
 		char *said = _probe->draws[_probe->given];
 		const size_t room = sizeof(_probe->draws[0]);
-		size_t at = (size_t)snprintf(said, room, "%s, %u %s x%u; fs textures",
-					    hakios_metal_program_name([_pipeline hakiosProgram]) ?: "?", (unsigned)count,
+		hakios_metal_program *drawnWith = [_pipeline hakiosProgram];
+		size_t at = (size_t)snprintf(said, room, "%s (%p), %u %s x%u; fs textures",
+					    hakios_metal_program_name(drawnWith) ?: "?", (void *)drawnWith, (unsigned)count,
 					    indexBuffer != nil ? "indices" : "vertices", (unsigned)instances);
 		for (unsigned i = 0; i < _fsHighestTexture && at < room; i++) {
 			HakiosMetalTexture *t = _fsTextures[i];
 			if (t == nil) continue;
-			char under[24] = " own";
+			char under[40] = " own";
 			if ([t iosurface] != NULL) snprintf(under, sizeof(under), " surface %u", IOSurfaceGetID([t iosurface]));
+			/* a 1x1 texture of 4 bytes a texel (RealityKit's stand-in for a material map it was not given): its value */
+			if ([t width] == 1 && [t height] == 1 && [t iosurface] == NULL &&
+			    ([t pixelFormat] == MTLPixelFormatRGBA8Unorm || [t pixelFormat] == MTLPixelFormatBGRA8Unorm ||
+			     [t pixelFormat] == MTLPixelFormatRGBA8Unorm_sRGB || [t pixelFormat] == MTLPixelFormatBGRA8Unorm_sRGB)) {
+				uint8_t v[4] = {0};
+				[t getBytes:v bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+				snprintf(under, sizeof(under), "=%02x%02x%02x%02x", v[0], v[1], v[2], v[3]);
+			}
+			/* a small table of 16- or 32-bit floats (a BRDF or area light lookup a compute pass fills at start): how
+			 * many of its words are not zero, and the middle one -- all zero is a table nothing ever filled */
+			else if ([t iosurface] == NULL && [t depth] == 1 && [t width] * [t height] <= 64 * 64 &&
+				 ([t pixelFormat] == MTLPixelFormatRGBA16Float || [t pixelFormat] == MTLPixelFormatR32Float)) {
+				const NSUInteger bpp = [t pixelFormat] == MTLPixelFormatR32Float ? 4 : 8, n = [t width] * [t height] * bpp / 4;
+				uint32_t *w = calloc(n, 4);
+				unsigned set = 0;
+				[t getBytes:w bytesPerRow:[t width] * bpp bytesPerImage:n * 4 fromRegion:MTLRegionMake2D(0, 0, [t width], [t height]) mipmapLevel:0 slice:0];
+				for (NSUInteger k = 0; k < n; k++) set += w[k] != 0;
+				snprintf(under, sizeof(under), " type %lu x%lu, %u/%lu set, %08x", (unsigned long)[t textureType], (unsigned long)[t arrayLength], set, (unsigned long)n, w[n / 2]);
+				free(w);
+			}
 			at += (size_t)snprintf(said + at, room - MIN(at, room), " %u:%lux%lu f%lu%s", i, (unsigned long)[t width],
 					       (unsigned long)[t height], (unsigned long)[t pixelFormat], under);
+		}
+		/* the texture slots the fragment stage reads, beside those bound: a slot read and not bound samples zero */
+		at += (size_t)snprintf(said + MIN(at, room), room - MIN(at, room), "; fs reads textures");
+		for (unsigned i = 0, n = hakios_metal_program_resource_count(drawnWith, 1); i < n && at < room; i++) {
+			unsigned kind = 0, index = 0, size = 0;
+			if (hakios_metal_program_resource(drawnWith, 1, i, &kind, &index, &size) == 0 && kind == HAKIOS_METAL_RESOURCE_TEXTURE)
+				at += (size_t)snprintf(said + at, room - MIN(at, room), " %u%s", index,
+						       index < _fsHighestTexture && _fsTextures[index] != nil ? "" : "(unbound)");
 		}
 		if (_probe->given == 0) memcpy(_probe->first, said, sizeof(_probe->first));
 	}
