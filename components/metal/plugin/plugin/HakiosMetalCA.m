@@ -2374,6 +2374,8 @@ struct hm_probe {
 	NSMutableIndexSet *_visibilityCounted;      /* the result words (offset / 8) a draw of this encoder has counted into */
 	struct ca_paths_map _mask;                  /* CoreAnimation's path mask: each band's columns where it may not be 0 */
 	BOOL _inPathDraw;                           /* -hakiosPathDraw: is drawing (its draw is not judged again) */
+	unsigned _plogAsked, _plogGiven;            /* (metal_passlog=1) the pass's draws, and the programs they drew with */
+	char _plogPrograms[384];
 }
 - (instancetype)initWithHakiosCommandBuffer:(HakiosMetalCommandBuffer *)commandBuffer pass:(const struct hakios_metal_render_pass *)pass
 			       colorTexture:(HakiosMetalTexture *)texture;
@@ -3633,6 +3635,19 @@ hm_shared_cache_parent(const char *dir)
 		hm_print("no device: %s\n", hakios_metal_error());
 		[self release];
 		return nil;
+	}
+	/* boot-arg metal_patience=SECONDS: how long a committed buffer's fence is waited for before the buffer fails as
+	 * hung (5 s unless said). Under TCG the Quest's GPU took 10.5 s for one of backboardd's frames, and visionOS's
+	 * render loop aborts on a failed buffer ("Command buffer ... failed to execute, causing a fatal error"). */
+	{
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+		const char *at;
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_patience=")) != NULL) {
+			long seconds = strtol(at + strlen("metal_patience="), NULL, 10);
+			if (seconds > 0) hakios_metal_set_fence_patience((int64_t)seconds * 1000000000LL);
+			HM_ONCE("a fence is waited for %ld s before its buffer fails as hung (metal_patience)\n", seconds);
+		}
 	}
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (hakios-metal reads it off the GPU's parameters), not written down. */
@@ -8268,6 +8283,40 @@ hm_spend_clears(struct hakios_metal_render_pass *pass)
  * magenta with its draws dropped (3) -- the magenta read back says the GPU's writes reach the memory the CPU reads, and
  * whether the draws cover the frame. Returns the counters the encoder keeps ({asked, drawn, drop}, freed by the handler
  * the probe adds), or NULL for a pass not probed. */
+/* (hakios) boot-arg metal_passlog=1: each render pass a process ends, on a line: its colour target (size, format, type,
+ * layers, IOSurface or the process's own), its load action, its draws asked and given and the programs they drew with,
+ * and the command buffer's error if any. The first 60 passes of each process, 2 of every 300 after, and any pass that
+ * draws with a program the process had not drawn with before -- where a compositor's layers would first appear. */
+static void
+hm_passlog(HakiosMetalTexture *t, const struct hakios_metal_render_pass *pass, unsigned asked, unsigned given, const char *programs,
+	   const char *error)
+{
+	static int on = -1;
+	static unsigned passes;
+	static NSMutableSet *seen;
+
+	if (on < 0) on = hm_boot_arg_set("metal_passlog=1");
+	if (!on) return;
+	unsigned n = __atomic_add_fetch(&passes, 1, __ATOMIC_RELAXED);
+	BOOL fresh = NO;
+	@synchronized ([HakiosMetalTexture class]) {
+		if (seen == nil) seen = [[NSMutableSet alloc] init];
+		for (NSString *one in [[NSString stringWithUTF8String:programs] componentsSeparatedByString:@", "]) {
+			if ([one length] == 0 || [seen containsObject:one]) continue;
+			[seen addObject:one];
+			fresh = YES;
+		}
+	}
+	if (!(n <= 60 || n % 300 < 2 || fresh)) return;
+	char under[40] = "own";
+	if (t != nil && [t iosurface] != NULL) snprintf(under, sizeof(under), "surface %u", IOSurfaceGetID([t iosurface]));
+	hm_print("passlog: pass %u%s into %lux%lu fmt %lu type %lu layers %lu (%s), load %u; draws %u asked %u given: %s%s%s\n", n,
+		 fresh ? " (new programs)" : "", (unsigned long)[t width], (unsigned long)[t height], (unsigned long)[t pixelFormat],
+		 (unsigned long)[t textureType], (unsigned long)[t arrayLength], under, pass->load_action, asked, given,
+		 programs[0] != '\0' ? programs : "none", error != NULL && error[0] != '\0' ? "; failed: " : "",
+		 error != NULL ? error : "");
+}
+
 static struct hm_probe *
 hm_probe_target(HakiosMetalTexture *t, MTLRenderPassDescriptor *d, struct hakios_metal_render_pass *pass, id<MTLCommandBuffer> cb)
 {
@@ -9781,7 +9830,19 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	}
 	if (_canaryCount != 0) [self hakiosCanaryCheck];
 
-	[self error];   /* built now, on the completing thread, so that a handler reading -error gets the sentence */
+	/* built now, on the completing thread, so that a handler reading -error gets the sentence; and said: a client such
+	 * as visionOS's render loop aborts on a failed buffer, and the reason was not in the log (the first 20 of a process,
+	 * then each power of two) */
+	if ([self error] != nil) {
+		static unsigned failed;
+		const unsigned n = __atomic_add_fetch(&failed, 1, __ATOMIC_RELAXED);
+		if (n <= 20 || (n & (n - 1)) == 0) {
+			NSString *ql = [_queue label], *label = [self label];
+			hm_print("failed: command buffer \"%s\" on queue \"%s\" (%u so), %.1f ms after its commit: %s\n",
+				 label != nil ? [label UTF8String] : "", ql != nil ? [ql UTF8String] : "", n,
+				 _committedAt > 0 ? (hm_now() - _committedAt) * 1000 : 0.0, hakios_metal_cb_error(_cb));
+		}
+	}
 	/* the events this buffer signals, now that its work is done: before its handlers, which may read them */
 	for (NSArray *sg in _signals) {
 		[[sg objectAtIndex:0] hakiosSignal:[[sg objectAtIndex:1] unsignedLongLongValue]];
@@ -12403,6 +12464,7 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 	hakios_metal_texture *fsTex[HM_MAX_TEXTURES], *vsTex[HM_MAX_TEXTURES];
 	hakios_metal_sampler *fsSamp[HM_MAX_SAMPLERS], *vsSamp[HM_MAX_SAMPLERS];
 
+	_plogAsked++;
 	if (_probe != NULL) {
 		_probe->asked++;
 		if (_probe->drop) return;   /* (metal_probe's control: the pass's clear alone) */
@@ -12542,6 +12604,14 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		return;
 	}
 	if (drawn == 0) [self hakiosFragmentQuery:instances baseInstance:baseInstance];
+	if (drawn == 0) {   /* (metal_passlog=1) */
+		const char *name = hakios_metal_program_name([_pipeline hakiosProgram]) ?: "?";
+		_plogGiven++;
+		if (strstr(_plogPrograms, name) == NULL && strlen(_plogPrograms) + strlen(name) + 3 < sizeof(_plogPrograms)) {
+			if (_plogPrograms[0] != '\0') strcat(_plogPrograms, ", ");
+			strcat(_plogPrograms, name);
+		}
+	}
 	if (_probe != NULL && _probe->given < HM_PROBE_DRAWS) {
 		char *said = _probe->draws[_probe->given];
 		const size_t room = sizeof(_probe->draws[0]);
@@ -13090,6 +13160,7 @@ hm_capture_function(struct hm_capture *c, const char *stage, id function)
 		hakios_metal_cb_refuse([self hakiosCb], hakios_metal_error());
 	}
 	hm_spend_clears(&_pass);
+	hm_passlog(_colorTexture, &_pass, _plogAsked, _plogGiven, _plogPrograms, hakios_metal_cb_error([self hakiosCb]));
 	/* the resolves, after the pass: each multisample attachment's samples into its resolveTexture, pixel for pixel (the
 	 * blit closes the pass first, so it reads what the draws wrote) */
 	for (unsigned i = 0; i < 8; i++) {

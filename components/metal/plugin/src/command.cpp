@@ -16,7 +16,7 @@ namespace hakios::metal {
 namespace {
 constexpr size_t kCommandBo = 64 * 1024;           // one command buffer's packets, at most (grown when needed)
 constexpr size_t kSpareStreams = 4;                 // command buffers' stream memory a queue keeps for the next ones
-constexpr int64_t kPatienceNs = 5000000000;        // a fence not passed in 5 s: the GPU is hung, the buffer is an error
+std::atomic<int64_t> gPatienceNs{5000000000};       // a fence not passed in this long (5 s unless hakios_metal_set_fence_patience): the GPU is hung, the buffer is an error
 constexpr uint32_t kFillHead = 64;                 // words written by CP_MEM_WRITE before the copies double them
 // The most one CP_MEMCPY moves. On the phone (27 October) 125 000 words in one packet took 4.2 ms, and 4 Mi words (16 MB)
 // in one packet hung the GPU ("no answer" from the kernel's driver, and the system after it). Cut into packets of this
@@ -884,7 +884,8 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
         // (the queue held while this one is finished and put away: its handlers may let go of every other reference)
         std::shared_ptr<CommandQueue> self = cb->owner_;
         g.unlock();
-        int e = gpu_.wait(id_, cb->fence_, kPatienceNs);
+        const int64_t patience = gPatienceNs.load(std::memory_order_relaxed);
+        int e = gpu_.wait(id_, cb->fence_, patience);
         cb->completedAt_ = gpu_.transport().nowNs();
         // A fence that passed is not yet a submission that ran. When the kernel resets a hung GPU (gpu_recover=1) it
         // gives up everything the GPU had been given, the hung submission and those behind it in the ring, by setting
@@ -896,10 +897,10 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
             cb->error_ = "given up by a reset of the GPU (it hung on this submission or on one before it): not run";
             e = EIO;
         } else if (e == ETIMEDOUT) {
-            cb->error_ = givenUp ? "the GPU did not finish it in 5 s: it hung, and the kernel has reset it (reset " +
-                                       std::to_string(faults) + " of this run)"
-                                 : "the GPU did not finish it in 5 s and is not answering; without gpu_recover=1 the "
-                                   "kernel waits for nothing again in this run";
+            const std::string within = "the GPU did not finish it in " + std::to_string(patience / 1000000000) + " s";
+            cb->error_ = givenUp ? within + ": it hung, and the kernel has reset it (reset " + std::to_string(faults) + " of this run)"
+                                 : within + " and is not answering; without gpu_recover=1 the kernel waits for nothing again in "
+                                            "this run";
         } else if (e != 0) {
             cb->error_ = std::string("waiting for it failed: ") + strerror(e);
         }
@@ -934,3 +935,10 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
 }
 
 }  // namespace hakios::metal
+
+// the C API's (hakios_metal.h): how long a fence is waited for; 0 or less keeps what was
+extern "C" void hakios_metal_set_fence_patience(int64_t ns) {
+    if (ns > 0) {
+        hakios::metal::gPatienceNs.store(ns, std::memory_order_relaxed);
+    }
+}

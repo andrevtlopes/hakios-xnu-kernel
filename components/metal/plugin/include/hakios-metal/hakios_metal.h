@@ -667,6 +667,9 @@ enum hakios_metal_status hakios_metal_cb_status(hakios_metal_cb *cb);
 const char *hakios_metal_cb_error(hakios_metal_cb *cb);
 /* how long the GPU had it, in nanoseconds (commit to fence), once completed */
 int64_t hakios_metal_cb_gpu_nanoseconds(hakios_metal_cb *cb);
+/* how long a committed buffer's fence is waited for before the GPU is taken as hung and the buffer fails (5 s unless
+ * set; a GPU emulated on the CPU, such as the Quest's under TCG, takes longer than that for a heavy frame) */
+void hakios_metal_set_fence_patience(int64_t ns);
 
 #ifdef __cplusplus
 }
