@@ -58,6 +58,8 @@ static struct {
 	struct gpu_capset_drm caps;
 	struct gpu_user_client clients[USER_CLIENTS];
 } gpu_user;
+/* gpu_user_ioctl's turns, under the device lock: the next ticket handed out, and the one being served */
+static uint32_t gpu_user_ticket_next, gpu_user_ticket_serving;
 
 #define USER_CTX_OF(c)        (USER_CTX + (c)->slot)
 
@@ -536,6 +538,18 @@ gpu_user_ioctl(dev_t dev, u_long request_code, caddr_t data, __unused int flags,
 	if (!c)
 		return ENXIO;
 	lck_mtx_lock(&d->lock);
+	/* Served in the order asked: a ticket, waited for on the device lock. The lock alone is not fair -- a process
+	 * that asks again as soon as it is answered takes it again before a sleeping waiter wakes -- and on the Quest
+	 * under TCG wakeboardd's composites (a few hundred commands each 10 s, 35-45% of the time in them) kept
+	 * backboardd out for 1-17 s a command, so fences the GPU had passed reached it that late and its frames failed.
+	 * (msleep's timeout only guards a lost wakeup; each ioctl's end wakes the next ticket.) */
+	{
+		const uint32_t ticket = gpu_user_ticket_next++;
+		while (gpu_user_ticket_serving != ticket) {
+			struct timespec ts = { 0, 2 * 1000 * 1000 };
+			(void)msleep(&gpu_user_ticket_serving, &d->lock, PZERO, "virtio-gpu-turn", &ts);
+		}
+	}
 	if (!gpu_ready || c->failed || c->owner != proc_pid(p)) {
 		error = ENXIO;
 		goto out;
@@ -654,6 +668,8 @@ gpu_user_ioctl(dev_t dev, u_long request_code, caddr_t data, __unused int flags,
 		error = ENOTTY;
 	}
 out:
+	gpu_user_ticket_serving++;
+	wakeup(&gpu_user_ticket_serving);
 	lck_mtx_unlock(&d->lock);
 	return error;
 }
