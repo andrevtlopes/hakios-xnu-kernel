@@ -34,3 +34,28 @@ kernel void texbuf(texture_buffer<uint, access::read> in [[texture(0)]], texture
 kernel void cubewrite(texturecube<half, access::write> out [[texture(0)]], uint3 gid [[thread_position_in_grid]]) {
     out.write(half4(half(gid.z * 100 + (gid.x + gid.y) % 64)), gid.xy, gid.z);
 }
+
+// RealityKit's occlusion query, as visionOS 27's vsOcclusionQuery + fsFragmentQuery do it: each instance a box whose
+// fragments, after the depth test (early_fragment_tests), store 1 into a byte of a buffer at the instance's index
+struct QueryBox {
+    float2 centre;
+    float depth;
+    uint queryIndex;
+};
+
+struct QueryVertex {
+    float4 position [[position]];
+    uint queryIndex [[flat]];
+};
+
+vertex QueryVertex query_vs(uint id [[vertex_id]], uint instance [[instance_id]], constant float2* corners [[buffer(0)]],
+                            constant QueryBox* boxes [[buffer(1)]]) {
+    QueryVertex v;
+    v.position = float4(boxes[instance].centre + corners[id], boxes[instance].depth, 1);
+    v.queryIndex = boxes[instance].queryIndex;
+    return v;
+}
+
+[[early_fragment_tests]] fragment void query_fs(QueryVertex in [[stage_in]], device uchar* result [[buffer(0)]]) {
+    result[in.queryIndex] = 1;
+}

@@ -8604,6 +8604,13 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       c.nir->info.tess.tcs_vertices_out = (uint8_t)cps;
       c.cp_count = (unsigned)cps;
    }
+   /* [[early_fragment_tests]]: a trailing "early_fragment_tests" in the
+    * air.fragment entry (!{ptr @fn, !outputs, !inputs, !"early_fragment_tests"}).
+    * A shader that writes memory otherwise runs before the depth test on a6xx
+    * (late Z), so a fragment that fails it still stores: RealityKit's occlusion
+    * query (fsFragmentQuery) would mark every entity visible. */
+   if (stage == MESA_SHADER_FRAGMENT && md_key(entry, "early_fragment_tests") >= 0)
+      c.nir->info.fs.early_fragment_tests = true;
    c.nir->info.name = ralloc_strdup(c.nir, fn->base.name ? fn->base.name : "air");
    c.nir->info.internal = false;
    c.fns = _mesa_pointer_hash_table_create(ctx);

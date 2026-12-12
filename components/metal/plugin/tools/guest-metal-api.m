@@ -127,6 +127,68 @@ static int shaders(id<MTLDevice> device, id<MTLCommandQueue> queue, const char* 
     return 0;
 }
 
+// RealityKit's occlusion query (vsOcclusionQuery + fsFragmentQuery): three instances of a box against a depth buffer
+// cleared to 0.5, compare Less and no depth write. Instances 3 and 4 lie in front (depth 0.25), 5 behind (0.75), 7 off
+// the target; a fragment that passes the early depth test stores byte 1 at its instance's index. Bytes 4 to 7 share a
+// word, as RealityKit's neighbouring queries do, so a byte store that is not atomic on the word shows as a lost 1
+static int queries(id<MTLDevice> device, id<MTLCommandQueue> queue, const char* path) {
+    NSError* error = nil;
+    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&error];
+    if (library == nil) return failed("newLibraryWithURL", error);
+    MTLRenderPipelineDescriptor* rd = [MTLRenderPipelineDescriptor new];
+    rd.vertexFunction = [library newFunctionWithName:@"query_vs"];
+    rd.fragmentFunction = [library newFunctionWithName:@"query_fs"];
+    rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    rd.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+    rd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:rd error:&error];
+    if (pipeline == nil) return failed("query pipeline", error);
+    MTLDepthStencilDescriptor* dd = [MTLDepthStencilDescriptor new];
+    dd.depthCompareFunction = MTLCompareFunctionLess;
+    dd.depthWriteEnabled = NO;
+    id<MTLDepthStencilState> depth = [device newDepthStencilStateWithDescriptor:dd];
+    const NSUInteger side = 64;
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:side height:side mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> colour = [device newTextureWithDescriptor:td];
+    td.pixelFormat = MTLPixelFormatDepth32Float;
+    id<MTLTexture> zbuf = [device newTextureWithDescriptor:td];
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = colour;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+    pass.depthAttachment.texture = zbuf;
+    pass.depthAttachment.loadAction = MTLLoadActionClear;
+    pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+    pass.depthAttachment.clearDepth = 0.5;
+    id<MTLBuffer> result = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    memset(result.contents, 0, 16);
+    const float corners[] = {-0.2f, -0.2f, 0.2f, -0.2f, -0.2f, 0.2f, 0.2f, -0.2f, 0.2f, 0.2f, -0.2f, 0.2f};
+    struct { float x, y, depth; uint32_t index; } boxes[] = {{-0.5f, 0, 0.25f, 3}, {0.5f, 0, 0.25f, 4}, {0, 0.5f, 0.75f, 5},
+                                                            {3, 3, 0.25f, 7}};
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> render = [cb renderCommandEncoderWithDescriptor:pass];
+    [render setRenderPipelineState:pipeline];
+    [render setDepthStencilState:depth];
+    [render setVertexBytes:corners length:sizeof(corners) atIndex:0];
+    [render setVertexBytes:boxes length:sizeof(boxes) atIndex:1];
+    [render setFragmentBuffer:result offset:0 atIndex:0];
+    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:4];
+    [render endEncoding];
+    if (waited(cb, "query render")) return 1;
+    const uint8_t* got = result.contents;
+    static const uint8_t want[16] = {0, 0, 0, 1, 1, 0, 0, 0};
+    char seen[16 * 3 + 1];
+    for (int i = 0; i < 16; i++) snprintf(seen + 3 * i, 4, "%02x ", got[i]);
+    if (memcmp(got, want, 16) != 0) {
+        fprintf(stderr, "Metal guest: query bytes %s; expected 1 at 3 and 4 (in front) only\n", seen);
+        return 1;
+    }
+    printf("metal-api queries ok: early-tested fragments stored 1 for the two boxes in front, none for the box behind or off the target\n");
+    return 0;
+}
+
 // Texture buffers (MTLTextureTypeTextureBuffer): kernel texbuf reads one the device made and writes one over an
 // MTLBuffer's bytes, element by element; the CPU checks every element through the buffer
 static int textureBuffers(id<MTLDevice> device, id<MTLCommandQueue> queue, const char* path) {
@@ -373,6 +435,7 @@ int main(int argc, char** argv) {
         if (shaders(device, queue, argv[1])) return 1;
         if (textureBuffers(device, queue, argv[1])) return 1;
         if (cubes(device, queue, argv[1])) return 1;
+        if (queries(device, queue, argv[1])) return 1;
         return surfaces(device, queue, argv[1]);
     }
 }

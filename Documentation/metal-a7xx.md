@@ -224,6 +224,14 @@ compiled by Xcode's Metal compiler into a `.metallib`, as an app ships them. In 
 
 The test prints the image as `metal-api row` lines on the console, from which the picture can be rebuilt.
 
+RealityKit decides whether to draw an entity from an occlusion query of its own, not Metal's visibility results: a
+box over the entity's bounds (`vsOcclusionQuery` + `fsFragmentQuery`), whose `[[early_fragment_tests]]` fragments
+store byte 1 at the instance's index in a buffer, read on the next frame. The test's `queries` step draws the same
+against a depth buffer cleared to 0.5: two boxes in front, one behind, one off the target, with neighbouring bytes in
+one word (ir3 makes the byte store an atomic AND and OR on the word). On the Quest on 2026-12-12 exactly the two in
+front stored 1. The AIR front end reads `early_fragment_tests` from the `air.fragment` entry, so ir3 does not ask for
+late Z for such a shader.
+
 **IOSurfaces in the guest.** A surface stays in guest RAM, and the GPU reads and writes it there
 ([roadmap](roadmap.md#iosurfaces-in-the-vm-measured-decided-2026-12-09)):
 - `virtgpu_transport.cpp` serves request 0x7e by looking the surface up in the process (`IOSurfaceLookup`).
