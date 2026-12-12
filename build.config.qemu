@@ -6,19 +6,40 @@
 # shellcheck source=build.config.common
 . "$HAKIOS/build.config.common"
 
-# the emulator, and the processor it plays: cortex-a710 (ARMv9/v8.5), the smallest model QEMU offers that has the
-# FCMA/FCADD/FHM/SHA3/SHA512 the visionOS dyld cache uses (ARMv8.2 cores like cortex-a76 lack them, so those ~25k
-# sites fall into a64emu, which does not emulate them). Not -cpu max: it advertises 52-bit VA (FEAT_LVA) and XNU,
-# built for 48-bit cores, panics (vm_sanitize.c VARANGE assertion). a710 keeps 48-bit VA, so no panic.
+# the emulator, and the processor it plays. Where the host offers native virtualization the guest runs on the
+# host's own cores -- HVF on macOS/arm64, KVM on Linux/arm64 with /dev/kvm -- which is several times faster than
+# translating every instruction (measured on an M3 Pro: the kernel's pmap_startup 54 ms under TCG, 7 ms under HVF;
+# Documentation/qemu.md, "Booting faster"). HVF accepts only the host, cortex-a53, cortex-a57 and max models, and
+# host carries the FCMA/FCADD/FHM/SHA3/SHA512 the visionOS dyld cache uses (ARMv8.2 cores like cortex-a76 lack
+# them, so those ~25k sites fall into a64emu, which does not emulate them); QEMU's HVF host model keeps 48-bit VA
+# (no FEAT_LVA), so XNU's vm_sanitize VARANGE assertion holds. Elsewhere TCG plays cortex-a710 (ARMv9/v8.5), the
+# smallest model QEMU offers with those instructions and 48-bit VA -- not -cpu max, which advertises 52-bit VA
+# (FEAT_LVA) and panics that assertion -- with a translation cache larger than the default, which a whole user
+# space fills, and thread=multi so the vCPUs translate on several host threads at once. Either value given in the
+# environment is kept (QEMU_ACCEL=hvf QEMU_CPU=host, QEMU_ACCEL=tcg,tb-size=384, ...).
 export QEMU=${QEMU:-qemu-system-aarch64}
-export QEMU_CPU=${QEMU_CPU:-cortex-a710}
+export QEMU_ACCEL=${QEMU_ACCEL:-}
+export QEMU_CPU=${QEMU_CPU:-}
+if [ -z "$QEMU_ACCEL" ]; then
+	case "$(uname -s)/$(uname -m)" in
+	Darwin/arm64) QEMU_ACCEL=hvf ;;
+	Linux/aarch64) [ -e /dev/kvm ] && QEMU_ACCEL=kvm || QEMU_ACCEL=tcg,tb-size=512,thread=multi ;;
+	*) QEMU_ACCEL=tcg,tb-size=512,thread=multi ;;
+	esac
+fi
+if [ -z "$QEMU_CPU" ]; then
+	case "$QEMU_ACCEL" in
+	hvf*|kvm*) QEMU_CPU=host ;;
+	*) QEMU_CPU=cortex-a710 ;;
+	esac
+fi
+export QEMU_ACCEL QEMU_CPU
 # the machine's memory: Darwin 27's window server and Metal's stand-in want more than 4 GB
 export QEMU_MEMORY=${QEMU_MEMORY:-6G}
-# how QEMU runs the code: TCG with a translation cache larger than its default, which a whole user space fills
-export QEMU_ACCEL=${QEMU_ACCEL:-tcg,tb-size=384}
 # the interrupt controller: version 3, as the phones' (the kernel has no driver for version 2)
 export QEMU_GIC=${QEMU_GIC:-3}
-# an aarch64 UEFI build: QEMU_FIRMWARE, else the first of these that is there (Debian/Ubuntu: qemu-efi-aarch64);
-# its variables file is the one beside it (..._VARS.fd), else an empty one
+# an aarch64 UEFI build: QEMU_FIRMWARE, else the first of these that is there (Debian/Ubuntu: qemu-efi-aarch64;
+# macOS/Homebrew: qemu's own edk2-aarch64-code.fd); its variables file is the one beside it (..._VARS.fd, or
+# edk2-arm-vars.fd beside an edk2-aarch64-code.fd), else an empty one of the firmware's size
 export QEMU_FIRMWARE=${QEMU_FIRMWARE:-}
-export QEMU_FIRMWARE_PLACES=${QEMU_FIRMWARE_PLACES:-/usr/share/AAVMF/AAVMF_CODE.fd /usr/share/qemu-efi-aarch64/QEMU_EFI.fd /usr/share/edk2/aarch64/QEMU_EFI.fd}
+export QEMU_FIRMWARE_PLACES=${QEMU_FIRMWARE_PLACES:-/usr/share/AAVMF/AAVMF_CODE.fd /usr/share/qemu-efi-aarch64/QEMU_EFI.fd /usr/share/edk2/aarch64/QEMU_EFI.fd /opt/homebrew/share/qemu/edk2-aarch64-code.fd /usr/local/share/qemu/edk2-aarch64-code.fd}

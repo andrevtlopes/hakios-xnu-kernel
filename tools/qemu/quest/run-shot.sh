@@ -5,6 +5,12 @@
 # CAPTURE=1 writes display.ppm. CAPTURE=2 also writes display-2.ppm on the next flush.
 # USER_TEST=1 waits for both user space GPU probes.
 # VULKAN_TEST=1 attaches RUNTIME_DISK and waits for the live Vulkan probes.
+# ACCEL= (default tcg,tb-size=256,thread=multi: tb-size stays 256 on the headset -- 512 is unmeasured
+# against its 8 GB alongside the 3 GB guest and the GPU hostmem; thread=multi is QEMU's arm-on-arm
+# default, written out for SMP>1. There is no HVF/KVM on the Quest: the guest runs translated on the
+# XR2's Kryo cores.)
+# LEAN= (default ,graphics=off,usb=off,its=off: no default VGA/USB/ITS for EDK2 to enumerate under TCG;
+# LEAN= empty disables). The RNG is on the MMIO transport for the same reason (was virtio-rng-pci).
 # Out: quest.serial, quest.err, quest.trace, kgsl.samples.
 set -eu
 cd "${RUN_DIR:-/data/local/tmp/hakios-virgl-hw}"
@@ -36,10 +42,11 @@ if [ "${VULKAN_TEST:-0}" = 1 ] || [ "${METAL_TEST:-0}" = 1 ]; then
   set -- -drive "file=${RUNTIME_DISK:?set RUNTIME_DISK},format=raw,if=none,id=runtime,readonly=on" \
     -device virtio-blk-device,drive=runtime
 fi
+LEAN=${LEAN-,graphics=off,usb=off,its=off}
 "$base/lib/ld-linux-aarch64.so.1" --library-path "$PWD/lib:$base/lib:$base/turnip/vk" "$base/qemu-system-aarch64" \
-  -L "$base/share" -M virt,gic-version=3 -cpu cortex-a710 -smp 1 -m 3G -accel tcg,tb-size=256 \
+  -L "$base/share" -M "virt,gic-version=3$LEAN" -cpu cortex-a710 -smp 1 -m 3G -accel "${ACCEL:-tcg,tb-size=256,thread=multi}" \
   -drive "if=pflash,format=raw,readonly=on,file=$base/edk2-aarch64-code.fd" -drive if=pflash,format=raw,file=vars.fd \
-  -drive file=fat:rw:esp,format=raw,if=virtio -device virtio-rng-pci -device virtio-gpu-gl-device,drm_native_context=on,blob=on,hostmem=512M -device ramfb \
+  -drive file=fat:rw:esp,format=raw,if=virtio -device virtio-rng-device -device virtio-gpu-gl-device,drm_native_context=on,blob=on,hostmem=512M -device ramfb \
   -device loader,file=payload.bin,addr=0xF0000000,force-raw=on -display egl-headless,rendernode=/dev/null \
   "$@" -monitor none -serial file:quest.serial -no-reboot -nic none -global virtio-mmio.force-legacy=false \
   -trace 'enable=virtio_gpu_cmd_*,file=quest.trace' 2>quest.err &

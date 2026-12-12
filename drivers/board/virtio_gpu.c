@@ -10,7 +10,8 @@
  * 2D scanout, as it is now. The loader's framebuffer (UEFI's, on QEMU ramfb's) stays what the text console and
  * MiniIOMobileFramebuffer draw into. Its memory becomes the backing of a 2D resource of the same size, set as
  * scanout 0; a thread hands what is drawn to the host -- a transfer and a flush -- virtio_gpu_hz times a second
- * (default 30). Nothing that draws knows the GPU is there. (QEMU's own window then shows the virtio GPU's output;
+ * (default 30: each tick copies the whole framebuffer, host work where QEMU runs on a headset).
+ * Nothing that draws knows the GPU is there. (QEMU's own window then shows the virtio GPU's output;
  * until a scanout is set it says "Display output is not active".)
  *
  * The protocol is the virtio specification's (version 1.2, "GPU Device"): requests on the control queue, each a
@@ -27,6 +28,7 @@
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
+#include <mach/mach_time.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <miscfs/devfs/devfs.h>
@@ -1300,11 +1302,24 @@ gpu_flush(struct gpu_device *d)
 static void
 gpu_flusher(void *param __unused, wait_result_t wr __unused)
 {
+	/* The period, less what the flush itself took, slept away, so the rate is the period and not
+	 * period-plus-flush. (delay() after the flush would sleep too -- it blocks the thread for waits
+	 * this long, spinning only for very short ones -- but it cannot count the flush's own time;
+	 * msleep() with the remainder can. Nobody wakes this channel, the timeout is the wake.) */
+	const uint64_t period_ns = 1000000000ull / gpu_hz;
 	printf("virtio-gpu: scanout 0 refresh worker started, %ux%u at %u Hz\n",
 	    gpu_dev.width, gpu_dev.height, gpu_hz);
 	while (gpu_ready) {
+		uint64_t began = mach_absolute_time(), took_ns = 0, left_ns;
+		struct timespec ts;
 		gpu_flush(&gpu_dev);
-		delay(1000000 / gpu_hz);
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &took_ns);
+		left_ns = took_ns < period_ns ? period_ns - took_ns : 0;
+		ts.tv_sec = (time_t)(left_ns / 1000000000ull);
+		ts.tv_nsec = (long)(left_ns % 1000000000ull);
+		lck_mtx_lock(&gpu_dev.lock);
+		(void)msleep(&gpu_ready, &gpu_dev.lock, PZERO, "virtio-gpu-flush", &ts);
+		lck_mtx_unlock(&gpu_dev.lock);
 	}
 }
 
@@ -1330,7 +1345,7 @@ hakios_virtio_gpu_init(void)
 	(void)PE_parse_boot_argn("virtio_gpu_native_test", &gpu_native_test, sizeof(gpu_native_test));
 	(void)PE_parse_boot_argn("virtio_gpu_user", &gpu_user_enabled, sizeof(gpu_user_enabled));
 	(void)PE_parse_boot_argn("virtio_gpu_hz", &gpu_hz, sizeof(gpu_hz));
-	if (gpu_hz == 0 || gpu_hz > 120) {
+	if (gpu_hz == 0 || gpu_hz > 240) {
 		gpu_hz = 30;
 	}
 	bus = ml_io_map(VIRTIO_BUS, VIRTIO_SLOTS * VIRTIO_SLOT_SIZE);

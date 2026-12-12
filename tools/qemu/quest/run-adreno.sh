@@ -6,6 +6,9 @@
 # (mk-turnip.sh --push). The run directory has payload.bin and loader.efi, and Debian's Mesa 26.2.8 that QEMU's
 # egl-headless display loads: lib/ (libEGL, libEGL_mesa, libgallium, libgbm), dri/ (the libdril stub as
 # swrast_dri.so and zink_dri.so), gbm/dri_gbm.so, 50_mesa.json and QEMU's modules/.
+# ACCEL= (default tcg,tb-size=256,thread=multi) and LEAN= (default ,graphics=off,usb=off,its=off; empty
+# disables): as run-shot.sh -- no HVF/KVM on the Quest, tb-size stays 256 (512 unmeasured on the headset),
+# and no default VGA/USB/ITS or PCI RNG for EDK2 to enumerate under TCG.
 # Out: quest.serial (the guest), quest.err (Turnip's TU_KGSL_LOG), kgsl.samples (kgsl's memory for QEMU's pid).
 set -eu
 cd /data/local/tmp/hakios-virgl-hw
@@ -17,10 +20,11 @@ export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink VK_ICD_FILENAMES=$ba
 mkdir -p esp/EFI/BOOT cache
 cp loader.efi esp/EFI/BOOT/BOOTAA64.EFI
 rm -f vars.fd quest.serial quest.err quest.trace; truncate -s 64M vars.fd
+LEAN=${LEAN-,graphics=off,usb=off,its=off}
 "$base/lib/ld-linux-aarch64.so.1" --library-path "$PWD/lib:$base/lib:$base/turnip/vk" "$base/qemu-system-aarch64" \
-  -L "$base/share" -M virt,gic-version=3 -cpu cortex-a710 -smp 1 -m 3G -accel tcg,tb-size=256 \
+  -L "$base/share" -M "virt,gic-version=3$LEAN" -cpu cortex-a710 -smp 1 -m 3G -accel "${ACCEL:-tcg,tb-size=256,thread=multi}" \
   -drive "if=pflash,format=raw,readonly=on,file=$base/edk2-aarch64-code.fd" -drive if=pflash,format=raw,file=vars.fd \
-  -drive file=fat:rw:esp,format=raw,if=virtio -device virtio-rng-pci -device virtio-gpu-gl-device -device ramfb \
+  -drive file=fat:rw:esp,format=raw,if=virtio -device virtio-rng-device -device virtio-gpu-gl-device -device ramfb \
   -device loader,file=payload.bin,addr=0xF0000000,force-raw=on -display egl-headless,rendernode=/dev/null \
   -monitor none -serial file:quest.serial -no-reboot -nic none -global virtio-mmio.force-legacy=false \
   -trace 'enable=virtio_gpu_cmd_*,file=quest.trace' 2>quest.err &

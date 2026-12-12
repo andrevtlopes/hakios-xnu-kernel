@@ -2,13 +2,15 @@
 # The emulator's processor must carry the instructions the Apple user space uses that an ARMv8.2 core lacks:
 # FCMA (fcmla/fcadd), FHM and SHA3. The visionOS dyld shared cache has ~25k such sites, and the kernel's
 # a64emu does not emulate them, so on an ARMv8.2 core they trap as undefined and the program dies with SIGILL.
-# build.config.qemu therefore defaults QEMU_CPU to cortex-a710 (ARMv9, has them, keeps 48-bit VA so XNU's
-# vm_sanitize VARANGE assertion holds -- unlike -cpu max, which advertises 52-bit VA and panics).
+# build.config.qemu therefore defaults to a core that has them and keeps 48-bit VA so XNU's vm_sanitize
+# VARANGE assertion holds -- unlike -cpu max under TCG, which advertises 52-bit VA (FEAT_LVA) and panics:
+# cortex-a710 under TCG, the host core under HVF/KVM (HVF takes no other model with these instructions).
 #
 # This boots a tiny freestanding init that runs `fcmla` then `eor3` and exits, as pid 1, twice:
-#   - the repo default (cortex-a710, or whatever QEMU_CPU build.config.qemu gives): the init must reach exit(0);
-#   - a cortex-a76 control: the init must die with SIGILL (signal 4), proving the instructions really are gated
-#     and the kernel does not emulate them -- otherwise this test would prove nothing.
+#   - the repo default (whatever build.config.qemu gives): the init must reach exit(0);
+#   - a cortex-a76 control, forced onto TCG (HVF will not take the model): the init must die with SIGILL
+#     (signal 4), proving the instructions really are gated and the kernel does not emulate them --
+#     otherwise this test would prove nothing.
 #
 #   workbench/qemu_fcma_test.sh KERNEL
 #
@@ -70,18 +72,19 @@ python3 "$REPO/kernel/host/llvm/place-kernel.py" --program "$W/init.lld" "$W/roo
 chmod 755 "$W/root/sbin/launchd"
 python3 "$REPO/tools/apfs/mkapfs.py" -o "$W/root.img" Root="$W/root" > /dev/null || { echo "FAIL the root does not build"; exit 1; }
 
-boot() { # CPU  LOG
+boot() { # CPU  LOG  [ACCEL]
 	# Run qemu-kernel.sh with PATH's bash, not its /bin/bash shebang: macOS ships bash 3.2, which errors on the
 	# script's empty "${extra[@]}" under set -u. Linux /bin/bash is 4+, so this is a no-op there.
-	QEMU_CPU=$1 bash "$REPO/tools/qemu-kernel.sh" --ramdisk "$W/root.img" --boot-args 'rd=md0' \
+	# An empty CPU leaves build.config.qemu's own choice (host under HVF/KVM, cortex-a710 under TCG).
+	QEMU_CPU=$1 QEMU_ACCEL=${3:-} bash "$REPO/tools/qemu-kernel.sh" --ramdisk "$W/root.img" --boot-args 'rd=md0' \
 		--until 'initproc failed to start' --seconds 120 --log "$2" "$KERNEL" > "$2.out" 2>&1
 	tr -d '\r' < "$2" > "$2.clean" && mv "$2.clean" "$2"
 }
 
 # The default core (whatever build.config.qemu gives): the instructions must run, so the init reaches exit(0).
-boot "${QEMU_CPU:-cortex-a710}" "$W/default.log"
-# The ARMv8.2 control: the instructions must trap as SIGILL.
-boot cortex-a76 "$W/a76.log"
+boot "${QEMU_CPU:-}" "$W/default.log"
+# The ARMv8.2 control, on TCG (the only accelerator that takes a cortex-a76): it must trap as SIGILL.
+boot cortex-a76 "$W/a76.log" 'tcg,tb-size=384'
 
 default_ok=0; a76_sigill=0
 grep -aq 'exit status 0' "$W/default.log" && ! grep -aq 'signal 4' "$W/default.log" && default_ok=1

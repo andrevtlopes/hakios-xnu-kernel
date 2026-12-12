@@ -28,7 +28,8 @@
 #     --audio FILE      a virtio sound device, whose output QEMU writes into FILE (a WAV file); the kernel
 #                       plays /dev/hakios-audio through it
 #     --disk FILE       a disk image on a virtio disk, read only, which the kernel gets as the block device /dev/rvblk0
-#     --cpus N          processors (default 1)
+#     --cpus N          processors (default 4: the window server and the framebuffer's scaling threads want
+#                       cores to draw on; --cpus 1 boots as one processor did)
 #     --qemu ARGS       more for QEMU: devices, e.g. --qemu "-device virtio-keyboard-device" (the kernel's virtio
 #                       drivers take the MMIO transports: "-device virtio-*-device", not the PCI ones)
 #     --quiet           no -v
@@ -43,7 +44,10 @@
 #     --interactive     the console on this terminal, to type on (the shell of tools/qemu-root.sh's root);
 #                       Ctrl-C ends it. --until, --type and --screen are not for it
 #     --window          the screen in a window of QEMU's, whose keyboard and pointer are the machine's
-#                       virtio keyboard and tablet (the kernel's buttons and touch screen)
+#                       virtio keyboard and tablet (the kernel's buttons and touch screen); the guest is
+#                       told fb_hz=120 and virtio_gpu_hz=120 unless --boot-args or --defconfig says otherwise,
+#                       so a 120 Hz host display is fed at its own rate (fb_hz= is the framebuffer's refresh,
+#                       virtio_gpu_hz= the virtio GPU worker's; Documentation/qemu.md, "Booting faster")
 #
 # Needs qemu-system-aarch64 and an aarch64 UEFI (Debian/Ubuntu: qemu-system-arm qemu-efi-aarch64).
 # The kernel: kernel/build.sh (with LLVM's tools or theos'); the loader: arch/arm64/boot/build.sh, made here if
@@ -56,7 +60,7 @@ HAKIOS=$HERE
 export HAKIOS
 # shellcheck source=../build.config.qemu
 source "$HERE/${QEMU_BUILD_CONFIG:-build.config.qemu}"
-until_text='Waiting on <dict|panic\(' seconds=300 screen='' log=$PWD/qemu-kernel.log args='' defconfig='' ramdisk='' cpus=1 verbose=-v extra=() typed='' after=5 forward='' then='' monitor='' qmp='' disk='' audio='' interactive='' display=none
+until_text='Waiting on <dict|panic\(' seconds=300 screen='' log=$PWD/qemu-kernel.log args='' defconfig='' ramdisk='' cpus=4 verbose=-v extra=() typed='' after=5 forward='' then='' monitor='' qmp='' disk='' audio='' interactive='' display=none
 with_devices=1 image='' identity=''
 while [ $# -gt 0 ] && [ "${1#--}" != "$1" ]; do
 	case $1 in
@@ -127,16 +131,34 @@ else
 		identity=$W/identity.bin
 	fi
 	# the console on the screen too only for a picture of it: in QEMU each line scrolls the whole framebuffer
-	cmdline="$verbose cpus=$cpus${screen:+ console_screen=1}${with_devices:+ virtio_net=1 virtio_input=1}${disk:+ virtio_blk=1}${audio:+ virtio_sound=1}${defconfig:+ $defconfig} $args"
+	# (in a window the guest refreshes at 120 Hz unless told otherwise: fb_hz= is the framebuffer's own
+	# refresh, virtio_gpu_hz= the virtio GPU worker's -- both default lower, 60 and 30 --
+	# and a 120 Hz host display would be fed at half or a quarter of its rate)
+	fps_args=''
+	if [ "$display" = gtk ]; then
+		case " $defconfig $args " in *" fb_hz="*) ;; *) fps_args=' fb_hz=120' ;; esac
+		case " $defconfig $args " in *" virtio_gpu_hz="*) ;; *) fps_args="$fps_args virtio_gpu_hz=120" ;; esac
+	fi
+	cmdline="$verbose cpus=$cpus${screen:+ console_screen=1}${with_devices:+ virtio_net=1 virtio_input=1}${disk:+ virtio_blk=1}${audio:+ virtio_sound=1}${defconfig:+ $defconfig}$fps_args $args"
 	python3 "$HERE/arch/arm64/boot/mkpayload.py" -o "$W/payload.bin" kernel="$kernel" ${ramdisk:+ramdisk="$ramdisk"} \
 		${identity:+identity="$identity"} "--cmdline=${cmdline# }" > /dev/null || die "no payload"
 fi
-cp "${firmware%CODE.fd}VARS.fd" "$W/vars.fd" 2> /dev/null || truncate -s 64M "$W/vars.fd"
+# the variables file beside the firmware (..._VARS.fd; Homebrew's edk2-aarch64-code.fd has edk2-arm-vars.fd
+# beside it), else an empty one of the firmware's own size (the pflash units are a pair)
+vars_template="${firmware%CODE.fd}VARS.fd"
+[ -f "$vars_template" ] || vars_template="$(dirname "$firmware")/edk2-arm-vars.fd"
+cp "$vars_template" "$W/vars.fd" 2> /dev/null || truncate -s "$(wc -c < "$firmware")" "$W/vars.fd"
 [ -n "$monitor" ] || monitor=$W/monitor
 : > "$log"
-machine=("$QEMU" -M "virt,gic-version=$QEMU_GIC" -cpu "$QEMU_CPU" -smp "$cpus" -m "$QEMU_MEMORY" -accel "$QEMU_ACCEL"
+# (graphics=off, usb=off, its=off: no default VGA, USB controller or GIC ITS for the firmware to enumerate --
+# the display is ramfb's, the kernel's virtio devices are on the MMIO transports and take SPI interrupts, and
+# nothing here has a USB host driver; each device the firmware need not connect is time it does not spend, most
+# of all under TCG. The ESP stays on PCI virtio (if=virtio): on the MMIO transport it would take the slot the
+# kernel's --disk device is expected in, as /dev/rvblk0. The RNG is on MMIO for the same reason in reverse:
+# virtio-rng-pci made the firmware enumerate a PCI device nothing drives.)
+machine=("$QEMU" -M "virt,gic-version=$QEMU_GIC,graphics=off,usb=off,its=off" -cpu "$QEMU_CPU" -smp "$cpus" -m "$QEMU_MEMORY" -accel "$QEMU_ACCEL"
 	-drive "if=pflash,format=raw,readonly=on,file=$firmware" -drive "if=pflash,format=raw,file=$W/vars.fd"
-	-drive "file=fat:rw:$W/esp,format=raw,if=virtio" -device virtio-rng-pci -device ramfb
+	-drive "file=fat:rw:$W/esp,format=raw,if=virtio" -device virtio-rng-device -device ramfb
 	-device "loader,file=$W/payload.bin,addr=0xF0000000,force-raw=on" -display "$display"
 	-serial chardev:console -monitor "unix:$monitor,server,nowait" -no-reboot "${devices[@]}" "${extra[@]}")
 if [ -n "$interactive" ]; then
@@ -153,10 +175,10 @@ reached=''
 while kill -0 "$qemu" 2> /dev/null && [ $((SECONDS - started)) -lt "$seconds" ]; do
 	if grep -aqE "$until_text" "$log"; then
 		reached=1
-		sleep 2                                         # (the screen catches up with the console)
+		[ -z "$screen" ] || sleep 2                   # (the screen catches up with the console)
 		break
 	fi
-	sleep 1
+	sleep 0.2                                         # (a second at a time was a second added to every run)
 done
 if [ -n "$reached" ] && [ -n "$typed" ] && kill -0 "$qemu" 2> /dev/null; then
 	# a key at a time, as a person types, and a line only once the last one is done: the shell has said its

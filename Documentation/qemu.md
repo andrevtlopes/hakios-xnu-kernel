@@ -30,6 +30,112 @@ command here while it types (`--then`). `--identity DeviceTree.bin` gives the pa
 is, as `./bench` does on a phone (`BENCH_IDENTITY`), for a loader built without one; `--image FILE` boots an image of
 `tools/image.py` as it is. Its head lists every option.
 
+## Booting faster, and more frames per second
+
+Where the time goes, measured line by line on the serial port (Apple M3 Pro, QEMU 11.1.4, Homebrew's
+`edk2-aarch64-code.fd`, one processor, to the shell's first prompt):
+
+| | UEFI banner | loader starts | kernel starts | shell |
+| --- | --- | --- | --- | --- |
+| TCG, `cortex-a710` | 0.15 s | 6.1 s | 6.3 s | 7.0 s |
+| HVF, `host` | 0.06 s | 5.4 s | 5.4 s | 5.5 s |
+
+The kernel's own work is the small part either way (`pmap_startup` 54 ms under TCG, 7 ms under HVF): almost
+all of the boot is the firmware, and inside the firmware one wait of about 5.2 s between the TPM probe lines
+and `BdsDxe: loading Boot0001` -- the boot manager's own timeout (`PcdBootManagerTimeout`, 5 in the ArmVirtQemu
+build), which no CPU speed shortens. It does not move for removing the network card, the RNG, the default VGA,
+USB or the ITS (all tried), nor for `-fw_cfg opt/org.tianocore/BootTimeout` in string or file form, which this
+firmware build does not read. Preseeding the `BootTimeout` UEFI variable was tried with a small EFI program:
+`GetVariable` answers, but `SetVariable` returns `EFI_INVALID_PARAMETER` for every variable on this build, so
+that is left undone, as is the larger step of a bare-metal stub that boots the kernel without a UEFI at all.
+Until one of those lands, ~5 s of every boot is the firmware's, on any host.
+
+What is done about the rest:
+
+- **Native acceleration where the host offers it** (`build.config.qemu`): HVF with `-cpu host` on macOS/arm64,
+  KVM with `-cpu host` on Linux/arm64 with `/dev/kvm`, else TCG with `cortex-a710,tb-size=512,thread=multi`
+  (a translation cache a whole user space does not fill at once, and vCPUs translating on several host threads).
+  HVF takes only `host`, `cortex-a53`, `cortex-a57` and `max`; `host` carries the FCMA/SHA3/SHA512 the dyld
+  cache needs and keeps 48-bit VA, so neither the VARANGE assertion nor a64emu is in play. `QEMU_ACCEL=` and
+  `QEMU_CPU=` in the environment still win over the detection.
+- **Fewer devices for the firmware to enumerate** (`tools/qemu-kernel.sh`): `graphics=off,usb=off,its=off` on
+  the machine (the display is ramfb's, the virtio devices are MMIO with SPI interrupts, nothing has a USB host
+  driver), and the RNG on the MMIO transport (`virtio-rng-device`, was `virtio-rng-pci`). The ESP drive stays
+  on PCI virtio: on MMIO it would take the slot `--disk`'s device is expected in, as `/dev/rvblk0`.
+- **The script's own waits**: the log was polled once a second and slept 2 s more after the stop text, which
+  added up to ~3 s to every run's wall time; it polls every 0.2 s now and sleeps the 2 s only when a screen
+  picture is asked for.
+- **Four processors by default** (`--cpus 4`): the window server and the framebuffer's scaling threads
+  (`fb_threads=4`) want cores to draw on. `--cpus 1` still boots as one processor did.
+- **The virtio GPU worker** (`drivers/board/virtio_gpu.c`): still 30 Hz by default (`virtio_gpu_hz=` sets it,
+  now to 240 at most) -- each tick is a whole-framebuffer transfer, and where QEMU runs on a headset that copy
+  is host work on the same cores as the guest's translation, so the default stays where the Quest logs have
+  it. What changed is the pacing: the worker sleeps out the rest of each period (`msleep`, the flush's own
+  time counted against it), so the rate is the period and not period-plus-flush. (`delay()` after the flush
+  slept too -- it blocks the thread for waits this long, spinning only for very short ones -- it just could
+  not count the flush's time.)
+- **120 Hz in a window** (desktop hosts only): `--window` adds `fb_hz=120 virtio_gpu_hz=120` unless
+  `--boot-args` or `--defconfig` already sets either, so a 120 Hz host display is fed at its own rate instead
+  of the framebuffer's 60 Hz default. Headless on a desktop, the same pair as boot-args (with `virtio_gpu=1`
+  and `-device virtio-gpu-device` through `--qemu`) measures the guest past 60 fps; the framebuffer's own
+  pacing (`fb_beat`, `fb_queue`, flipping and scanout) is unchanged. On the Quest neither half of the pair
+  belongs in a payload by default (below).
+
+For more still: `--cpus 8` on a many-core host (the loader starts each secondary through PSCI; four is what
+`workbench/qemu_smp_test.sh` holds), `QEMU_ACCEL=tcg,tb-size=1024,thread=multi` under TCG where host memory
+allows, and on the build side `BUILD_LTO=1` (`build.config.common`) or a RELEASE kernel -- both build-wide
+choices with their own costs, deliberately not QEMU's defaults. Homebrew's firmware is found without help now
+(`edk2-aarch64-code.fd` and its `edk2-arm-vars.fd` beside it are in `QEMU_FIRMWARE_PLACES`).
+
+**The Quest 3 is a different machine from the one above, and none of the HVF/KVM part applies to it.** There
+QEMU itself runs on the headset (Android, from an adb shell), so there is no hypervisor to detect: the guest
+`cortex-a710` is TCG-translated on the XR2 Gen 2's Kryo cores, and the GPU work is the Adreno 740's own --
+the guest's msm commands go through the native context to virglrenderer's KGSL backend with no VirGL
+translation (below). What is left to be slow is the guest's translated CPU and the submission path, plus the
+same ~5 s of EDK2 boot timeout, now paid at TCG speed on the headset -- against a boot whose first swap is
+~1,500 s in, none of which the lean options below touch. The launcher the visionOS boots actually run is
+`run-mon.sh` (`/data/local/tmp/hakios/full-metal/run-mon.sh` on the headset, v23 through v30; now in the
+repository as `tools/qemu/quest/run-mon.sh`, copied from the headset 2026-12-11 -- `run-full.sh` is the same
+script without the QMP monitor socket, and `run-shot.sh`/`run-native.sh`/`run-adreno.sh` are the GPU probes).
+All of them carry the parts of the above that do apply, each overridable: `ACCEL=` (default
+`tcg,tb-size=256,thread=multi` -- tb-size stays 256: 512 MB of translation cache is unmeasured against the
+headset's 8 GB alongside the 3 GB guest and the GPU hostmem, and `run-mon.sh`'s MemAvailable low-water mark
+is how to measure it; `thread=multi` is QEMU's arm-on-arm default, written out, so no change is expected
+from it), `LEAN=` (default `,graphics=off,usb=off,its=off`, no default VGA/USB/ITS for EDK2 to enumerate --
+safe here, the GPU and disk are MMIO devices on SPI interrupts; empty disables), and the RNG on MMIO. They
+save part of the EDK2 wait and nothing else; they were not run on the headset when written.
+
+Two Quest specifics the desktop defaults must not override. First, the scanout worker above *does* run in
+these boots (v29 log: `virtio-gpu: scanout 0 refresh worker started, 800x600 at 30 Hz`): the native context
+presents through `PRESENT`, but the worker still transfers the whole framebuffer to the host at
+`virtio_gpu_hz=` (30 by default) in between, so a Quest payload keeps `virtio_gpu_hz=30` -- raising it buys
+visible rate with whole-framebuffer copies on the Kryo cores, and `fb_hz=120` on top would pace the window
+server at 120 Hz into a 30 Hz scanout. Second, `SMP=` is the lever that uses several Kryo cores (`SMP=4`
+with `cpus=4` in the payload, as the v29 payload already has); the scripts' default stays 1 for a
+deterministic boot. Two caps that are *not* the guest's fps: the USB browser preview samples the captured
+frame every 250 ms (~4 fps, `preview.py`), and the on-device preview every 34 ms (~29 fps, `preview-local`);
+the guest itself presents as fast as its CPU and the Adreno retire submissions, paced in software by the
+Turnip backend because the headless scanout has no vblank (below).
+
+**More memory for guest apps on the Quest.** There is no special Android switch to pull: QEMU runs as the
+shell user (uid 2000) from an adb shell, outside the app cgroups and their Java heap limits
+(`dalvik.vm.heapgrowthlimit` 256m / `heapsize` 512m govern Java heaps, not a native process's `mmap`), and
+the headset is a production build -- SELinux denies the shell user the LMK/zram/cgroup knobs
+(`/sys/module/lowmemorykiller` is absent on this kernel, `/proc/sys/vm/overcommit_memory` and the memory
+cgroup files are permission-denied), so there is nothing to tune there without root. What bounds the guest
+is its own RAM as the loader hands it to the kernel. At `-m 3G` the payload loaded at `0xF0000000` splits the
+guest's RAM and the larger free block the loader finds is below it: window `0x48000000` + `0x58000000`
+(1.4 GB), so the kernel's `sane_size` is ~1.1 GB and `scale_setup` leaves scale 0 (`task_max` 512,
+`thread_max` 1536, `maxproc` unscaled; v29 log). A window of >= 3 GB -- `-m 6G` puts ~3 GB above the payload,
+the same shape as the desktop's 6 GB boot -- gives scale 2 (`task_max` 1024, `thread_max` 5120, `maxproc`
+doubled), a compressor and buffer cache sized from the larger `sane_size`, and that much more room before
+the guest's own jetsam has to act; per-app jetsam limits themselves come from the guest's memorystatus
+policy for the identity it is told, not from the host. The cost is host pages touched:
+guest RAM is mapped on demand, but the headset has 8 GB total with ~4.7 GB MemAvailable idle, already
+carrying the guest's touched pages, the GPU hostmem arena (`HOSTMEM=`, 2048 MB reserved, touched as blobs
+are allocated) and the translation cache -- so `-m` is an experiment to measure with `run-mon.sh`'s
+low-water mark (`MEM=6G`), not a free setting, and `HOSTMEM=` down is the other side of the same budget.
+
 ## Checking the VirGL command path
 
 Boot with `virtio_gpu=1 virtio_gpu_test=1` and a modern virtio-mmio

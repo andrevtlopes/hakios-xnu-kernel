@@ -58,10 +58,12 @@ boot() {
 	local args=$1 log=$2 identity=${3:-}
 	python3 "$HERE/../arch/arm64/boot/mkpayload.py" -o "$W/payload.bin" kernel="$W/kernel" ${identity:+identity="$identity"} \
 		${args:+--cmdline "$args"} > /dev/null
-	cp "${FIRMWARE%CODE.fd}VARS.fd" "$W/vars.fd" 2> /dev/null || truncate -s 64M "$W/vars.fd"
-	timeout 120 "$QEMU" -M "virt,gic-version=$QEMU_GIC" -cpu "$QEMU_CPU" -m 4G \
+	vars_template="${FIRMWARE%CODE.fd}VARS.fd"
+	[ -f "$vars_template" ] || vars_template="$(dirname "$FIRMWARE")/edk2-arm-vars.fd"
+	cp "$vars_template" "$W/vars.fd" 2> /dev/null || truncate -s "$(wc -c < "$FIRMWARE")" "$W/vars.fd"
+	timeout 120 "$QEMU" -M "virt,gic-version=$QEMU_GIC,graphics=off,usb=off,its=off" -cpu "$QEMU_CPU" -accel "$QEMU_ACCEL" -m 4G \
 		-drive if=pflash,format=raw,readonly=on,file="$FIRMWARE" -drive if=pflash,format=raw,file="$W/vars.fd" \
-		-drive file=fat:rw:"$W/esp",format=raw,if=virtio -device virtio-rng-pci \
+		-drive file=fat:rw:"$W/esp",format=raw,if=virtio -device virtio-rng-device \
 		-device loader,file="$W/payload.bin",addr=0xF0000000,force-raw=on \
 		-display none -serial stdio -monitor none -no-reboot > "$log" 2>&1 &
 	local qemu=$!
