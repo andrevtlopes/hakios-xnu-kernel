@@ -1392,6 +1392,23 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
  #if DEVELOPMENT || DEBUG
  	/*
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
+@@ -2186,6 +2230,16 @@ skipcheck:
+ 				printf("Process[%d] has been terminated before it could be converted to a corpse.\n", proc_getpid(p));
+ 			} else {
+ 				printf("Process[%d] crashed: %s. Too many corpses being created.\n", proc_getpid(p), p->p_comm);
++				/* hakios: and what ended it, which the corpse (the crash report) would have told: the exit reason (namespace,
++				 * code, its description) or the signal */
++				if (p->p_exit_reason != OS_REASON_NULL) {
++					const char *desc = exit_reason_get_string_desc(p->p_exit_reason);
++					printf("Process[%d] %s: exit reason namespace %u code 0x%llx flags 0x%llx signal %d: %s\n", proc_getpid(p),
++					    p->p_comm, p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
++					    (unsigned long long)p->p_exit_reason->osr_flags, WTERMSIG(p->p_xstat), desc != NULL ? desc : "(no description)");
++				} else {
++					printf("Process[%d] %s: no exit reason, status 0x%x\n", proc_getpid(p), p->p_comm, p->p_xstat);
++				}
+ 			}
+ 			create_corpse = FALSE;
+ 		}
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
