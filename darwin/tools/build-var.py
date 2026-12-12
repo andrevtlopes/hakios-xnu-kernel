@@ -54,6 +54,9 @@ def main():
     ap.add_argument('--cmdline', help='the command line instead of BASE\'s')
     ap.add_argument('--kernel', help='a kernel instead of BASE\'s (kernel/build.sh\'s mach.development.bcm2837)')
     ap.add_argument('--seed', default='metal-cache-seed', help='the stage cache\'s seed directory (default metal-cache-seed)')
+    ap.add_argument('--hakios-file', action='append', default=[], metavar='PATH',
+                    help='a file put in /private/var/hakios under its own name (repeatable): for example a program '
+                    'the boot-arg exec_swap=NAME:/private/var/hakios/NAME runs in place of the system image\'s')
     ap.add_argument('--identity', help='an identity blob (arch/arm64/boot/mkidentity.py --blob) for the payload\'s '
                     '"identity" entry, which wins over the loader\'s own: the Vision Pro\'s, from '
                     'build/visionos27/firmware/DeviceTree.bin, makes MobileGestalt answer a RealityDevice')
@@ -72,6 +75,9 @@ def main():
             c = h.children.setdefault('metal-cache-seed', mkapfs.Node('metal-cache-seed', stat.S_IFDIR | 0o755))
             for s in stages:
                 c.children[s.name] = mkapfs.Node(s.name, stat.S_IFREG | 0o644, source=str(s))
+            for extra in args.hakios_file:
+                p = Path(extra).resolve()
+                h.children[p.name] = mkapfs.Node(p.name, stat.S_IFREG | 0o755, source=str(p))
         return root
 
     volume = d / 'data-var.apfs'
