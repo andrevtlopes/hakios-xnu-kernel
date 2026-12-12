@@ -7,6 +7,15 @@
 // that everything they do besides drawing -- the scenes, the reveal, which process waits on which -- can be watched at
 // that speed. The pixels are the Quest's to show.
 //
+// A slow GPU (boot-arg metal_nogpu_cost=MS[,PROCESS:MS...], with metal_nogpu=1): each submission takes MS milliseconds
+// (a decimal; PROCESS's own where it is named) of one GPU that every process shares, in the order submitted -- a clock
+// in POSIX shared memory ("the GPU is busy until"), as kgsl serves the Quest's Adreno 740 -- and its fence passes, and
+// the buffers it named become idle to the CPU, only when it is done. What the Quest's GPU being seconds behind does to
+// visionOS (backboardd drew only clears there, 12 December) can then be watched on the Mac. Each 10 s a process says
+// "nogpu: N submissions in T s, their GPU time X ms, waited behind others Y ms (the longest Z ms)". With
+// metal_nogpu_shared=0 each process has a GPU of its own instead, as if the GPU switched to another's work at once
+// (on the Quest wakeboardd's composites went on at 27 a second while each of backboardd's submissions took 2-8 s).
+//
 // An IOSurface (kHakiosSurface) is described as the virtio transport describes it, and its buffer is the surface's own
 // pages in this process.
 #include "hakios-metal/gpu.hpp"
@@ -14,7 +23,9 @@
 
 #include <IOSurface/IOSurfaceRef.h>
 
+#include <atomic>
 #include <chrono>
+#include <thread>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +36,7 @@
 #include <mutex>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
+#include <sys/stat.h>
 
 namespace hakios::metal {
 namespace {
@@ -35,8 +47,63 @@ constexpr uint64_t kVaStart = 0x100000000ull;    // the first GPU address handed
 constexpr uint64_t kA7xxGmemBase = 0x1000000;     // fake_gpu.cpp's, the A7XX GMEM aperture
 constexpr uint64_t kSpeedBin = 0;
 
+// metal_nogpu_cost=: this process's cost of a submission in ns (0: none, finished at once)
+int64_t costFromBootArgs() {
+    char args[1024] = "";
+    size_t size = sizeof(args) - 1;
+    if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) != 0) return 0;
+    const char* at = strstr(args, "metal_nogpu_cost=");
+    if (!at || (at != args && at[-1] != ' ')) return 0;
+    at += strlen("metal_nogpu_cost=");
+    const char* end = at + strcspn(at, " ");
+    double ms = strtod(at, nullptr);   // the default, before the first comma
+    const char* me = getprogname();
+    for (const char* c = strchr(at, ','); c && c < end; c = strchr(c + 1, ',')) {
+        const char* name = c + 1;
+        const char* colon = strchr(name, ':');
+        if (!colon || colon > end) break;
+        if (size_t(colon - name) == strlen(me) && strncmp(name, me, size_t(colon - name)) == 0) ms = strtod(colon + 1, nullptr);
+    }
+    return ms > 0 ? int64_t(ms * 1e6) : 0;
+}
+
+// the one GPU every process shares: when it will have done what it has been given
+std::atomic<int64_t>* sharedClock(bool* shared) {
+    static std::atomic<int64_t>* clock = nullptr;
+    static bool isShared = false;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        char args[1024] = "";
+        size_t size = sizeof(args) - 1;
+        const bool own = sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0 && strstr(args, "metal_nogpu_shared=0");
+        int fd = own ? -1 : shm_open("hakios.nogpu.clock", O_RDWR | O_CREAT, 0666);
+        if (fd >= 0) {
+            (void)fchmod(fd, 0666);
+            (void)ftruncate(fd, 16384);   // the first to open it sizes it; the others' refusal is fine
+            void* m = mmap(nullptr, 16384, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            close(fd);
+            if (m != MAP_FAILED) {
+                clock = static_cast<std::atomic<int64_t>*>(m);
+                isShared = true;
+            }
+        }
+        if (!clock) clock = new std::atomic<int64_t>(0);   // this process's own GPU: no sharing with the others
+    });
+    *shared = isShared;
+    return clock;
+}
+
 class NullGpu final : public Transport {
 public:
+    NullGpu() : cost_(costFromBootArgs()) {
+        if (cost_) {
+            bool shared = false;
+            clock_ = sharedClock(&shared);
+            say("nogpu: a submission takes %.3f ms of %s\n", cost_ / 1e6,
+                shared ? "the GPU every process shares (hakios.nogpu.clock)"
+                       : "a GPU of this process's own (metal_nogpu_shared=0, or the shared clock could not be opened)");
+        }
+    }
     ~NullGpu() override {
         for (auto& [handle, bo] : bos_) release(bo);
     }
@@ -56,6 +123,21 @@ public:
     }
 
     int call(uint32_t request, void* arg, size_t bytes) override {
+        if (cost_ && request == kWaitFence) {
+            const auto& w = *static_cast<MsmWaitFence*>(arg);
+            return sleepUntil(finishOf(w.fence), w.timeout.seconds * 1000000000 + w.timeout.nanoseconds);
+        }
+        if (cost_ && request == kGemCpuPrep) {
+            const auto& p = *static_cast<MsmGemCpuPrep*>(arg);
+            int64_t idle = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                auto bo = bos_.find(p.handle);
+                if (bo == bos_.end()) return ENOENT;
+                idle = bo->second.busyUntil;
+            }
+            return sleepUntil(idle, p.timeout.seconds * 1000000000 + p.timeout.nanoseconds);
+        }
         std::lock_guard<std::mutex> lock(mutex_);
         switch (request) {
         case kGetParam: {
@@ -112,6 +194,7 @@ public:
         case kGemSubmit: {
             auto& s = *static_cast<MsmGemSubmit*>(arg);
             s.fence = ++fence_ ? fence_ : ++fence_;   // finished already: every wait on it ends at once
+            if (cost_) schedule(s);
             noteSurfaces(s);
             return 0;
         }
@@ -129,7 +212,53 @@ private:
         uint64_t size, iova;
         IOSurfaceRef surface;   // a surface's buffer: its pages, held while the buffer is (else the memory is ours)
         uint32_t surfaceId = 0;
+        int64_t busyUntil = 0;  // (a slow GPU) when the last submission that named it is done
     };
+
+    // (a slow GPU; mutex_ held) S is given its place on the shared GPU: after whatever it is still doing, COST_ long
+    void schedule(const MsmGemSubmit& s) {
+        const int64_t now = nowNs();
+        int64_t busy = clock_->load(std::memory_order_relaxed), start, finish;
+        do {
+            start = busy > now ? busy : now;
+            finish = start + cost_;
+        } while (!clock_->compare_exchange_weak(busy, finish, std::memory_order_relaxed));
+        finish_[s.fence % kFences] = Finish{s.fence, finish};
+        const auto* list = reinterpret_cast<const MsmSubmitBo*>(uintptr_t(s.bos));
+        for (uint32_t i = 0; list && i < s.nr_bos; i++) {
+            auto bo = bos_.find(list[i].handle);
+            if (bo != bos_.end()) bo->second.busyUntil = finish;
+        }
+        // what it says each 10 s
+        statSubmits_++;
+        statBehind_ += start - now;
+        if (start - now > statLongest_) statLongest_ = start - now;
+        if (!statSince_) statSince_ = now;
+        if (now - statSince_ >= 10000000000ll) {
+            say("nogpu: %u submissions in %.1f s, their GPU time %.1f ms, waited behind others %.1f ms (the longest %.1f "
+                "ms)\n", statSubmits_, (now - statSince_) / 1e9, statSubmits_ * cost_ / 1e6, statBehind_ / 1e6,
+                statLongest_ / 1e6);
+            statSince_ = now;
+            statSubmits_ = 0;
+            statBehind_ = statLongest_ = 0;
+        }
+    }
+    // when FENCE is done (one long gone, its slot taken by a later one, is done)
+    int64_t finishOf(uint32_t fence) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const Finish& f = finish_[fence % kFences];
+        return f.fence == fence ? f.at : 0;
+    }
+    // until AT, unless DEADLINE (of nowNs's clock) comes first: ETIMEDOUT then, as the driver says it
+    int sleepUntil(int64_t at, int64_t deadline) {
+        for (;;) {
+            const int64_t now = nowNs();
+            if (now >= at) return 0;
+            if (now >= deadline) return ETIMEDOUT;
+            const int64_t until = at < deadline ? at : deadline;
+            std::this_thread::sleep_for(std::chrono::nanoseconds(until - now));
+        }
+    }
 
     // Nothing is drawn, so what a frame would be is told instead: each submission that names a surface's buffer (the
     // display's surfaces among them, whose IDs MiniIOMobileFramebuffer's swap lines give), on the console as
@@ -223,6 +352,14 @@ private:
     std::map<uint32_t, uint32_t> submits_;   // submissions that named a surface, by its ID
     uint32_t handles_ = 0, queues_ = 0, fence_ = 0;
     uint64_t nextVa_ = kVaStart;
+    // a slow GPU (metal_nogpu_cost=)
+    static constexpr uint32_t kFences = 4096;   // fences still in flight, far fewer than this
+    struct Finish { uint32_t fence; int64_t at; };
+    const int64_t cost_;
+    std::atomic<int64_t>* clock_ = nullptr;
+    Finish finish_[kFences] = {};
+    int64_t statSince_ = 0, statBehind_ = 0, statLongest_ = 0;
+    uint32_t statSubmits_ = 0;
 };
 
 }  // namespace
