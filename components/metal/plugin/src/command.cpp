@@ -936,6 +936,11 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
 
 }  // namespace hakios::metal
 
+namespace hakios::metal {
+// how long a fence is waited for (the queue's waiter, and a transport that waits for its own submission)
+int64_t fencePatienceNs() { return gPatienceNs.load(std::memory_order_relaxed); }
+}  // namespace hakios::metal
+
 // the C API's (hakios_metal.h): how long a fence is waited for; 0 or less keeps what was
 extern "C" void hakios_metal_set_fence_patience(int64_t ns) {
     if (ns > 0) {

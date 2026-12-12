@@ -10,6 +10,10 @@
 #include <array>
 #include <cerrno>
 #include <map>
+#include <mutex>
+#include <cstdio>
+#include <cstdlib>
+#include <sys/sysctl.h>
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
@@ -18,6 +22,7 @@
 #include <unistd.h>
 
 namespace hakios::metal {
+int64_t fencePatienceNs();   // (command.cpp: 5 s unless metal_patience= said otherwise)
 namespace {
 
 constexpr uint32_t kHandles = 2048;           // the kernel's USER_BO_COUNT (virtio_gpu_user.inc)
@@ -30,8 +35,46 @@ int invoke(int fd, unsigned long code, void* arg) {
     return ioctl(fd, code, arg) == 0 ? 0 : errno;
 }
 
+// boot-arg metal_vgpu_stats=1: every 10 s, how many commands this process sent the GPU, how long they took (the
+// device lock's wait and the host's round trip: the kernel has one request in flight for every process), and the
+// longest -- what made a fence the GPU had passed reach its waiter seconds late on the Quest
+bool statsOn() {
+    static int on = -1;
+    if (on < 0) {
+        char args[1024] = "";
+        size_t size = sizeof(args) - 1;
+        on = sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0 && strstr(args, "metal_vgpu_stats=1") != nullptr;
+    }
+    return on;
+}
+
+void stats(uint32_t kind, int64_t ns) {
+    static std::mutex m;
+    static uint64_t count, waits, submits, total, longest, since;
+    static uint32_t longestKind;
+    const uint64_t now = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    std::lock_guard<std::mutex> g(m);
+    if (!since) since = now;
+    count++;
+    waits += kind == kWait;
+    submits += kind == kSubmit;
+    total += uint64_t(ns);
+    if (uint64_t(ns) > longest) longest = uint64_t(ns), longestKind = kind;
+    if (now - since >= 10000000000ull) {
+        fprintf(stderr, "vgpu: %s[%d] %.1f s: %llu commands (%llu waits, %llu submits), %.1f ms in them, the longest "
+                "%.1f ms (command %u)\n", getprogname(), getpid(), (now - since) / 1e9, (unsigned long long)count,
+                (unsigned long long)waits, (unsigned long long)submits, total / 1e6, longest / 1e6, longestKind);
+        count = waits = submits = total = longest = 0;
+        since = now;
+    }
+}
+
 int command(int fd, hakios_vgpu_command& c) {
+    const auto began = statsOn() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     int e = invoke(fd, HAKIOS_VGPU_COMMAND, &c);
+    if (statsOn())
+        stats(c.command, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
     if (e || !c.response_words) return e;
     // Linux errnos on the wire, Darwin errnos to Transport callers.
     switch (int32_t(c.response[1])) {
@@ -248,8 +291,9 @@ private:
         std::atomic_thread_fence(std::memory_order_release);
         int e = command(fd_, c);
         if (e) return e;
-        // Keep BO closes and later submits behind the guest's one pending fence.
-        e = wait(s.queueid, fence, nowNs() + 5000000000ll);
+        // Keep BO closes and later submits behind the guest's one pending fence: as long as any fence is waited for
+        // (metal_patience=; a fixed 5 s here failed backboardd's submissions on the Quest under TCG with ETIMEDOUT)
+        e = wait(s.queueid, fence, nowNs() + fencePatienceNs());
         if (!e) {
             std::atomic_thread_fence(std::memory_order_acquire);
             s.fence = fence;
