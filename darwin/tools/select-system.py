@@ -61,6 +61,7 @@ SKIP_EXT = ('.weights', '.weights_nonane', '.metallib', '.mov', '.pcm', '.scnz',
 # the layouts of the on-screen keyboard, the emoji, the list of public domain suffixes
 DATA_FRAMEWORKS = tuple(f'System/Library/{name}.framework/' for name in (
     'PrivateFrameworks/TextInputUI', 'PrivateFrameworks/CoreEmoji', 'Frameworks/CFNetwork'))
+CALIBRATION = 'System/Library/PrivateFrameworks/CVCalibration.framework/NominalBlob/'
 # never from applications: their sound, video and 3D content
 SKIP_APP_EXT = ('.mov', '.mp4', '.m4a', '.caf', '.wav', '.heic', '.aiff', '.metallib', '.scnz', '.usdz')
 # pictures the user interface is drawn with: small images, and asset catalogs up to this size
@@ -164,6 +165,11 @@ def wanted_file(path, size):
         # a framework's own binary, at any size: the ones not in the dyld cache are linked from the file, and a
         # program that links one does not start without it (SystemEnvironments, 5.6 MB: visionOS's RealityEnvironment)
         if re.search(r'/([^/]+)\.framework/\1$', path):
+            return True
+        # the headset's nominal camera and display calibration, all of it (7 MB, .bin tables, SerializedFFA.bin 4.3 MB):
+        # without one of them cvcalibrationd stops on a fatal error and no calibration snapshot reaches Polaris, which
+        # arkitd waits for (WAIT_FOR_CV_CALIBRATION_SNAPSHOT) and backboardd waits for arkitd
+        if path.startswith(CALIBRATION):
             return True
         if re.search(r'/(XPCServices|Support|Helpers)/', path):
             return size <= 32 << 20 and not path.lower().endswith(('.png', '.car', '.loctable', '.caml'))

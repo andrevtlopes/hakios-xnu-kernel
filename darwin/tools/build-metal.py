@@ -33,7 +33,9 @@ if __name__ == '__main__':
     # without it /Applications is left out whole
     apps = [a for a in option('--apps', '').split(',') if a]
     # --firmware PATH,PATH: these files taken from the firmware's rootfs, where image-tree has none (select-system.py
-    # left out framework binaries over 4 MB until it kept them: SystemEnvironments, which RealityEnvironment links)
+    # left out framework binaries over 4 MB until it kept them: SystemEnvironments, which RealityEnvironment links);
+    # a folder is taken whole, in place of the one image-tree has (CVCalibration.framework/NominalBlob: image-trees
+    # made before select-system.py kept it have none of its calibration tables)
     firmware = [p for p in option('--firmware', '').split(',') if p]
     read = mkapfs.read_tree
     name = (d / 'selected-name').read_text()
@@ -50,13 +52,16 @@ if __name__ == '__main__':
                 print(f'build-metal.py: /Applications with {", ".join(apps)} only', flush=True)
             for rel in firmware:
                 src = v / 'firmware' / 'rootfs' / rel
-                if not src.is_file():
-                    sys.exit(f'build-metal.py: --firmware: no file {src}')
+                if not src.is_file() and not src.is_dir():
+                    sys.exit(f'build-metal.py: --firmware: no file or folder {src}')
                 *dirs, leaf = Path(rel).parts
                 node = root
                 for part in dirs:
-                    node = node.children[part]
-                node.children[leaf] = mkapfs.Node(leaf, stat.S_IFREG | 0o755, source=str(src))
+                    node = node.children.setdefault(part, mkapfs.Node(part, stat.S_IFDIR | 0o755))
+                if src.is_dir():
+                    node.children[leaf] = read(str(src), leaf)
+                else:
+                    node.children[leaf] = mkapfs.Node(leaf, stat.S_IFREG | 0o755, source=str(src))
                 print(f'build-metal.py: {rel} from the firmware', flush=True)
             library = root.children['System'].children['Library']
             library.children['xpc'].children['launchd.plist'].source = str(d / launchd)
