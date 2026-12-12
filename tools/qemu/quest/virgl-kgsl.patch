@@ -129,10 +129,10 @@ index 3eb33e9..303661c 100644
  
 diff --git a/src/drm/kgsl/kgsl_renderer.c b/src/drm/kgsl/kgsl_renderer.c
 new file mode 100644
-index 0000000..aa23121
+index 0000000..27f0dcc
 --- /dev/null
 +++ b/src/drm/kgsl/kgsl_renderer.c
-@@ -0,0 +1,1233 @@
+@@ -0,0 +1,1317 @@
 +/*
 + * Copyright 2026 HakiOS
 + * SPDX-License-Identifier: MIT
@@ -237,8 +237,36 @@ index 0000000..aa23121
 +   uint32_t last_ts;            /* kgsl's */
 +   struct {
 +      uint32_t fence, ts;
++      uint64_t submitted_ns;   /* (HAKIOS_KGSL_TRACE=1) when GPU_COMMAND returned; 0 once its retirement was said */
++      uint32_t nr_ibs;
++      bool in_fence;
++      uint32_t polls;          /* the guest's waits that found it not yet retired */
++      bool stuck_said;         /* busy for 5 s: said once */
++      uint64_t first_poll_ns, last_poll_ns;
 +   } recent[KGSL_RECENT];
 +};
++
++/* HAKIOS_KGSL_TRACE=1: a GPU_COMMAND that blocked QEMU's thread for more than 50 ms, and a guest fence first seen
++ * retired more than 500 ms after its submission (with the context's reset status from kgsl): where the guest's long
++ * fences go -- the GPU itself, a hang kgsl recovered from, or the submission's wait for an in-fence */
++static int
++kgsl_trace_on(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *e = getenv("HAKIOS_KGSL_TRACE");
++      on = e != NULL && e[0] == '1';
++   }
++   return on;
++}
++
++static uint64_t
++kgsl_now_ns(void)
++{
++   struct timespec t;
++   clock_gettime(CLOCK_MONOTONIC, &t);
++   return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
++}
 +
 +/* a run of guest pages, imported by its address in this process (KGSL_USER_MEM_TYPE_ADDR) */
 +struct kgsl_piece {
@@ -1105,7 +1133,12 @@ index 0000000..aa23121
 +      gpu_cmd.numsyncs = 1;
 +   }
 +
++   const uint64_t before = kgsl_trace_on() ? kgsl_now_ns() : 0;
 +   ret = kgsl_ioctl(dctx->fd, IOCTL_KGSL_GPU_COMMAND, &gpu_cmd);
++   const uint64_t after = kgsl_trace_on() ? kgsl_now_ns() : 0;
++   if (after && after - before > 50000000ull)
++      drm_log("kgsl trace: queue %u fence %u: GPU_COMMAND blocked %.1f ms (%u IBs, in-fence %d)", queue->id, req->fence,
++              (after - before) / 1e6, nr_ibs, in_fence_fd >= 0);
 +   if (ret) {
 +      drm_err("GPU_COMMAND failed: %s (%u IBs)", strerror(-ret), nr_ibs);
 +      goto out_error;
@@ -1114,6 +1147,12 @@ index 0000000..aa23121
 +   uint32_t ts = gpu_cmd.timestamp;
 +   queue->recent[req->fence % KGSL_RECENT].fence = req->fence;
 +   queue->recent[req->fence % KGSL_RECENT].ts = ts;
++   queue->recent[req->fence % KGSL_RECENT].submitted_ns = after;
++   queue->recent[req->fence % KGSL_RECENT].nr_ibs = nr_ibs;
++   queue->recent[req->fence % KGSL_RECENT].in_fence = in_fence_fd >= 0;
++   queue->recent[req->fence % KGSL_RECENT].polls = 0;
++   queue->recent[req->fence % KGSL_RECENT].stuck_said = false;
++   queue->recent[req->fence % KGSL_RECENT].first_poll_ns = queue->recent[req->fence % KGSL_RECENT].last_poll_ns = 0;
 +   queue->last_fence = req->fence;
 +   queue->last_ts = ts;
 +   queue->submitted = true;
@@ -1245,6 +1284,51 @@ index 0000000..aa23121
 +      ts = queue->recent[req->fence % KGSL_RECENT].ts;
 +
 +   rsp->ret = retired(dctx->fd, queue->id, ts) ? 0 : -ETIMEDOUT;
++   if (rsp->ret != 0 && kgsl_trace_on() && queue->recent[req->fence % KGSL_RECENT].fence == req->fence) {
++      const uint64_t now = kgsl_now_ns();
++      if (!queue->recent[req->fence % KGSL_RECENT].polls++)
++         queue->recent[req->fence % KGSL_RECENT].first_poll_ns = now;
++      queue->recent[req->fence % KGSL_RECENT].last_poll_ns = now;
++      const uint64_t sub = queue->recent[req->fence % KGSL_RECENT].submitted_ns;
++      if (sub && now - sub > 5000000000ull && !queue->recent[req->fence % KGSL_RECENT].stuck_said) {
++         /* how far this context got: the newest earlier timestamp retired (a wait that does not wait; kgsl's
++          * READTIMESTAMP is refused by the Quest's SELinux policy) */
++         uint32_t done = 0;
++         for (uint32_t back = 1; back <= 64 && ts > back; back++) {
++            if (retired(dctx->fd, queue->id, ts - back)) {
++               done = ts - back;
++               break;
++            }
++         }
++         uint32_t stat = queue->id;
++         int e = kgsl_prop(dctx->fd, KGSL_PROP_GPU_RESET_STAT, &stat, sizeof(stat));
++         drm_log("kgsl trace: queue %u fence %u ts %u STILL BUSY %.1f s after its submission (%u IBs, in-fence %d, %u "
++                 "waits): the context has retired up to ts %u (0: none of the 64 before), last submitted ts %u; reset "
++                 "status %s%u", queue->id, req->fence, ts, (now - sub) / 1e9, queue->recent[req->fence % KGSL_RECENT].nr_ibs,
++                 queue->recent[req->fence % KGSL_RECENT].in_fence, queue->recent[req->fence % KGSL_RECENT].polls, done,
++                 queue->last_ts, e ? "unread " : "", e ? (unsigned)-e : stat);
++         queue->recent[req->fence % KGSL_RECENT].stuck_said = true;
++      }
++   }
++   if (rsp->ret == 0 && ts && kgsl_trace_on() && queue->recent[req->fence % KGSL_RECENT].fence == req->fence &&
++       queue->recent[req->fence % KGSL_RECENT].submitted_ns) {
++      const uint64_t took = kgsl_now_ns() - queue->recent[req->fence % KGSL_RECENT].submitted_ns;
++      queue->recent[req->fence % KGSL_RECENT].submitted_ns = 0;
++      if (took > 500000000ull) {
++         const uint64_t now = kgsl_now_ns(), sub = now - took;
++         const uint64_t fp = queue->recent[req->fence % KGSL_RECENT].first_poll_ns;
++         const uint64_t lp = queue->recent[req->fence % KGSL_RECENT].last_poll_ns;
++         drm_log("kgsl trace: queue %u fence %u: %u waits found it busy, the first %.1f ms after its submission, the last "
++                 "%.1f ms before this one", queue->id, req->fence, queue->recent[req->fence % KGSL_RECENT].polls,
++                 fp ? (fp - sub) / 1e6 : -1.0, lp ? (now - lp) / 1e6 : -1.0);
++         uint32_t stat = queue->id;
++         int e = kgsl_prop(dctx->fd, KGSL_PROP_GPU_RESET_STAT, &stat, sizeof(stat));
++         drm_log("kgsl trace: queue %u fence %u ts %u retired %.1f ms after its submission (%u IBs, in-fence %d); "
++                 "reset status %s%u, last fence %u", queue->id, req->fence, ts, took / 1e6,
++                 queue->recent[req->fence % KGSL_RECENT].nr_ibs, queue->recent[req->fence % KGSL_RECENT].in_fence,
++                 e ? "unread " : "", e ? (unsigned)-e : stat, queue->last_fence);
++      }
++   }
 +   return 0;
 +}
 +
