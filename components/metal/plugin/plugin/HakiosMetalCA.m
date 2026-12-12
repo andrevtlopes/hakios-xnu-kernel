@@ -602,11 +602,18 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	id _depthIn;                        /* a depth texture whose depth a pass kept in a Stencil8 texture's depth plane (hm_read_render_pass):
 					     * that texture, not retained (only compared) */
 	BOOL _arrayOfOne;                   /* a 2D array of one slice made as a 2D texture (over an IOSurface): it answers 2D array */
+	id _overBuffer;                     /* made by -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]: that buffer (retained),
+					     * which -buffer answers, and where in it the rows lie: QuartzCore's CALayerContentsCache::
+					     * drawTexture draws a layer's contents into [[texture buffer] contents] and clears
+					     * bufferBytesPerRow x height bytes there first -- a nil buffer was a write to address 0
+					     * that took backboardd down with the Vision identity, every layer's contents with it */
+	NSUInteger _overBufferOffset, _overBufferBytesPerRow;
 }
 - (instancetype)initWithHakiosDevice:(HakiosMetalDevice *)device texture:(hakios_metal_texture *)texture
 			  descriptor:(MTLTextureDescriptor *)descriptor usage:(MTLTextureUsage)usage;
 - (hakios_metal_texture *)hakiosTexture;
 - (void)hakiosSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
+- (void)hakiosOverBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow;
 - (void)hakiosShadow:(IOSurfaceRef)surface;
 - (BOOL)hakiosIsShadow;
 - (BOOL)hakiosIsTurned;
@@ -6329,6 +6336,7 @@ HM_REFUSES_OUT_LOUD
 {
 	MTLTextureUsage usage;
 	hakios_metal_texture *texture;
+	HakiosMetalTexture *made;
 
 	if (descriptor == nil || ![descriptor isKindOfClass:[MTLTextureDescriptor class]]) {
 		hm_refusal(self, _cmd, "was given no MTLTextureDescriptor; it returns nil");
@@ -6365,7 +6373,10 @@ HM_REFUSES_OUT_LOUD
 			 (unsigned long)bytesPerRow, (unsigned long)offset, hakios_metal_error());
 		return nil;
 	}
-	return [[HakiosMetalTexture alloc] initWithHakiosDevice:_device texture:texture descriptor:descriptor usage:usage];
+	made = [[HakiosMetalTexture alloc] initWithHakiosDevice:_device texture:texture descriptor:descriptor usage:usage];
+	/* it answers -buffer with this one (a copy as well: its caller's rows are in the buffer, as it laid them out) */
+	[made hakiosOverBuffer:self offset:offset bytesPerRow:bytesPerRow];
+	return made;
 }
 
 /* the SPI form QuartzCore sends: the image size beside the rows, which a single 2D level does not need */
@@ -6447,6 +6458,7 @@ HM_REFUSES_OUT_LOUD
 	if (_iosurface != NULL) {
 		CFRelease(_iosurface);
 	}
+	[_overBuffer release];
 	free(_shadowBase);
 	if (_turnedSurface != NULL) {
 		hakios_metal_texture_free(_turnedSurface);
@@ -6553,9 +6565,20 @@ HM_REFUSES_OUT_LOUD
 - (NSUInteger)parentRelativeLevel   { return _parentLevel; }
 - (NSUInteger)parentRelativeSlice   { return _parentSlice; }
 - (id)rootResource                  { return self; }
-- (id)buffer                        { return nil; }   /* not a view of an MTLBuffer either: the memory is the texture's own */
-- (NSUInteger)bufferOffset          { return 0; }
-- (NSUInteger)bufferBytesPerRow     { return (NSUInteger)hakios_metal_texture_bytes_per_row(_texture); }   /* the GPU's pitch */
+/* nil unless the texture was made over a buffer's bytes: then that buffer, the offset and the pitch it was made with */
+- (id)buffer                        { return _overBuffer; }
+- (NSUInteger)bufferOffset          { return _overBuffer != nil ? _overBufferOffset : 0; }
+- (NSUInteger)bufferBytesPerRow
+{
+	return _overBuffer != nil ? _overBufferBytesPerRow : (NSUInteger)hakios_metal_texture_bytes_per_row(_texture);   /* else the GPU's pitch */
+}
+- (void)hakiosOverBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow
+{
+	[_overBuffer release];
+	_overBuffer = [buffer retain];
+	_overBufferOffset = offset;
+	_overBufferBytesPerRow = bytesPerRow;
+}
 - (IOSurfaceRef)iosurface           { return _iosurface; }
 - (NSUInteger)iosurfacePlane        { return _iosurfacePlane; }
 /* A surface whose rows the GPU cannot take as they lie (a pitch that is not a multiple of 64 bytes: a client that chose
