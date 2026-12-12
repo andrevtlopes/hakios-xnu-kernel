@@ -2309,11 +2309,15 @@ HM_REFUSES_OUT_LOUD
  * bindings, and each -drawPrimitives: one whole pass of hakios-metal's (begin, state, draw, end: hakios_metal_cb_draw).
  * No _MTLRenderCommandEncoder exists to inherit from; the base is _MTLCommandEncoder, as for the compute encoder.
  */
-/* (metal_probe=1) a probed pass's draws: asked for, given to the core, dropped (the control), and the first given one said:
- * its program and the fragment stage's textures (size, and the IOSurface under it) */
+/* (metal_probe=1) a probed pass's draws: asked for, given to the core, dropped (the control), and each given one said --
+ * its program and the fragment stage's textures (size, and the IOSurface under it) -- the first on the pass's line, every
+ * one (up to HM_PROBE_DRAWS) on a line of its own after it: the first alone was a clear, and what drew after it, into a
+ * frame still black, went unnamed */
+#define HM_PROBE_DRAWS 16
 struct hm_probe {
 	unsigned asked, given, drop;
 	char first[320];
+	char draws[HM_PROBE_DRAWS][320];
 };
 
 @interface HakiosMetalRenderCommandEncoder : _MTLCommandEncoder {
@@ -8181,6 +8185,9 @@ hm_probe_target(HakiosMetalTexture *t, MTLRenderPassDescriptor *d, struct hakios
 				 control == 3 ? "CONTROL magenta, draws dropped" : control == 2 ? "CONTROL magenta under its draws" : "as asked",
 				 lit, magenta, centre, corner, counts->asked, counts->given, load, store, clear.red, clear.green, clear.blue, clear.alpha,
 				 counts->first[0] != '\0' ? counts->first : "none");
+			for (unsigned d = 0; counts->given > 1 && d < MIN(counts->given, (unsigned)HM_PROBE_DRAWS); d++) {
+				hm_print("probe: pass %u draw %u of %u: %s\n", n, d + 1, counts->given, counts->draws[d]);
+			}
 		}
 		CFRelease(surface);
 		free(counts);
@@ -12339,18 +12346,23 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		hakios_metal_cb_refuse(cb, hakios_metal_error());
 		return;
 	}
-	if (_probe != NULL && _probe->given++ == 0) {
-		size_t at = (size_t)snprintf(_probe->first, sizeof(_probe->first), "%s, %u vertices x%u; fs textures",
-					    hakios_metal_program_name([_pipeline hakiosProgram]) ?: "?", (unsigned)count, (unsigned)instances);
-		for (unsigned i = 0; i < _fsHighestTexture && at < sizeof(_probe->first); i++) {
+	if (_probe != NULL && _probe->given < HM_PROBE_DRAWS) {
+		char *said = _probe->draws[_probe->given];
+		const size_t room = sizeof(_probe->draws[0]);
+		size_t at = (size_t)snprintf(said, room, "%s, %u %s x%u; fs textures",
+					    hakios_metal_program_name([_pipeline hakiosProgram]) ?: "?", (unsigned)count,
+					    indexBuffer != nil ? "indices" : "vertices", (unsigned)instances);
+		for (unsigned i = 0; i < _fsHighestTexture && at < room; i++) {
 			HakiosMetalTexture *t = _fsTextures[i];
 			if (t == nil) continue;
 			char under[24] = " own";
 			if ([t iosurface] != NULL) snprintf(under, sizeof(under), " surface %u", IOSurfaceGetID([t iosurface]));
-			at += (size_t)snprintf(_probe->first + at, sizeof(_probe->first) - at, " %u:%lux%lu f%lu%s", i, (unsigned long)[t width],
+			at += (size_t)snprintf(said + at, room - MIN(at, room), " %u:%lux%lu f%lu%s", i, (unsigned long)[t width],
 					       (unsigned long)[t height], (unsigned long)[t pixelFormat], under);
 		}
+		if (_probe->given == 0) memcpy(_probe->first, said, sizeof(_probe->first));
 	}
+	if (_probe != NULL) _probe->given++;
 	hm_spend_clears(&_pass);   /* the fills are recorded: the pass's later draws load what they left */
 }
 
