@@ -8108,8 +8108,13 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct hakios_metal_render_pass 
 		pass->visibility = [(HakiosMetalBuffer *)[d visibilityResultBuffer] hakiosBuffer];
 	}
 	if ([d renderTargetArrayLength] > 1) {
-		snprintf(why, size, "renderTargetArrayLength %lu (layered rendering); one layer is served", (unsigned long)[d renderTargetArrayLength]);
-		return NO;
+		/* layered rendering is not served yet: the pass draws into each attachment's one slice (its descriptor's, the
+		 * first layer by default) and a draw's render_target_array_index goes nowhere. visionOS's compositor draws both
+		 * eyes as the two layers of one pass; refused, the pass had no encoder and RealityKit called through the empty
+		 * IMP cache of a nil one (re::RenderGraphContext::encodeDrawBasedClear, backboardd at pc 0). Served this way the
+		 * first layer -- the left eye -- has the picture, and the second keeps what it had. */
+		HM_ONCE("a render pass with renderTargetArrayLength %lu (layered rendering): served as its attachments' first layer "
+			"only -- the left eye of a stereo pass; the other layers are not drawn\n", (unsigned long)[d renderTargetArrayLength]);
 	}
 	if ([d defaultRasterSampleCount] > 1) {
 		snprintf(why, size, "defaultRasterSampleCount %lu; one sample is served", (unsigned long)[d defaultRasterSampleCount]);
@@ -11897,12 +11902,14 @@ hm_fold_keep(uint64_t key, const uint8_t *fold, unsigned length)
 	_pass.visibility_offset = offset;
 }
 
+/* Amplification is not served yet: a draw runs once, as its first view (amplification_id 0, the left eye of a stereo
+ * draw), into the layer the pass draws -- the layered pass above, served as its first layer, is the other half of this */
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)mappings
 {
-	(void)mappings;
 	if (count > 1) {
-		hm_print("refused: vertex amplification count %lu; profile 0 amplifies nothing; the next draw is failed\n", (unsigned long)count);
-		snprintf(_refused, sizeof(_refused), "vertex amplification count %lu is not served", (unsigned long)count);
+		HM_ONCE("vertex amplification count %lu (first view's offsets: viewport %u, layer %u): each draw runs once, as view 0 only "
+			"-- the left eye of a stereo draw\n", (unsigned long)count,
+			mappings != NULL ? mappings[0].viewportArrayIndexOffset : 0, mappings != NULL ? mappings[0].renderTargetArrayIndexOffset : 0);
 	}
 }
 
