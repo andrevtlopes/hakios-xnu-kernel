@@ -27,6 +27,7 @@
 #include "log.h"
 
 extern void hakios_bt_uart_init(void);
+extern void hakios_hostgpu_init(void);
 extern void hakios_bt_wcn6750_init(void);
 extern void hakios_scmi_perf_init(void);
 extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
@@ -91,6 +92,7 @@ hakios_drivers_init(void)
 	if (CONFIG_VIRTIO_INPUT) {
 		hakios_virtio_input_init();  /* boot-arg virtio_input=1: QEMU's pointer and keyboard */
 	}
+	hakios_hostgpu_init();          /* boot-arg hostgpu=1: the Mac's GPU, through RAM the host shares (board/hostgpu.c) */
 	touch_controller_init();        /* boot-arg touchscreen=1: the touch screen, by the driver of the controller the board lists */
 	if (CONFIG_PROFILER) {
 		hakios_prof_start();  /* boot-arg hakios_prof=NAME: a sampling profiler */

@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,62 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,63 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -131,6 +131,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/image.c	standard
 +bsd/dev/board/virtio_blk.c	standard
 +bsd/dev/board/virtio_gpu.c	standard
++bsd/dev/board/hostgpu.c	standard
 +bsd/dev/board/sparse.c	standard
 +bsd/dev/board/sound.c	standard
 +bsd/dev/board/qmi.c	standard
