@@ -10,11 +10,13 @@
 #include <TargetConditionals.h>
 #endif
 
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <optional>
 #include <vector>
+#include <sys/sysctl.h>
 
 #include "hakios-metal/command.hpp"
 #include "hakios-metal/compiler.hpp"
@@ -140,8 +142,10 @@ struct hakios_metal_library {
     std::vector<uint8_t> bytes;   // the library's own copy: MetalLibrary points into it
     MetalLibrary lib;
 };
+struct HostSource;
 struct hakios_metal_kernel {
     std::shared_ptr<CompiledKernel> kernel;   // shared with every command buffer that dispatched it and has not completed
+    std::shared_ptr<HostSource> host;         // (metal_host=1) its AIR and constants, the Mac's GPU's pipeline made of them
 };
 struct hakios_metal_queue {
     std::shared_ptr<CommandQueue> queue;   // (its command buffers hold it too: freed with the last of them)
@@ -150,6 +154,12 @@ struct hakios_metal_queue {
 };
 struct hakios_metal_cb {
     std::shared_ptr<CommandBuffer> cb;
+    // the host bridge's (metal_host=1, host_bridge.inc): this buffer's records, what they name held until they are
+    // sent, and the vertex stage's tables as the host has them
+    std::vector<uint64_t> host;
+    std::vector<std::shared_ptr<void>> hostKeep;
+    std::vector<std::shared_ptr<Texture>> hostVsTextures;
+    std::vector<uint32_t> hostVsSamplers;
     // hakios_metal_cb_set_vertex_textures's tables, sticky as an encoder's state is: the texture objects held so that
     // what a later draw names is alive, the samplers copied (their four words are all a draw takes)
     std::vector<std::shared_ptr<Texture>> vsTextures;
@@ -169,11 +179,34 @@ struct hakios_metal_texture {
 };
 struct hakios_metal_sampler {
     Sampler sampler;                    // four words, copied into each dispatch's table: nothing of it stays on the GPU
+    hakios_metal_sampler_desc desc{};   // as it was asked for (the host bridge makes Metal's of it)
+};
+// a program's two functions as the pipeline gave them, for the host bridge (metal_host=1): its AIR and its constants
+struct HostSource {
+    std::vector<uint8_t> vs, fs;
+    std::vector<hakios_metal_constant> vsConstants, fsConstants;
 };
 struct hakios_metal_program {
     std::shared_ptr<CompiledProgram> program;   // shared with every command buffer that drew with it and has not completed
+    std::shared_ptr<HostSource> host;           // (metal_host=1) what the Mac's GPU makes its pipeline of
     unsigned color = 0;                         // the colour format it was linked for (hakios_metal_program_specialize links again)
 };
+
+#include "host_bridge.inc"
+
+// Texture::make, but with the Mac's GPU drawing (metal_host=1) a depth texture a shader may also write is the host's own
+// there, where Metal serves it: the core makes it without the write (its tiled depth has no store path) and the host's
+// is made with it (RealityKit asks for a 160x128 Depth32Float with usage 7, refused thousands of times otherwise)
+template <class G>
+static std::shared_ptr<Texture> makeTexture(G& gpu, TextureDesc desc, std::string* why) {
+    const uint32_t f = uint32_t(desc.format);
+    const bool depth = f == 252 || f == 253 || f == 255 || f == 260 || f == 261;
+    const bool dropped = hostbridge::on() && depth && (desc.usage & 2u) != 0;
+    if (dropped) desc.usage &= ~2u;
+    std::shared_ptr<Texture> t = Texture::make(gpu, desc, why);
+    if (t != nullptr && dropped) hostbridge::noteShaderWrite(t);
+    return t;
+}
 
 namespace {
 // deferred recording: whether this call is to be posted rather than done here, and copies of what it names that outlive
@@ -361,7 +394,10 @@ hakios_metal_kernel* hakios_metal_kernel_compile_bitcode_stage_in(const void* bi
         input.indexBufferIndex = stageIn->index_buffer_index;
     }
     StageInScope scope(stageIn != nullptr ? &input : nullptr);
-    return hakios_metal_kernel_compile_bitcode_constants(bitcode, size, constants, count);
+    hakios_metal_kernel* k = hakios_metal_kernel_compile_bitcode_constants(bitcode, size, constants, count);
+    // (a stage-in kernel reads its inputs through a descriptor the host is not told of: not sent)
+    if (k != nullptr && stageIn != nullptr) k->host.reset();
+    return k;
 }
 
 hakios_metal_kernel* hakios_metal_kernel_compile_bitcode_constants(const void* bitcode, size_t size, const hakios_metal_constant* constants, unsigned count) {
@@ -373,6 +409,13 @@ hakios_metal_kernel* hakios_metal_kernel_compile_bitcode_constants(const void* b
     }
     auto* r = new hakios_metal_kernel;
     r->kernel = std::move(k);
+    if (hostbridge::on()) {
+        auto src = std::make_shared<HostSource>();
+        const uint8_t* v = static_cast<const uint8_t*>(bitcode);
+        src->vs.assign(v, v + size);
+        if (constants != nullptr) src->vsConstants.assign(constants, constants + count);
+        r->host = std::move(src);
+    }
     return r;
 }
 
@@ -478,7 +521,7 @@ hakios_metal_texture* hakios_metal_texture_new_3d(hakios_metal_device* d, unsign
     desc.depth = depth;
     desc.usage = usage;
     std::string why;
-    std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
+    std::shared_ptr<Texture> t = makeTexture(*d->gpu, desc, &why);
     if (t == nullptr) {
         failed(why);
         return nullptr;
@@ -498,7 +541,7 @@ hakios_metal_texture* hakios_metal_texture_new_array(hakios_metal_device* d, uns
     desc.depth = layers;
     desc.usage = usage;
     std::string why;
-    std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
+    std::shared_ptr<Texture> t = makeTexture(*d->gpu, desc, &why);
     if (t == nullptr) {
         failed(why);
         return nullptr;
@@ -518,7 +561,7 @@ hakios_metal_texture* hakios_metal_texture_new_layers(hakios_metal_device* d, un
     desc.depth = layers;
     desc.usage = usage;
     std::string why;
-    std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
+    std::shared_ptr<Texture> t = makeTexture(*d->gpu, desc, &why);
     if (t == nullptr) {
         failed(why);
         return nullptr;
@@ -539,7 +582,7 @@ hakios_metal_texture* hakios_metal_texture_new_layered(hakios_metal_device* d, u
     desc.mipLevels = levels;
     desc.usage = usage;
     std::string why;
-    std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
+    std::shared_ptr<Texture> t = makeTexture(*d->gpu, desc, &why);
     if (t == nullptr) {
         failed(why);
         return nullptr;
@@ -557,7 +600,7 @@ hakios_metal_texture* hakios_metal_texture_new_cube(hakios_metal_device* d, unsi
     desc.depth = 6;
     desc.usage = usage;
     std::string why;
-    std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
+    std::shared_ptr<Texture> t = makeTexture(*d->gpu, desc, &why);
     if (t == nullptr) {
         failed(why);
         return nullptr;
@@ -577,7 +620,7 @@ hakios_metal_texture* hakios_metal_texture_new_multisample(hakios_metal_device* 
     desc.samples = samples;
     desc.usage = usage;
     std::string why;
-    std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
+    std::shared_ptr<Texture> t = makeTexture(*d->gpu, desc, &why);
     if (t == nullptr) {
         failed(why);
         return nullptr;
@@ -597,6 +640,7 @@ int hakios_metal_texture_replace_3d(hakios_metal_texture* t, unsigned level, uns
         failed(why);
         return -1;
     }
+    if (hostbridge::on()) hostbridge::upload(t->texture, level, x, y, z, w, h, d, bytes, bytesPerRow, bytesPerImage, true);
     return 0;
 }
 
@@ -620,7 +664,7 @@ hakios_metal_texture* hakios_metal_texture_new_levels(hakios_metal_device* d, un
     desc.height = height;
     desc.usage = usage;
     std::string why;
-    std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
+    std::shared_ptr<Texture> t = makeTexture(*d->gpu, desc, &why);
     if (t == nullptr) {
         failed(why);
         return nullptr;
@@ -643,7 +687,7 @@ hakios_metal_texture* hakios_metal_texture_new_compressed(hakios_metal_device* d
     desc.usage = usage;
     desc.compressed = true;
     std::string why;
-    std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
+    std::shared_ptr<Texture> t = makeTexture(*d->gpu, desc, &why);
     if (t == nullptr) {
         failed(why);
         return nullptr;
@@ -735,6 +779,7 @@ hakios_metal_texture* hakios_metal_texture_new_view(hakios_metal_texture* t, uns
         failed(why);
         return nullptr;
     }
+    if (hostbridge::on()) hostbridge::noteView(v, t->texture, pixelFormat, type, baseLevel, levels, baseSlice, slices, nullptr);
     auto* r = new hakios_metal_texture;
     r->texture = std::move(v);
     return r;
@@ -748,6 +793,13 @@ hakios_metal_texture* hakios_metal_texture_new_swizzled(hakios_metal_texture* t,
     if (v == nullptr) {
         failed(why);
         return nullptr;
+    }
+    if (hostbridge::on()) {
+        const Texture& p = *t->texture;
+        const bool layered = p.type() == TextureType::k2DArray || p.type() == TextureType::kCube || p.type() == TextureType::kCubeArray ||
+                             p.type() == TextureType::k1DArray;
+        hostbridge::noteView(v, t->texture, uint32_t(p.format()), uint32_t(p.type()), 0, p.levels(), 0,
+                             p.type() == TextureType::kCube ? 6 : layered ? p.depth() : 1, s);
     }
     auto* r = new hakios_metal_texture;
     r->texture = std::move(v);
@@ -815,6 +867,7 @@ int hakios_metal_texture_replace_level(hakios_metal_texture* t, unsigned level, 
         failed(why);
         return -1;
     }
+    if (hostbridge::on()) hostbridge::upload(t->texture, level, x, y, 0, w, h, 1, bytes, bytesPerRow, 0, false);
     return 0;
 }
 
@@ -860,12 +913,14 @@ hakios_metal_sampler* hakios_metal_sampler_new(hakios_metal_device*, const struc
     d.compareFunction = c->compare_function;
     d.borderColor = c->border_color;
     auto* r = new hakios_metal_sampler;
+    r->desc = *c;
     std::string why;
     if (!makeSampler(d, &r->sampler, &why)) {
         delete r;
         failed(why);
         return nullptr;
     }
+    if (hostbridge::on()) hostbridge::noteSampler(r->sampler.id, *c);
     return r;
 }
 
@@ -956,6 +1011,7 @@ int hakios_metal_cb_copy(hakios_metal_cb* cb, hakios_metal_buffer* from, uint64_
     // the buffers live until the GPU is done with them, whatever the caller frees meanwhile
     cb->cb->keep(from->buffer);
     cb->cb->keep(to->buffer);
+    if (hostbridge::on()) hostbridge::copy(cb, from, fromOffset, to, toOffset, length);
     return 0;
 }
 
@@ -966,6 +1022,7 @@ int hakios_metal_cb_fill(hakios_metal_cb* cb, hakios_metal_buffer* b, uint64_t o
         return -1;
     }
     cb->cb->keep(b->buffer);
+    if (hostbridge::on()) hostbridge::fill(cb, b, offset, length, value);
     return 0;
 }
 
@@ -978,6 +1035,7 @@ int hakios_metal_cb_blit(hakios_metal_cb* cb, hakios_metal_texture* from, unsign
     }
     cb->cb->keepAlive(from->texture);
     cb->cb->keepAlive(to->texture);
+    if (hostbridge::on()) hostbridge::blit(cb, from, fromLevel, sx, sy, sw, sh, to, toLevel, dx, dy, dw, dh);
     return 0;
 }
 
@@ -1139,6 +1197,7 @@ int hakios_metal_cb_generate_mipmaps(hakios_metal_cb* cb, hakios_metal_texture* 
         return -1;
     }
     cb->cb->keepAlive(t->texture);
+    if (hostbridge::on()) hostbridge::mipmaps(cb, t);
     return 0;
 }
 
@@ -1227,6 +1286,9 @@ int hakios_metal_cb_dispatch2(hakios_metal_cb* cb, hakios_metal_kernel* k, const
                               hakios_metal_texture* const* textures, unsigned textureCount,
                               hakios_metal_sampler* const* samplers, unsigned samplerCount) {
     syncAll(cb);
+    if (hostbridge::on()) {
+        hostbridge::dispatch(cb, k, groups, threads, nullptr, 0, buffers, offsets, count, textures, textureCount, samplers, samplerCount);
+    }
     const uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
     return dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
                         [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); });
@@ -1237,6 +1299,10 @@ int hakios_metal_cb_dispatch_indirect(hakios_metal_cb* cb, hakios_metal_kernel* 
                                       hakios_metal_texture* const* textures, unsigned textureCount,
                                       hakios_metal_sampler* const* samplers, unsigned samplerCount) {
     syncAll(cb);
+    if (hostbridge::on()) {
+        const unsigned none[3] = {0, 0, 0};
+        hostbridge::dispatch(cb, k, none, threads, args, argsOffset, buffers, offsets, count, textures, textureCount, samplers, samplerCount);
+    }
     const uint32_t t[3] = {threads[0], threads[1], threads[2]};
     const int r = dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
                                [&](const Bindings& b) { return cb->cb->dispatchIndirect(k->kernel->kernel, *args->buffer, argsOffset, t, b); });
@@ -1371,7 +1437,21 @@ hakios_metal_program* newProgram(const void* vsBitcode, size_t vsSize, const hak
         failed(why);
         return nullptr;
     }
-    return programOf(std::move(vs), std::move(fs), colorPixelFormat);
+    hakios_metal_program* made = programOf(std::move(vs), std::move(fs), colorPixelFormat);
+    if (made != nullptr && hostbridge::on()) {
+        // (FS_BITCODE is null_fs's for a pipeline with no fragment function: the host draws with none then)
+        auto src = std::make_shared<HostSource>();
+        const uint8_t* v = static_cast<const uint8_t*>(vsBitcode);
+        src->vs.assign(v, v + vsSize);
+        if (fsBitcode != kernels::null_fs_bc) {
+            const uint8_t* f = static_cast<const uint8_t*>(fsBitcode);
+            src->fs.assign(f, f + fsSize);
+            if (fsConstants != nullptr) src->fsConstants.assign(fsConstants, fsConstants + fsCount);
+        }
+        if (vsConstants != nullptr) src->vsConstants.assign(vsConstants, vsConstants + vsCount);
+        made->host = std::move(src);
+    }
+    return made;
 }
 }  // namespace
 
@@ -1429,6 +1509,7 @@ hakios_metal_program* specializeOf(hakios_metal_program* base, const void* fsBit
     auto* r = new hakios_metal_program;
     r->program = std::move(p);
     r->color = base->color;
+    r->host = base->host;   // (the host compiles the function as it is: the known bytes are this compiler's alone)
     return r;
 }
 }  // namespace
@@ -1622,6 +1703,11 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
                hakios_metal_buffer* const* vsBuffers, const uint64_t* vsOffsets, unsigned vsCount, hakios_metal_buffer* const* fsBuffers,
                const uint64_t* fsOffsets, unsigned fsCount, hakios_metal_texture* const* fsTextures, unsigned fsTextureCount,
                hakios_metal_sampler* const* fsSamplers, unsigned fsSamplerCount) {
+    if (hostbridge::on()) {
+        return hostbridge::draw(cb, p, pass, viewport, scissor, primitive, vertexStart, vertexCount, instanceCount, indexBuffer, indexType,
+                                indexOffset, baseVertex, baseInstance, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures,
+                                fsTextureCount, fsSamplers, fsSamplerCount);
+    }
     // an indirect draw's words in place of the counts (hakios_metal_cb_set_indirect): taken first, so that this draw
     // alone has them whether it is drawn or refused
     std::shared_ptr<Buffer> indirect = std::move(cb->indirect);
@@ -1765,6 +1851,14 @@ void hakios_metal_cb_set_vertex_textures(hakios_metal_cb* cb, hakios_metal_textu
     for (unsigned i = 0; i < textureCount; i++) {
         if (textures != nullptr && textures[i] != nullptr) cb->vsTextures[i] = textures[i]->texture;
     }
+    if (hostbridge::on()) {
+        cb->hostVsTextures = cb->vsTextures;
+        cb->hostVsSamplers.assign(samplerCount, 0);
+        std::lock_guard<std::mutex> g(hostbridge::lock);
+        for (unsigned i = 0; i < samplerCount; i++) {
+            if (samplers != nullptr && samplers[i] != nullptr) cb->hostVsSamplers[i] = hostbridge::samplerOf(&samplers[i]->desc);
+        }
+    }
     cb->vsSamplers.assign(samplerCount, std::nullopt);
     for (unsigned i = 0; i < samplerCount; i++) {
         if (samplers != nullptr && samplers[i] != nullptr) cb->vsSamplers[i] = samplers[i]->sampler;
@@ -1892,6 +1986,7 @@ int hakios_metal_cb_clear(hakios_metal_cb* cb, const struct hakios_metal_render_
         cb->deferrer->post(cb->pending, [cb, c] { refusedThere(cb, hakios_metal_cb_clear(cb, c->get())); });
         return 0;
     }
+    if (hostbridge::on()) return hostbridge::clear(cb, pass);
     if (!cb->cb->clear(passOf(pass))) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
@@ -1910,6 +2005,7 @@ void hakios_metal_cb_fail(hakios_metal_cb* cb, const char* why) {
 
 void hakios_metal_cb_commit(hakios_metal_cb* cb, void (*callback)(hakios_metal_cb*, void*), void* context) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, callback, context] { hakios_metal_cb_commit(cb, callback, context); });
+    if (hostbridge::on()) hostbridge::submit(cb);   // done on the Mac's GPU before the core finishes it (at once, with no GPU)
     if (callback != nullptr) {
         cb->cb->addCompletedHandler([cb, callback, context](CommandBuffer&) { callback(cb, context); });
     }
