@@ -949,8 +949,10 @@ IOMobileFramebuffer::start(IOService * provider)
 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
 	fDiff = gDiff != 0;
 	fDiffLeft = fDiffTop = ~0u;
-	printf("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
-	    fPanelWidth, fPanelHeight, fRowBytes);
+	/* (the panel's physical address too: on QEMU a host process that shares the guest's RAM -- run-mac.sh's HOSTRAM --
+	 * finds the panel's pixels there) */
+	printf("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row) at physical %#llx\n", fWidth, fHeight,
+	    fPanelWidth, fPanelHeight, fRowBytes, (unsigned long long) vinfo.v_physaddr);
 	flipStart();
 	if (fFlipCount != 0) {
 		gFlipping = this;
