@@ -9,6 +9,10 @@
 #include <cstring>
 #if defined(__APPLE__)
 #include <pthread.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <chrono>
+#include <string>
 #endif
 
 namespace hakios::metal {
@@ -547,7 +551,38 @@ void CommandBuffer::commit() {
 void CommandBuffer::waitUntilCompleted() {
     std::unique_lock<std::mutex> g(lock_);
     // (a buffer never committed is not waited for: Metal would wait forever, which helps nobody)
-    done_.wait(g, [this] { return finished_ || status_ <= kEnqueued; });
+    // (past 5 s, said once with the queue's side: wakeboardd's compositor thread waited here for ever while every
+    // waiter of its queues sat idle, run mac126)
+    if (!done_.wait_for(g, std::chrono::seconds(5), [this] { return finished_ || status_ <= kEnqueued; })) {
+        const int status = int(status_.load());
+        const uint32_t fence = fence_;
+        g.unlock();
+        const std::string queue = queue_.describeFor(this);
+        static std::atomic<int> said{0};
+        if (said++ < 10) {
+            static int fd = -1;
+            if (fd < 0) fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+            char line[512];
+            snprintf(line, sizeof(line), "HakiosMetal[%s %d]: a command buffer waited for over 5 s: status %d, fence %u; %s\n",
+                     getprogname(), getpid(), status, fence, queue.c_str());
+            (void)!write(fd >= 0 ? fd : 2, line, strlen(line));
+        }
+        g.lock();
+        done_.wait(g, [this] { return finished_ || status_ <= kEnqueued; });
+    }
+}
+
+std::string CommandQueue::describeFor(const CommandBuffer* cb) {
+    std::lock_guard<std::mutex> g(lock_);
+    size_t at = inFlight_.size();
+    for (size_t i = 0; i < inFlight_.size(); i++)
+        if (inFlight_[i].get() == cb) at = i;
+    char line[256];
+    snprintf(line, sizeof(line), "queue %u: %zu in flight (this one %s), waiter %s, quit %d, fence passed %d", id_, inFlight_.size(),
+             at < inFlight_.size() ? (at == 0 ? "first" : "behind others") : "not among them",
+             waiterState_ == 0 ? "never started" : waiterState_ == 1 ? "running" : "returned", int(quit_),
+             cb->fence_ != 0 && gpu_.wait(id_, cb->fence_, 0) == 0 ? 1 : 0);
+    return line;
 }
 
 namespace {
@@ -875,9 +910,11 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
     std::unique_lock<std::mutex> g(lock_);
+    waiterState_ = 1;
     for (;;) {
         changed_.wait(g, [this] { return quit_ || !inFlight_.empty(); });
         if (inFlight_.empty()) {
+            waiterState_ = 2;
             return;  // quitting, and nothing left in flight
         }
         std::shared_ptr<CommandBuffer> cb = inFlight_.front();

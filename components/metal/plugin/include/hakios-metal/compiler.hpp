@@ -63,6 +63,11 @@ bool bindArgumentBuffers(const std::vector<Resource>& resources, Bindings* b, st
 // function here has; the front end reads the same members off the metadata (one air_resource each, whatever reads
 // them), and only the front end runs. False with *why: the front end refused the function, or it has no set there.
 bool argumentBufferLayout(const void* bitcode, size_t size, uint32_t set, std::vector<std::pair<uint32_t, uint32_t>>* members, std::string* why);
+// The resources the function in BITCODE declares, as a compiled stage lists them, from the front end's interface alone:
+// for a stage whose body the front end cannot translate, when another GPU (metal_host: the Mac's) runs the function
+// and the plug-in needs only where its argument buffers name resources. Shapes the instructions give (textureDim and
+// the like) are left zero. False with *why: the front end refused even the interface.
+bool interfaceResources(const void* bitcode, size_t size, std::vector<Resource>* out, std::string* why);
 // the function's arguments as Metal's pipeline reflection lists them (air_module_reflection's lines)
 bool functionReflection(const void* bitcode, size_t size, std::string* text, std::string* why);
 

@@ -1433,6 +1433,22 @@ hakios_metal_program* newProgram(const void* vsBitcode, size_t vsSize, const hak
     }
     // the FS's device buffers past the VS's in the one IBO table the two share
     std::unique_ptr<CompiledStage> fs = compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), vs->stage.k.numSsbos, nullptr, samples);
+    if (fs == nullptr && hostbridge::on() && fsBitcode != kernels::null_fs_bc) {
+        // (metal_host: the Mac compiles and runs the fragment function, from its bitcode; one this front end cannot
+        // translate -- air.quad_any in CoreAnimation's layer shader for RGBA16Float targets, the window's own surfaces --
+        // is no reason to refuse the pipeline. null_fs stands in for it here, with the real function's resources, which
+        // the bridge needs to find what its argument buffers name)
+        std::vector<Resource> resources;
+        std::string interfaceWhy;
+        if (interfaceResources(fsBitcode, fsSize, &resources, &interfaceWhy)) {
+            fs = compileStage(kernels::null_fs_bc, sizeof kernels::null_fs_bc, &interfaceWhy, {}, vs->stage.k.numSsbos, nullptr, samples);
+            if (fs != nullptr) {
+                fs->resources = std::move(resources);
+                static unsigned said;
+                if (said++ < 20) hostbridge::say("host: a fragment function this front end refused runs on the Mac alone (%s)\n", why.c_str());
+            }
+        }
+    }
     if (fs == nullptr) {
         failed(why);
         return nullptr;

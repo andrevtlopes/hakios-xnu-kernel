@@ -124,11 +124,33 @@ static uint8_t *map_runs(const struct hostgpu_mailbox *m, uint64_t *length, int 
 	return va;
 }
 
+static FILE *runsFile;
+static int outliving;   // mappings the guest has given back whose buffer some object still holds
+static void runs_log(const char *fmt, int pid, uint32_t client, uint32_t handle, const struct hostgpu_run *run, uint32_t runs)
+{
+	static int opened;
+	if (!opened) {
+		opened = 1;
+		const char *path = getenv("HG_RUNS");
+		if (path != NULL) runsFile = fopen(path, "w");
+	}
+	if (runsFile == NULL) return;
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	fprintf(runsFile, "%ld.%03ld ", (long)ts.tv_sec, ts.tv_nsec / 1000000);
+	fprintf(runsFile, fmt, pid, client, handle);
+	for (uint32_t i = 0; i < runs; i++) fprintf(runsFile, " %llx+%llx", (unsigned long long)run[i].phys, (unsigned long long)run[i].length);
+	fprintf(runsFile, "\n");
+	fflush(runsFile);
+}
+
 @interface HGMemory : NSObject {
 @public
 	uint8_t *va;
 	uint64_t mapped, offset, length;   // the mapping (whole pages); where the client's memory starts in it, its bytes
 	id<MTLBuffer> buffer;               // the whole mapping
+	BOOL bufferUnmaps;                  // the buffer's deallocator unmaps it (else dealloc does)
+	int *given;                         // set when the guest has given the memory back (the deallocator's to free)
 	NSData *runs;                       // the guest's physical runs behind the mapping, in order (struct hostgpu_run)
 }
 @end
@@ -136,7 +158,7 @@ static uint8_t *map_runs(const struct hostgpu_mailbox *m, uint64_t *length, int 
 - (void)dealloc
 {
 	buffer = nil;
-	if (va != NULL) munmap(va, mapped);
+	if (va != NULL && !bufferUnmaps) munmap(va, mapped);
 }
 @end
 
@@ -436,8 +458,16 @@ static void make_texture(HGClient *c, const struct hg_texture *t)
 							   slices:NSMakeRange(0, 1)];
 		}
 		if (made == nil) {
-			refuse([NSString stringWithFormat:@"no texture of type %u format %u %ux%u over memory (%u bytes a row)", t->type,
-							  t->pixel_format, t->width, t->height, t->row_bytes]);
+			// (said with what Metal checks: the offset's and the rows' alignment, and the rows within the buffer); the
+			// host's own texture then, so what is drawn into it is still drawn (the guest's processor does not see it)
+			const NSUInteger align = [dev minimumLinearTextureAlignmentForPixelFormat:d.pixelFormat];
+			refuse([NSString stringWithFormat:@"no texture of type %u format %u %ux%u over memory (%u bytes a row, offset %llu, "
+							  @"buffer %lu bytes, %u levels, alignment %lu): the host's own instead", t->type,
+							  t->pixel_format, t->width, t->height, t->row_bytes,
+							  (unsigned long long)(mem->offset + t->offset), (unsigned long)mem->buffer.length,
+							  t->levels, (unsigned long)align]);
+			d.storageMode = MTLStorageModePrivate;
+			made = [dev newTextureWithDescriptor:d];
 		}
 	} else {
 		d.storageMode = MTLStorageModePrivate;
@@ -764,6 +794,42 @@ static void bind_samplers(HGRun *r, id<MTLRenderCommandEncoder> e, const struct 
 	}
 }
 
+// (HG_STATS: each 10 s, a count of what each process asked: draws by program and target, dispatches, blits)
+static void stat_add(NSString *key, unsigned long long amount)
+{
+	static NSMutableDictionary<NSString *, NSMutableArray<NSNumber *> *> *stats;
+	static CFAbsoluteTime since;
+	if (stats == nil) {
+		stats = [NSMutableDictionary dictionary];
+		since = CFAbsoluteTimeGetCurrent();
+	}
+	NSMutableArray<NSNumber *> *s = stats[key];
+	if (s == nil) stats[key] = s = [NSMutableArray arrayWithObjects:@0, @0, nil];
+	s[0] = @(s[0].unsignedLongLongValue + 1);
+	s[1] = @(s[1].unsignedLongLongValue + amount);
+	if (CFAbsoluteTimeGetCurrent() - since >= 10) {
+		for (NSString *k in [stats.allKeys sortedArrayUsingSelector:@selector(compare:)])
+			printf("hm-hostgpu: stats %s: %llu times, %llu\n", k.UTF8String, stats[k][0].unsignedLongLongValue, stats[k][1].unsignedLongLongValue);
+		fflush(stdout);
+		[stats removeAllObjects];
+		since = CFAbsoluteTimeGetCurrent();
+	}
+}
+
+// HG_SKIP=draw,dispatch,fill,copy,blit,mipmaps: those records taken and not done (to find which of the host's work
+// writes where it must not: a 2.6 GB guest's kernel structures were found overwritten only with this server running)
+static BOOL skipping(const char *what)
+{
+	static const char *list;
+	static BOOL read;
+	if (!read) {
+		read = YES;
+		list = getenv("HG_SKIP");
+		if (list != NULL) printf("hm-hostgpu: HG_SKIP=%s: those records are not done\n", list);
+	}
+	return list != NULL && strstr(list, what) != NULL;
+}
+
 static void do_draw(HGRun *r, const struct hg_draw *d)
 {
 	HGProgram *prog = r->c->programs[@(d->program)];
@@ -776,6 +842,29 @@ static void do_draw(HGRun *r, const struct hg_draw *d)
 	MTLRenderPassDescriptor *rp = pass_of(r->c, &d->pass);
 	id<MTLRenderPipelineState> ps = pipeline_of(prog, rp, d->primitive);
 	if (ps == nil || (id)ps == [NSNull null]) return;
+	if (getenv("HG_STATS") != NULL) {
+		NSMutableString *key = [NSMutableString stringWithFormat:@"%d %@ into", r->c->pid, prog->name];
+		for (int i = 0; i < 8; i++) {
+			const uint32_t tid = d->pass.color[i].texture;
+			if (tid == 0) continue;
+			id<MTLTexture> x = r->c->textures[@(tid)];
+			NSNumber *parent = r->c->parentOf[@(tid)];
+			[key appendFormat:@" c%d=%u(%lux%lu level %u%@)", i, tid, (unsigned long)x.width, (unsigned long)x.height, d->pass.color[i].level,
+			                  parent ? [NSString stringWithFormat:@" of %@", parent] : @""];
+		}
+		if ([prog->name hasPrefix:@"vsCALayer"]) {
+			// (and for a layer, what it samples: its contents -- g the guest's, w drawn by the host, EMPTY neither)
+			const struct hg_binding *ft = (const struct hg_binding *)(d + 1) + d->vs_buffers + d->fs_buffers + d->vs_textures;
+			for (uint32_t i = 0; i < d->fs_textures; i++) {
+				if (ft[i].handle == 0) continue;
+				id<MTLTexture> x = r->c->textures[@(ft[i].handle)];
+				id<MTLTexture> b = x.parentTexture ? x.parentTexture : x;
+				[key appendFormat:@" t%u=%u(%lux%lu %s)", i, ft[i].handle, (unsigned long)x.width, (unsigned long)x.height,
+				                  x == nil ? "MISSING" : b.buffer ? "g" : [r->c->written containsObject:@(ft[i].handle)] ? "w" : "EMPTY"];
+			}
+		}
+		stat_add(key, (unsigned long long)d->vertex_count * (d->instance_count ? d->instance_count : 1));
+	}
 	static unsigned traced, emptyTraced;
 	BOOL samplesEmpty = NO;   // (HG_PEEK: a draw that samples a texture the host has neither from the guest nor drawn)
 	if (getenv("HG_PEEK") != NULL && emptyTraced < 80) {
@@ -827,10 +916,26 @@ static void do_draw(HGRun *r, const struct hg_draw *d)
 			HGMemory *mm = r->c->memory[@(vb[i].handle)];
 			[line appendFormat:@" %s%u=mem%u+%llu(%s%llu)", i < d->vs_buffers ? "vb" : "fb", i < d->vs_buffers ? i : i - d->vs_buffers,
 					   vb[i].handle, (unsigned long long)vb[i].offset, mm ? "" : "MISSING ", mm ? (unsigned long long)mm->length : 0ull];
+			if (mm && pbr && i < d->vs_buffers && vb[i].offset + 64 <= mm->length) {
+				const float *f = (const float *)(mm->va + mm->offset + vb[i].offset);
+				[line appendString:@"["];
+				for (int k = 0; k < 12; k++) [line appendFormat:@"%s%g", k ? " " : "", f[k]];
+				[line appendString:@"]"];
+			}
 			if (mm && i >= d->vs_buffers && vb[i].offset + 64 <= mm->length) {
 				const float *f = (const float *)(mm->va + mm->offset + vb[i].offset);
 				[line appendString:@"["];
 				for (int k = 0; k < 16; k++) [line appendFormat:@"%s%g", k ? " " : "", f[k]];
+				[line appendString:@"]"];
+			}
+		}
+		if (pbr && d->index_handle != 0) {
+			HGMemory *im = r->c->memory[@(d->index_handle)];
+			if (im && d->index_offset + 24 <= im->length) {
+				[line appendFormat:@" idx(type %u off %llu)[", d->index_type, (unsigned long long)d->index_offset];
+				const uint8_t *q = im->va + im->offset + d->index_offset;
+				for (int k = 0; k < 12; k++)
+					[line appendFormat:@"%s%u", k ? " " : "", d->index_type == 1 ? ((const uint32_t *)q)[k] : ((const uint16_t *)q)[k]];
 				[line appendString:@"]"];
 			}
 		}
@@ -912,7 +1017,7 @@ static void make_kernel(HGClient *c, const struct hg_program *p)
 		c->kernels[@(p->id)] = [NSNull null];
 		return;
 	}
-	printf("hm-hostgpu: kernel %s made\n", p->name);
+	printf("hm-hostgpu: kernel %u %s made\n", p->id, p->name);
 	c->kernels[@(p->id)] = made;
 }
 
@@ -945,7 +1050,10 @@ static void do_dispatch(HGRun *r, const struct hg_dispatch *d)
 		id<MTLTexture> t = r->c->textures[@(b[i].handle)];
 		if (t != nil) {
 			[e setTexture:t atIndex:i];
-			[r->c->written addObject:@(b[i].handle)];   // (a kernel may write it: as good as drawn into, for HG_PEEK)
+			[r->c->written addObject:@(b[i].handle)];
+			if (getenv("HG_STATS") != NULL)
+				stat_add([NSString stringWithFormat:@"%d kernel %u texture %u %u(%lux%lu)", r->c->pid, d->kernel, i, b[i].handle,
+				          (unsigned long)t.width, (unsigned long)t.height], 1);   // (a kernel may write it: as good as drawn into, for HG_PEEK)
 		}
 	}
 	b += d->textures;
@@ -1018,11 +1126,12 @@ static int do_submit(struct hostgpu_mailbox *m)
 			[r encoderFor:&((const struct hg_clear *)h)->pass clearOnly:YES];
 			c->clears++;
 			break;
-		case HG_DRAW: do_draw(r, (const struct hg_draw *)h); break;
+		case HG_DRAW: if (!skipping("draw")) do_draw(r, (const struct hg_draw *)h); break;
 		case HG_KERNEL: make_kernel(c, (const struct hg_program *)h); break;
 		case HG_KERNEL_FREE: [c->kernels removeObjectForKey:@(((const struct hg_free *)h)->id)]; break;
-		case HG_DISPATCH: do_dispatch(r, (const struct hg_dispatch *)h); break;
+		case HG_DISPATCH: if (!skipping("dispatch")) do_dispatch(r, (const struct hg_dispatch *)h); break;
 		case HG_FILL: {
+			if (skipping("fill")) break;
 			const struct hg_fill *f = (const struct hg_fill *)h;
 			HGMemory *m = c->memory[@(f->handle)];
 			if (m == nil || f->offset > m->length || f->length > m->length - f->offset) {
@@ -1036,6 +1145,7 @@ static int do_submit(struct hostgpu_mailbox *m)
 			break;
 		}
 		case HG_MIPMAPS: {
+			if (skipping("mipmaps")) break;
 			id<MTLTexture> t = c->textures[@(((const struct hg_free *)h)->id)];
 			if (t == nil) {
 				refuse(@"mipmaps of a texture the host does not have");
@@ -1056,6 +1166,10 @@ static int do_submit(struct hostgpu_mailbox *m)
 				refuse(@"an upload into a texture the host does not have");
 				break;
 			}
+			if (getenv("HG_PEEK") != NULL)
+				printf("hm-hostgpu: upload pid %d texture %u (%lux%lu f%lu type %lu levels %lu) level %u at %u,%u,%u size %ux%ux%u, %llu bytes\n", c->pid, u->id,
+				       (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, (unsigned long)t.textureType,
+				       (unsigned long)t.mipmapLevelCount, u->level, u->x, u->y, u->z, u->w, u->height, u->d, (unsigned long long)u->length);
 			const BOOL threeD = t.textureType == MTLTextureType3D;
 			if (u->level >= t.mipmapLevelCount || (!threeD && u->z + u->d > t.arrayLength * (t.textureType == MTLTextureTypeCube ||
 			    t.textureType == MTLTextureTypeCubeArray ? 6 : 1))) {
@@ -1085,6 +1199,7 @@ static int do_submit(struct hostgpu_mailbox *m)
 			break;
 		}
 		case HG_COPY: {
+			if (skipping("copy")) break;
 			const struct hg_copy *cp = (const struct hg_copy *)h;
 			HGMemory *from = c->memory[@(cp->from)], *to = c->memory[@(cp->to)];
 			if (from == nil || to == nil) {
@@ -1104,6 +1219,7 @@ static int do_submit(struct hostgpu_mailbox *m)
 			break;
 		}
 		case HG_BLIT: {
+			if (skipping("blit")) break;
 			const struct hg_blit *bl = (const struct hg_blit *)h;
 			id<MTLTexture> from = c->textures[@(bl->from)], to = c->textures[@(bl->to)];
 			if (from == nil || to == nil) {
@@ -1121,6 +1237,9 @@ static int do_submit(struct hostgpu_mailbox *m)
 				break;
 			}
 			[c->written addObject:@(bl->to)];
+			if (getenv("HG_STATS") != NULL)
+				stat_add([NSString stringWithFormat:@"%d blit %u(%lux%lu) to %u(%lux%lu)", c->pid, bl->from, (unsigned long)from.width,
+				          (unsigned long)from.height, bl->to, (unsigned long)to.width, (unsigned long)to.height], (unsigned long long)bl->width * bl->height);
 			[r endPass];
 			id<MTLBlitCommandEncoder> b = [r->cb blitCommandEncoder];
 			[b copyFromTexture:from sourceSlice:bl->from_slice sourceLevel:bl->from_level sourceOrigin:MTLOriginMake(bl->sx, bl->sy, 0)
@@ -1163,8 +1282,21 @@ static int do_register(struct hostgpu_mailbox *m)
 	mem->offset = m->offset;
 	mem->length = m->length;
 	mem->runs = [NSData dataWithBytes:(const struct hostgpu_run *)(m + 1) length:m->runs * sizeof(struct hostgpu_run)];
-	mem->buffer = [dev newBufferWithBytesNoCopy:va length:mapped options:MTLResourceStorageModeShared deallocator:nil];
+	// (the mapping goes when the buffer does, not when the guest gives the memory back: a texture of it, or a command
+	// buffer still on the GPU, can hold it longer, and pages unmapped under them crash the host or fault the GPU)
+	// (HG_RUNS=FILE: every registration's runs, and every unregistration and client gone, to find whose pages a corrupted
+	// guest address was; and how many mappings outlive their unregistration, the GPU still able to reach pages the guest reuses)
+	int *given = calloc(1, sizeof(int));
+	mem->given = given;
+	runs_log("R pid %d client %u handle %u", c->pid, m->client, m->handle, (const struct hostgpu_run *)(m + 1), m->runs);
+	mem->buffer = [dev newBufferWithBytesNoCopy:va length:mapped options:MTLResourceStorageModeShared
+	                                deallocator:^(void *pointer, NSUInteger length) {
+		if (*given) __atomic_fetch_sub(&outliving, 1, __ATOMIC_RELAXED);
+		free(given);
+		munmap(pointer, length);
+	}];
 	if (mem->buffer == nil) return ENOMEM;
+	mem->bufferUnmaps = YES;
 	c->memory[@(m->handle)] = mem;
 	return 0;
 }
@@ -1222,14 +1354,129 @@ static struct hostgpu_mailbox *find_mailbox(void)
 static volatile sig_atomic_t dumpNow;   // SIGUSR1: the next summary dumps the textures (HG_DUMP)
 static void on_usr1(int sig) { (void)sig; dumpNow = 1; }
 
+static float half_to_float(uint16_t h)
+{
+	__fp16 v;
+	memcpy(&v, &h, 2);
+	return (float)v;
+}
+
+// (HG_DUMP, SIGUSR1) a texture as DIR/PID-ID.ppm and its alpha as DIR/PID-ID-a.pgm: BGRA8 or RGBA16Float, level 0 slice 0,
+// copied out through a shared buffer (the host's own are private)
+static void dump_texture(HGClient *c, NSNumber *t, id<MTLTexture> x, const char *dir)
+{
+	const MTLPixelFormat f = x.pixelFormat;
+	const BOOL half = f == MTLPixelFormatRGBA16Float, bgra = f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatBGRA8Unorm_sRGB;
+	const BOOL rgba = f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatRGBA8Unorm_sRGB;
+	if ((!half && !bgra && !rgba) || x.sampleCount != 1 || (x.textureType != MTLTextureType2D && x.textureType != MTLTextureType2DArray)) return;
+	const size_t w = x.width, h = x.height, bpp = half ? 8 : 4, row = w * bpp;
+	id<MTLBuffer> out = [dev newBufferWithLength:row * h options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+	[b copyFromTexture:x sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+		  toBuffer:out destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * h];
+	[b endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	char path[1024];
+	snprintf(path, sizeof(path), "%s/%d-%u.ppm", dir, c->pid, t.unsignedIntValue);
+	FILE *f3 = fopen(path, "wb");
+	snprintf(path, sizeof(path), "%s/%d-%u-a.pgm", dir, c->pid, t.unsignedIntValue);
+	FILE *f1 = fopen(path, "wb");
+	if (f3 == NULL || f1 == NULL) {
+		if (f3) fclose(f3);
+		if (f1) fclose(f1);
+		return;
+	}
+	fprintf(f3, "P6\n%zu %zu\n255\n", w, h);
+	fprintf(f1, "P5\n%zu %zu\n255\n", w, h);
+	const uint8_t *p = out.contents;
+	uint8_t *rgb = malloc(w * 3), *a = malloc(w);
+	for (size_t y = 0; y < h; y++) {
+		for (size_t i = 0; i < w; i++) {
+			if (half) {
+				const uint16_t *q = (const uint16_t *)(p + y * row) + i * 4;
+				for (int k = 0; k < 4; k++) {
+					float v = half_to_float(q[k]);
+					v = v < 0 ? 0 : v > 1 ? 1 : v;
+					if (k < 3) rgb[i * 3 + k] = (uint8_t)(v * 255 + 0.5f);
+					else a[i] = (uint8_t)(v * 255 + 0.5f);
+				}
+			} else {
+				const uint8_t *q = p + y * row + i * 4;
+				rgb[i * 3] = q[rgba ? 0 : 2];
+				rgb[i * 3 + 1] = q[1];
+				rgb[i * 3 + 2] = q[rgba ? 2 : 0];
+				a[i] = q[3];
+			}
+		}
+		fwrite(rgb, 1, w * 3, f3);
+		fwrite(a, 1, w, f1);
+	}
+	free(rgb);
+	free(a);
+	fclose(f3);
+	fclose(f1);
+}
+
+// UNREGISTER: the guest takes its memory back (its pages go to whatever the kernel gives them next), so nothing of the
+// host's may write there after the answer: the textures made over it, and their views, go with it -- drawn into later,
+// they would write into the kernel's pages (a 2.6 GB guest's scheduler lists, run mac124: a pset lock held 2.5 s)
+static void do_unregister(const struct hostgpu_mailbox *m)
+{
+	HGClient *c = client_of(m);
+	HGMemory *mem = c->memory[@(m->handle)];
+	if (mem == nil) return;
+	NSMutableArray<NSNumber *> *gone = [NSMutableArray array];
+	for (NSNumber *t in c->textures) {
+		id<MTLTexture> x = c->textures[t];
+		id<MTLTexture> base = x;
+		while (base.parentTexture != nil) base = base.parentTexture;
+		if (base.buffer == mem->buffer) [gone addObject:t];
+	}
+	[c->textures removeObjectsForKeys:gone];
+	*mem->given = 1;
+	int now = __atomic_add_fetch(&outliving, 1, __ATOMIC_RELAXED);
+	runs_log("U pid %d client %u handle %u", c->pid, m->client, m->handle, NULL, 0);
+	[c->memory removeObjectForKey:@(m->handle)];
+	mem = nil;
+	static unsigned peak;
+	if (now > 0 && (unsigned)now > peak + 9) {
+		peak = (unsigned)now;
+		printf("hm-hostgpu: %d mappings outlive the guest giving them back (something still holds their buffers)\n", now);
+	}
+	static unsigned said, dropped;
+	dropped += (unsigned)gone.count;
+	if (gone.count != 0 && said++ < 20)
+		printf("hm-hostgpu: memory %u of pid %d given back with %lu textures over it, dropped (%u so)\n", m->handle, c->pid,
+		       (unsigned long)gone.count, dropped);
+}
+
 static void say_clients(void)
 {
+	printf("hm-hostgpu: %d mappings outlive the guest giving them back\n", __atomic_load_n(&outliving, __ATOMIC_RELAXED));
 	for (NSNumber *k in clients) {
 		HGClient *c = clients[k];
 		printf("hm-hostgpu: client %u (pid %d): %lu memory, %lu textures, %lu programs; %u submits, %u draws, %u clears, %u argument buffers, %u uploads, %u dispatches\n",
 		       k.unsignedIntValue, c->pid, (unsigned long)c->memory.count, (unsigned long)c->textures.count,
 		       (unsigned long)c->programs.count, c->submits, c->draws, c->clears, c->patched, c->uploads, c->dispatches);
-		if (getenv("HG_PEEK") == NULL) continue;
+		{
+			// the host's own textures (no guest memory under them: Metal's memory, not the guest's), by size: what grows
+			NSCountedSet *sizes = [NSCountedSet set];
+			unsigned long long own = 0;
+			for (NSNumber *t in c->textures) {
+				id<MTLTexture> x = c->textures[t];
+				if (x.parentTexture != nil || x.buffer != nil) continue;
+				own += x.allocatedSize;
+				if (x.allocatedSize >= (1u << 20))
+					[sizes addObject:[NSString stringWithFormat:@"%lux%lu f%lu l%lu", (unsigned long)x.width,
+						(unsigned long)x.height, (unsigned long)x.pixelFormat, (unsigned long)x.mipmapLevelCount]];
+			}
+			NSMutableString *line = [NSMutableString string];
+			for (NSString *s in sizes) [line appendFormat:@" %@ x%lu;", s, (unsigned long)[sizes countForObject:s]];
+			if (own >= (16u << 20)) printf("hm-hostgpu: client %u: %llu MB of the host's own textures:%s\n", k.unsignedIntValue, own >> 20, line.UTF8String);
+		}
+		if (getenv("HG_PEEK") == NULL && getenv("HG_DUMP") == NULL) continue;
 		// (HG_PEEK: how much of each texture over the guest's memory is not zero, sampled -- whether drawing reaches it)
 		for (NSNumber *t in c->textures) {
 			id<MTLTexture> x = c->textures[t];
@@ -1238,9 +1485,15 @@ static void say_clients(void)
 				printf("hm-hostgpu:   texture %u %lux%lux%lu type %lu format %lu: the host's own\n", t.unsignedIntValue,
 				       (unsigned long)x.width, (unsigned long)x.height, (unsigned long)x.arrayLength, (unsigned long)x.textureType,
 				       (unsigned long)x.pixelFormat);
+			if (getenv("HG_DUMP") != NULL && dumpNow && (base.buffer == nil || x.width >= 256)) dump_texture(c, t, x, getenv("HG_DUMP"));
 			if (base.buffer == nil || x.width < 256 || x.height < 256) continue;
 			const uint8_t *p = (const uint8_t *)base.buffer.contents + base.bufferOffset;
 			size_t n = base.bufferBytesPerRow * x.height, lit = 0, seen = 0;
+			if (base.bufferOffset >= base.buffer.length) continue;
+			BOOL mapped = NO;   // (memory the guest gave back is unmapped, while a texture of it can live on)
+			for (NSNumber *h in c->memory) mapped |= c->memory[h]->buffer == base.buffer;
+			if (!mapped) continue;
+			if (n > base.buffer.length - base.bufferOffset) n = base.buffer.length - base.bufferOffset;   // (a texture can say more rows than its memory has: a crash at the end of the mapping)
 			for (size_t i = 0; i < n; i += 997, seen++) lit += p[i] != 0;
 			// (where in the guest's RAM it starts: the memory whose mapping it is, its runs walked to its offset)
 			uint64_t phys = 0;
@@ -1260,7 +1513,7 @@ static void say_clients(void)
 			printf("hm-hostgpu:   texture %u %lux%lu format %lu at guest %#llx: %zu of %zu samples not zero\n", t.unsignedIntValue,
 			       (unsigned long)x.width, (unsigned long)x.height, (unsigned long)x.pixelFormat, (unsigned long long)phys, lit, seen);
 			const char *dir = getenv("HG_DUMP");
-			if (dir != NULL && dumpNow && (x.pixelFormat == MTLPixelFormatBGRA8Unorm || x.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB)) {
+			if (dir != NULL && dumpNow && NO) {
 				// (HG_DUMP=DIR: on SIGUSR1, each such texture's pixels as DIR/PID-ID.ppm, alpha left out)
 				char path[1024];
 				snprintf(path, sizeof(path), "%s/%d-%u.ppm", dir, c->pid, t.unsignedIntValue);
@@ -1304,6 +1557,18 @@ int main(int argc, char **argv)
 	if (ram == MAP_FAILED) {
 		perror("mmap");
 		return 1;
+	}
+	// HG_MLOCK=1: the guest's RAM wired here, none of it paged out by the Mac. A guest processor that touches a page the
+	// Mac has written out waits for the disk -- holding, perhaps, a spinlock the guest's other processors then spin on
+	if (getenv("HG_MLOCK") != NULL) {
+		struct timespec t0, t1;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		int r = mlock(ram, ramSize);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		printf("hm-hostgpu: the guest's %llu MB of RAM %s in %.1f s%s%s\n", (unsigned long long)(ramSize >> 20),
+		       r == 0 ? "wired" : "NOT wired", (double)(t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9,
+		       r == 0 ? "" : ": ", r == 0 ? "" : strerror(errno));
+		fflush(stdout);
 	}
 	signal(SIGUSR1, on_usr1);
 	dev = MTLCreateSystemDefaultDevice();
@@ -1354,9 +1619,18 @@ int main(int argc, char **argv)
 			switch (m->op) {
 			case HAKIOS_HOSTGPU_OP_CLEAR: status = do_clear(m); break;
 			case HAKIOS_HOSTGPU_OP_REGISTER: status = do_register(m); break;
-			case HAKIOS_HOSTGPU_OP_UNREGISTER: [client_of(m)->memory removeObjectForKey:@(m->handle)]; break;
+			case HAKIOS_HOSTGPU_OP_UNREGISTER: do_unregister(m); break;
 			case HAKIOS_HOSTGPU_OP_SUBMIT: status = do_submit(m); break;
-			case HAKIOS_HOSTGPU_OP_CLIENT_GONE: [clients removeObjectForKey:@(m->client)]; break;
+			case HAKIOS_HOSTGPU_OP_CLIENT_GONE: {
+				runs_log("G pid %d client %u handle %u", 0, m->client, 0, NULL, 0);
+				HGClient *gone = clients[@(m->client)];
+				for (HGMemory *x in gone != nil ? [gone->memory allValues] : @[]) {
+					*x->given = 1;
+					__atomic_add_fetch(&outliving, 1, __ATOMIC_RELAXED);
+				}
+				[clients removeObjectForKey:@(m->client)];
+				break;
+			}
 			case HAKIOS_HOSTGPU_OP_NONE: status = ECANCELED; break;
 			default: status = ENOTSUP; break;
 			}

@@ -572,6 +572,7 @@ private:
     CommandQueue(Gpu& gpu, uint32_t id) : hold_(gpu), gpu_(gpu), id_(id) {}
     void submit(std::shared_ptr<CommandBuffer> cb);
     void waiter(const std::shared_ptr<bool>& orphaned);
+    std::string describeFor(const CommandBuffer* cb);   // (a wait that lasted: the queue's side, said)
     std::unique_ptr<Bo> takeCommandBo(size_t bytes, int* error);
 
     Gpu::QueueHold hold_;   // first: let go after every other member, the last of them to touch the Gpu
@@ -615,6 +616,7 @@ private:
     // join: the thread is detached and the waiter, which holds this flag and not the queue, returns at once
     std::shared_ptr<bool> orphaned_ = std::make_shared<bool>(false);
     std::thread thread_;
+    std::atomic<int> waiterState_{0};   // 0 not started, 1 running, 2 returned
 };
 
 }  // namespace hakios::metal

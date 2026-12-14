@@ -832,12 +832,18 @@ hm_event_listen(HakiosMetalEvent *self_, id shared, MTLSharedEventListener *list
 {
 	NSMutableArray *due = [NSMutableArray array];
 
-	if (_shared != nil) {
-		/* the kernel sets the value every process maps and calls the listeners, this process's too */
-		((void (*)(id, SEL, uint64_t))objc_msgSend)(_shared, sel_getUid("setSignaledValue:"), value);
-	}
 	[_lock lock];
-	_value = value;
+	if (_shared != nil) {
+		/* the kernel sets the value every process maps and calls the listeners, this process's too. Under the lock, so a
+		 * -hakiosShareIn: between the test and the set cannot copy the old value and lose this one; and only upward: two
+		 * queues completing out of order must not take the value back below a frame another process already waits past */
+		if (((uint64_t (*)(id, SEL))objc_msgSend)(_shared, sel_getUid("signaledValue")) < value) {
+			((void (*)(id, SEL, uint64_t))objc_msgSend)(_shared, sel_getUid("setSignaledValue:"), value);
+		}
+	}
+	if (_value < value) {
+		_value = value;
+	}
 	for (NSArray *l in [[_listeners copy] autorelease]) {
 		if ([[l objectAtIndex:0] unsignedLongLongValue] <= value) {
 			[due addObject:l];

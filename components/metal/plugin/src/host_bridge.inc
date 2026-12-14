@@ -49,7 +49,10 @@ void say(const char* fmt, ...) {
 }
 
 // what this process has made on the host, by the core object it stands for
-struct MemoryEntry { std::weak_ptr<Buffer> buffer; uint32_t handle; };
+// (KEEP: the buffer held while it is registered, let go of in sweep() only after its UNREGISTER -- the host must be
+// done with pages before the process frees them: freed first, a 2.6 GB guest's kernel found its own structures
+// overwritten while host compute kernels ran, run mac124-126)
+struct MemoryEntry { std::weak_ptr<Buffer> buffer; uint32_t handle; std::shared_ptr<Buffer> keep; };
 struct TextureEntry { std::weak_ptr<Texture> texture; uint32_t id; };
 struct ProgramEntry { std::weak_ptr<CompiledProgram> program; uint32_t id; };
 
@@ -133,7 +136,7 @@ uint32_t memoryOf(const std::shared_ptr<Buffer>& buffer) {
         freeHandles.push_back(handle);
         return 0;
     }
-    memory[buffer.get()] = MemoryEntry{buffer, handle};
+    memory[buffer.get()] = MemoryEntry{buffer, handle, buffer};
     return handle;
 }
 
@@ -718,8 +721,9 @@ void sweep() {
         }
     }
     for (auto it = memory.begin(); it != memory.end();) {
-        if (it->second.buffer.expired()) {
+        if (it->second.keep.use_count() == 1) {   // (only this entry holds it: unregistered, then let go of)
             (void)ioctl(device, HAKIOS_HOSTGPU_UNREGISTER, &it->second.handle);
+            it->second.keep.reset();
             freeHandles.push_back(it->second.handle);
             it = memory.erase(it);
         } else {

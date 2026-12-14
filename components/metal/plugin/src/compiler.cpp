@@ -107,6 +107,10 @@ bool functionReflection(const void*, size_t, std::string*, std::string* why) {
     *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
     return false;
 }
+bool interfaceResources(const void*, size_t, std::vector<Resource>*, std::string* why) {
+    *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
+    return false;
+}
 bool argumentBufferLayout(const void*, size_t, uint32_t, std::vector<std::pair<uint32_t, uint32_t>>*, std::string* why) {
     *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
     return false;
@@ -2270,6 +2274,37 @@ bool functionReflection(const void* bitcode, size_t size, std::string* text, std
     }
     *text = out ? out : "";
     ralloc_free(mem);
+    return true;
+}
+
+bool interfaceResources(const void* bitcode, size_t size, std::vector<Resource>* out, std::string* why) {
+    Translation t;
+    t.mem = ralloc_context(nullptr);
+    air_to_nir_options options{};
+    options.interface_only = true;
+    const char* error = nullptr;
+    t.nir = air_to_nir(t.mem, bitcode, size, nullptr, &options, ir3_get_compiler_options(theCompiler()), &t.info, &error);
+    if (t.nir == nullptr) return refuse(why, std::string("the front end refused its interface: ") + (error ? error : "no reason given"));
+    out->clear();
+    for (unsigned i = 0; i < t.info.num_resources; i++) {
+        const air_resource& r = t.info.resources[i];
+        Resource res{};
+        res.kind = r.kind == AIR_RESOURCE_CONSTANT_BUFFER       ? Resource::kConstantBuffer
+                   : r.kind == AIR_RESOURCE_DEVICE_BUFFER       ? Resource::kDeviceBuffer
+                   : r.kind == AIR_RESOURCE_THREADGROUP_BUFFER  ? Resource::kThreadgroupBuffer
+                   : r.kind == AIR_RESOURCE_TEXTURE             ? Resource::kTexture
+                   : r.kind == AIR_RESOURCE_IMAGE               ? Resource::kImage
+                                                                : Resource::kSampler;
+        res.index = r.index; res.sizeBytes = r.size; res.read = r.read; res.write = r.write; res.irWrite = r.ir_write;
+        res.typeName = r.type_name ? r.type_name : "";
+        res.nullTexture = r.null_texture;
+        res.inlineSampler = r.inline_sampler;
+        if (r.argbuf_set != ~0u) {
+            res.argbufSet = r.argbuf_set;
+            res.argbufOffset = r.argbuf_whole ? kArgbufWhole : r.argbuf_offset;
+        }
+        out->push_back(std::move(res));
+    }
     return true;
 }
 
