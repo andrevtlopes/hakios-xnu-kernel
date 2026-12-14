@@ -2576,6 +2576,22 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		if (s == NULL) {
 			continue;
 		}
+		if (report && s->info.bytesPerElement == 4 && s->info.planeCount == 0 && s->info.height != 0 &&
+		    s->holds((uint64_t) (s->info.height - 1) * s->info.bytesPerRow, (uint64_t) s->info.width * 4) && s->pixels() != NULL) {
+			/* what the window server handed over: are its pixels black? (one in 64, counted lit when R, G or B is over 16) */
+			uint32_t lit = 0, seen = 0, alpha = 0;
+
+			for (uint32_t y = 0; y < s->info.height; y += 8) {
+				const uint32_t * row = (const uint32_t *) (s->pixels() + (size_t) y * s->info.bytesPerRow);
+				for (uint32_t x = 0; x < s->info.width; x += 8, seen++) {
+					uint32_t v = row[x];
+					lit += (v & 0xff) > 16 || (v >> 8 & 0xff) > 16 || (v >> 16 & 0xff) > 16;
+					alpha += (v >> 24) != 0;
+				}
+			}
+			printf("MiniIOMobileFramebuffer: swap %u layer %u: %u of %u sampled pixels lit, %u with alpha\n",
+			    swapWord(swap, SWAP_ID), layer, lit, seen, alpha);
+		}
 		if (s->info.bytesPerElement == 4 && s->info.planeCount == 0 && fOver) {
 			/* fb_yuv: how much of this layer lets the video through, row by row, for the first swaps with one */
 			static unsigned profiled;
@@ -2663,6 +2679,20 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	drawn = mach_absolute_time();
 	if (recorded != NULL) {
 		record(recorded);
+	}
+	if (report && fBase != NULL) {
+		/* and what the panel's memory holds after it (fBase: what QEMU's ramfb shows on the boards that have one) */
+		uint32_t lit = 0, seen = 0;
+
+		for (uint32_t y = 0; y < fPanelHeight; y += 8) {
+			const volatile uint32_t * row = (const volatile uint32_t *) (fBase + (size_t) y * fRowBytes);
+			for (uint32_t x = 0; x < fPanelWidth; x += 8, seen++) {
+				uint32_t v = row[x];
+				lit += (v & 0xff) > 16 || (v >> 8 & 0xff) > 16 || (v >> 16 & 0xff) > 16;
+			}
+		}
+		printf("MiniIOMobileFramebuffer: swap %u: the panel %u of %u sampled pixels lit (at physical %#llx)\n", swapWord(swap, SWAP_ID),
+		    lit, seen, (unsigned long long) kvtophys((vm_offset_t) fBase));
 	}
 	fSwapsShown++;
 	if (gTouchLat) {
