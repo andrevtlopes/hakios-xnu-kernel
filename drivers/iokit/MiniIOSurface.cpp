@@ -2670,7 +2670,22 @@ IOSurfaceRootUserClient::eventTell(MiniSharedEvent * event, uint64_t value)
 		}
 		IOLockUnlock(gEventLock);
 		for (unsigned i = 0; i < count; i++) {
-			IOUserClient::sendAsyncResult64(told[i].ref, kIOReturnSuccess, told[i].args, 3);
+			static uint32_t sent, failed;
+			IOReturn sr = IOUserClient::sendAsyncResult64(told[i].ref, kIOReturnSuccess, told[i].args, 3);
+
+			if (sr != kIOReturnSuccess) {
+				if (OSIncrementAtomic((SInt32 *) &failed) < 40) {
+					IOLog("MiniIOSurface: an event's notification (value %llu) not sent: %#x\n", value, sr);
+				}
+			}
+			if (OSIncrementAtomic((SInt32 *) &sent) % 500 == 499) {
+				unsigned pending = 0;
+
+				for (unsigned j = 0; j < MINI_EVENT_WAITS; j++) {
+					pending += gEventWaits[j].event != NULL;
+				}
+				IOLog("MiniIOSurface: %u event notifications sent, %u failed, %u waiting\n", sent, failed, pending);
+			}
 			IOUserClient::releaseNotificationPort(told[i].port);
 			told[i].event->release();
 		}
