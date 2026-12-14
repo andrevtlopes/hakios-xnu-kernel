@@ -2446,7 +2446,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	fLastFrame = began;
-	report = fSwapsShown < 8;
+	/* the first 8 swaps, then one in 256: whether the window server still sends frames late in a slow boot (the Quest's) */
+	report = fSwapsShown < 8 || (fSwapsShown & 255) == 0;
 	if (report) {
 		printf("MiniIOMobileFramebuffer: swap %u (#%u): surfaces %u %u %u %u, layers set 0x%x cleared 0x%x\n",
 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
