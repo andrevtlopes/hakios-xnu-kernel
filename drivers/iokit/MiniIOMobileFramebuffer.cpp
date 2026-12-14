@@ -164,6 +164,13 @@ static TUNABLE(uint32_t, gDiff, "fb_diff", 0);
  */
 static TUNABLE(uint32_t, gFilter, "fb_filter", 1);
 static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
+/*
+ * Boot-arg fb_maxfps=N (0, the default: no limit): a swap is taken at most N times a second -- SwapEnd waits for its
+ * turn, and the compositor that called it with it. visionOS's wakeboardd composites at its own pace whatever the
+ * display's refresh (mac158, fb_hz=10: 57 swaps a second); on the Quest under TCG its few hundred GPU commands a second
+ * kept backboardd from the one way to the GPU for 5-14 s a wait, until its command buffers failed (v47).
+ */
+static TUNABLE(uint32_t, gMaxFps, "fb_maxfps", 0);
 static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 0);
 /*
  * Boot-arg fb_double=1: the frame is scaled into a copy in ordinary memory first and copied to the
@@ -2184,6 +2191,21 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 {
 	AbsoluteTime deadline;
 
+	if (gMaxFps != 0 && gMaxFps <= 240) {
+		/* fb_maxfps: this swap's turn (one compositor calls this; a race costs a frame's spacing, nothing more) */
+		static uint64_t nextTurn;
+		uint64_t gap, at = mach_absolute_time();
+
+		nanoseconds_to_absolutetime(NSEC_PER_SEC / gMaxFps, &gap);
+		if (nextTurn > at) {
+			uint64_t ns;
+
+			absolutetime_to_nanoseconds(nextTurn - at, &ns);
+			IOSleep((unsigned) (ns / NSEC_PER_MSEC) + 1);
+			at = mach_absolute_time();
+		}
+		nextTurn = (nextTurn > at ? nextTurn : at) + gap;
+	}
 	uint64_t now = mach_absolute_time(), period, pause;
 
 	/* (a frame that is late on the panel was late here already, or it was not: for telling whose it is) */
