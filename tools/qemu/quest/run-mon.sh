@@ -12,7 +12,7 @@
 # virtio_gpu_user=1 metal=1), SYSTEM (default system-metal.apfs) and esp/ with the loader. lib, modules, dri, gbm and
 # 50_mesa.json as run-shot.sh has them (links to /data/local/tmp/hakios-virgl-vulkan).
 #   RUN=seconds (default 900)   CAPTURE=1: display.ppm, the scanout the guest flushes first
-#   CPU=model[,props] (default cortex-a710)   SMP=vCPUs (default 1; the payload's cpus= too)   PAYLOAD (default payload.bin)
+#   CPU=model[,props] (default cortex-a710,pauth-impdef=on)   SMP=vCPUs (default 1; the payload's cpus= too)   PAYLOAD (default payload.bin)
 #   ESP (default esp): the folder with the loader   HOSTMEM=MB (default 2048: the payload's virtio_gpu_hostmem= too)
 #   ACCEL= (default tcg,tb-size=256,thread=multi)   LEAN= (default ,graphics=off,usb=off,its=off; empty disables)
 #   MEM=guest RAM (default 3G): the loader's window and the kernel's sane_size/scale follow it (at 3G the
@@ -23,6 +23,12 @@
 # hostmem). thread=multi is QEMU's arm-on-arm default, written out; SMP is the lever that uses several
 # Kryo cores. Keep virtio_gpu_hz= at its 30 default in the payload: the scanout worker runs in these boots
 # too (v29 log: 800x600 at 30 Hz) and each tick is a whole-framebuffer transfer by QEMU on the headset.
+# pauth-impdef=on: the guest's PAC (arm64e: every return, every signed pointer) is computed with QEMU's
+# cheap implementation-defined hash instead of QARMA5, emulated in software since the Quest's A78C has no
+# FEAT_PAuth. 2026-12-14, v41: the same boot point (log line 1500) at 386 s against 559 s with QARMA5. The
+# guest only needs signing and authentication to agree with each other, which any algorithm does.
+# Before a boot, `am kill-all` on the headset: with Android's apps resident QEMU had 2.4 GB in swap, none
+# after. A tb-size of 768 stopped the 256 MB code cache's flushes (8 in ~11 min) but showed no clear gain.
 # Out: boot-TIME.log (the serial console), qemu.err, and the peak memory of QEMU and Android.
 set -eu
 cd "${RUN_DIR:-/data/local/tmp/hakios/full-metal}"
@@ -36,7 +42,7 @@ rm -f vars.fd display.ppm; truncate -s 64M vars.fd
 log=boot-$(date +%s).log
 LEAN=${LEAN-,graphics=off,usb=off,its=off}
 "$base/lib/ld-linux-aarch64.so.1" --library-path "$PWD/lib:$base/lib:$base/turnip/vk" "$base/qemu-system-aarch64" \
-  -L "$base/share" -M "virt,gic-version=3$LEAN" -cpu "${CPU:-cortex-a710}" -smp "${SMP:-1}" -m "${MEM:-3G}" -accel "${ACCEL:-tcg,tb-size=256,thread=multi}" \
+  -L "$base/share" -M "virt,gic-version=3$LEAN" -cpu "${CPU:-cortex-a710,pauth-impdef=on}" -smp "${SMP:-1}" -m "${MEM:-3G}" -accel "${ACCEL:-tcg,tb-size=256,thread=multi}" \
   -drive "if=pflash,format=raw,readonly=on,file=$base/edk2-aarch64-code.fd" -drive if=pflash,format=raw,file=vars.fd \
   -drive file=fat:rw:${ESP:-esp},format=raw,if=virtio -device virtio-rng-device \
   -device virtio-gpu-gl-device,drm_native_context=on,blob=on,hostmem=${HOSTMEM:-2048}M -device ramfb \
