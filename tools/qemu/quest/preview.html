@@ -6,8 +6,88 @@
  body { display:grid; place-items:center; font:16px system-ui; }
  canvas { width:min(100vw, 133vh); height:auto; max-height:100vh; object-fit:contain; }
  [hidden] { display:none }
+ #xr { position:fixed; top:12px; left:12px; display:flex; gap:8px; }
+ #xr button { font:18px system-ui; padding:10px 16px; border-radius:10px; border:0; background:#2a6df4; color:white; }
 </style>
+<div id="xr"><button id="vr" hidden>View in VR</button><button id="ar" hidden>View in AR</button></div>
 <canvas hidden></canvas><p>Waiting for guest scanout</p>
+<script>
+// WebXR (the Quest browser): the scanout on a panel in front of the headset's eyes, 1.6 m wide, 1.5 m away. In AR the
+// Quest's passthrough is behind it and black is see-through, so what the guest draws floats in the room.
+const PANEL_W = 1.6, PANEL_DIST = 1.5;
+async function offerXR() {
+  if (!navigator.xr) return;
+  for (const mode of ["immersive-vr", "immersive-ar"]) {
+    if (await navigator.xr.isSessionSupported(mode).catch(() => false)) {
+      const b = document.getElementById(mode === "immersive-vr" ? "vr" : "ar");
+      b.hidden = false;
+      b.onclick = () => startXR(mode);
+    }
+  }
+}
+async function startXR(mode) {
+  const session = await navigator.xr.requestSession(mode, {optionalFeatures: ["local-floor"]});
+  const glCanvas = document.createElement("canvas");
+  const gl = glCanvas.getContext("webgl2", {xrCompatible: true, alpha: true});
+  await gl.makeXRCompatible();
+  session.updateRenderState({baseLayer: new XRWebGLLayer(session, gl)});
+  const space = await session.requestReferenceSpace("local");
+  const ar = mode === "immersive-ar";
+  const compile = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, `#version 300 es
+    in vec2 corner; uniform mat4 proj, view; uniform vec2 half; uniform float dist; out vec2 uv;
+    void main() { uv = vec2(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5);
+      gl_Position = proj * view * vec4(corner * half, -dist, 1.0); }`));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, `#version 300 es
+    precision mediump float; in vec2 uv; uniform sampler2D tex; uniform float ar; out vec4 color;
+    void main() { vec3 c = texture(tex, uv).rgb;
+      float a = ar > 0.5 ? clamp(max(c.r, max(c.g, c.b)) * 4.0, 0.0, 1.0) : 1.0;
+      color = vec4(c * a, a); }`));
+  gl.linkProgram(prog);
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, "corner");
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  let shown = 0;
+  function onFrame(t, xrFrame) {
+    session.requestAnimationFrame(onFrame);
+    const pose = xrFrame.getViewerPose(space);
+    if (!pose) return;
+    const layer = session.renderState.baseLayer;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+    gl.clearColor(0, 0, 0, ar ? 0 : 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    if (!image) return;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (shown !== frameCount) { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image); shown = frameCount; }
+    gl.useProgram(prog);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    gl.uniform2f(gl.getUniformLocation(prog, "half"), PANEL_W / 2, PANEL_W / 2 * image.height / image.width);
+    gl.uniform1f(gl.getUniformLocation(prog, "dist"), PANEL_DIST);
+    gl.uniform1f(gl.getUniformLocation(prog, "ar"), ar ? 1 : 0);
+    for (const view of pose.views) {
+      const vp = layer.getViewport(view);
+      gl.viewport(vp.x, vp.y, vp.width, vp.height);
+      gl.uniformMatrix4fv(gl.getUniformLocation(prog, "proj"), false, view.projectionMatrix);
+      gl.uniformMatrix4fv(gl.getUniformLocation(prog, "view"), false, view.transform.inverse.matrix);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+  }
+  session.requestAnimationFrame(onFrame);
+}
+let frameCount = 0;
+offerXR();
+</script>
 <script>
 const canvas = document.querySelector("canvas");
 const status = document.querySelector("p");
@@ -44,6 +124,7 @@ async function frame() {
         image.data[d+3]=255;
       }
       context.putImageData(image,0,0);
+      frameCount++;
       canvas.hidden = false;
       status.hidden = true;
       etag = response.headers.get("ETag");

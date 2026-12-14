@@ -18,6 +18,8 @@ def main():
     # --raw WxH: FRAME is the guest's framebuffer as pmemsave wrote it (BGRX rows, as the loader's ramfb panel has
     # them: "display 800 x 600 at fc7a0000"), made a PPM here (full-metal runs: display.ppm never fires there)
     parser.add_argument("--raw", help="FRAME is raw BGRX of this size, e.g. 800x600")
+    # --local: FRAME is a file on this machine (a Mac run's screendump), not on the headset
+    parser.add_argument("--local", action="store_true", help="FRAME is a local file, not one on the headset")
     args = parser.parse_args()
     page = Path(__file__).with_suffix(".html").read_bytes()
     adb = ["adb"] + (["-s", args.serial] if args.serial else [])
@@ -30,7 +32,7 @@ def main():
                 self.send_payload("text/html; charset=utf-8", page)
             elif self.path == "/frame":
                 try:
-                    data = subprocess.check_output(command, stderr=subprocess.DEVNULL, timeout=2)
+                    data = Path(args.frame).read_bytes() if args.local else subprocess.check_output(command, stderr=subprocess.DEVNULL, timeout=2)
                     if args.raw:
                         w, h = (int(n) for n in args.raw.split("x"))
                         if len(data) < w * h * 4:
