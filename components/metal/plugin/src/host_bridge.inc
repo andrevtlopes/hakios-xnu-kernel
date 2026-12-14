@@ -148,10 +148,35 @@ bool hostOwn(const Texture& t) {
            (t.type() != TextureType::k2D && t.type() != TextureType::k2DArray) || (t.type() == TextureType::k2DArray && t.depth() > 1);
 }
 
+std::vector<uint32_t> staleTextures;   // ids of entries replaced by a texture at their address, let go of in sweep()
+
+// one entry's hold on host texture ID let go of; the host's texture freed with the last (lock held)
+void releaseTexture(uint32_t id) {
+    if (--textureRefs[id] != 0) return;
+    textureRefs.erase(id);
+    for (auto a = ownByAddress.begin(); a != ownByAddress.end(); ++a) {
+        if (a->second.id == id) {
+            ownByAddress.erase(a);
+            break;
+        }
+    }
+    append<hg_free>(making, HG_TEXTURE_FREE)->id = id;
+    hostViewParents.erase(id);
+}
+
 uint32_t textureOf(const std::shared_ptr<Texture>& texture) {
     if (texture == nullptr) return 0;
     auto it = textures.find(texture.get());
     if (it != textures.end() && it->second.texture.lock() == texture) return it->second.id;
+    // (an entry of a texture gone whose address this one has now -- malloc hands the same address to the next frame's:
+    // let go of its id first, or the map's entry is overwritten, the id's count never reaches zero and the host keeps
+    // that texture for ever: backboardd's 1920x1080 depth targets, 1.2 GB a minute of the Mac's memory, run mac150)
+    // (let go of in sweep(), as an entry found expired there is: freed now, the free went out ahead of a command buffer
+    // still being made that drew into it -- "a pass into a texture the host does not have", run mac151)
+    if (it != textures.end()) {
+        staleTextures.push_back(it->second.id);
+        textures.erase(it);
+    }
     auto v = views.find(texture.get());
     if (v != views.end() && v->second.view.lock() == texture) {
         std::shared_ptr<Texture> parent = v->second.parent.lock();
@@ -463,10 +488,20 @@ void passOf(const struct hakios_metal_render_pass* p, hg_pass* out) {
     out->depth_hidden = uint32_t(p->depth_hidden);
 }
 
+// a pass's attachments held by CB until it is sent: a target let go of before then was freed on the host by another
+// buffer's sweep() ahead of this one's records ("a pass into a texture the host does not have", run mac151)
+void keepPass(hakios_metal_cb* cb, const struct hakios_metal_render_pass* p) {
+    if (p->color0 != nullptr) cb->hostKeep.push_back(p->color0->texture);
+    for (int i = 0; i < 7; i++) if (p->more[i].texture != nullptr) cb->hostKeep.push_back(p->more[i].texture->texture);
+    if (p->depth != nullptr) cb->hostKeep.push_back(p->depth->texture);
+    if (p->stencil != nullptr) cb->hostKeep.push_back(p->stencil->texture);
+}
+
 int clear(hakios_metal_cb* cb, const struct hakios_metal_render_pass* pass) {
     std::lock_guard<std::mutex> g(lock);
     auto* r = append<hg_clear>(cb->host, HG_CLEAR);
     passOf(pass, &r->pass);
+    keepPass(cb, pass);
     return 0;
 }
 
@@ -498,6 +533,8 @@ int draw(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios_metal
     const size_t at = size_t(reinterpret_cast<uint64_t*>(r) - cb->host.data());   // (the stream may move as objects are made: by index)
     hg_pass ps;
     passOf(pass, &ps);
+    keepPass(cb, pass);
+    for (unsigned i = 0; i < vsTex; i++) if (cb->hostVsTextures[i]) cb->hostKeep.push_back(cb->hostVsTextures[i]);
     std::vector<hg_binding> b;
     b.reserve(bindings);
     for (unsigned i = 0; i < vsCount; i++) b.push_back(hg_binding{vsBuffers[i] ? memoryOf(vsBuffers[i]->buffer) : 0, 0, vsOffsets ? vsOffsets[i] : 0});
@@ -685,20 +722,11 @@ void dispatch(hakios_metal_cb* cb, hakios_metal_kernel* k, const unsigned groups
 
 // the objects the core has let go of, let go of on the host too (lock held)
 void sweep() {
+    for (uint32_t id : staleTextures) releaseTexture(id);
+    staleTextures.clear();
     for (auto it = textures.begin(); it != textures.end();) {
         if (it->second.texture.expired()) {
-            const uint32_t id = it->second.id;
-            if (--textureRefs[id] == 0) {
-                textureRefs.erase(id);
-                for (auto a = ownByAddress.begin(); a != ownByAddress.end(); ++a) {
-                    if (a->second.id == id) {
-                        ownByAddress.erase(a);
-                        break;
-                    }
-                }
-                append<hg_free>(making, HG_TEXTURE_FREE)->id = id;
-                hostViewParents.erase(id);
-            }
+            releaseTexture(it->second.id);
             it = textures.erase(it);
         } else {
             ++it;
