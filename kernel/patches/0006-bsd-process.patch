@@ -1088,7 +1088,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 + * 102-105 C; launchd starts it on demand for a Mach service, from a definition outside the image's job list (g2k48), so it
 + * is refused here. exec_deny= (empty): nothing refused.
 + */
-+static TUNABLE_STR(exec_deny_names, 128, "exec_deny", "PerfPowerServices");
++static TUNABLE_STR(exec_deny_names, 512, "exec_deny", "PerfPowerServices");
 +
 +static bool
 +exec_denied(struct image_params *imgp)
