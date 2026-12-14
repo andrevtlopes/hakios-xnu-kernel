@@ -15,6 +15,9 @@ def main():
     parser.add_argument("--serial", help="ADB device serial")
     parser.add_argument("--port", type=int, default=8795)
     parser.add_argument("--frame", default="/data/local/tmp/hakios-virgl-vulkan/preview.ppm")
+    # --raw WxH: FRAME is the guest's framebuffer as pmemsave wrote it (BGRX rows, as the loader's ramfb panel has
+    # them: "display 800 x 600 at fc7a0000"), made a PPM here (full-metal runs: display.ppm never fires there)
+    parser.add_argument("--raw", help="FRAME is raw BGRX of this size, e.g. 800x600")
     args = parser.parse_args()
     page = Path(__file__).with_suffix(".html").read_bytes()
     adb = ["adb"] + (["-s", args.serial] if args.serial else [])
@@ -28,6 +31,15 @@ def main():
             elif self.path == "/frame":
                 try:
                     data = subprocess.check_output(command, stderr=subprocess.DEVNULL, timeout=2)
+                    if args.raw:
+                        w, h = (int(n) for n in args.raw.split("x"))
+                        if len(data) < w * h * 4:
+                            raise OSError("short frame")
+                        rgb = bytearray(w * h * 3)
+                        rgb[0::3] = data[2:w * h * 4:4]
+                        rgb[1::3] = data[1:w * h * 4:4]
+                        rgb[2::3] = data[0:w * h * 4:4]
+                        data = b"P6\n%d %d\n255\n" % (w, h) + bytes(rgb)
                 except (subprocess.SubprocessError, OSError):
                     self.send_error(503, "Waiting for guest scanout")
                     return
